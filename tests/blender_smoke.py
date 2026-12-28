@@ -1018,8 +1018,8 @@ def case_execute_python_timeout_base_exception() -> None:
 
 
 def case_execute_python_timeout_race() -> None:
-    """300 executions near the deadline mix normal completions and timeouts."""
-    timeout_seconds = 0.05
+    """300 executions adaptively near the deadline mix normals and timeouts."""
+    timeout_seconds = 0.01
     probe_count = 200_000
     probe_times: list[float] = []
     for _ in range(2):
@@ -1033,12 +1033,13 @@ def case_execute_python_timeout_race() -> None:
         )
         probe_times.append(time.perf_counter() - start)
     probe_seconds = max(min(probe_times), 1e-6)
-    target_count = max(1_000, int(probe_count * timeout_seconds / probe_seconds))
+    current_count = float(
+        max(1_000, int(probe_count * timeout_seconds / probe_seconds))
+    )
     normal = 0
     timed_out = 0
-    for index in range(300):
-        factor = 0.70 + 0.80 * index / 299
-        count = max(100, int(target_count * factor))
+    for _ in range(300):
+        count = max(100, int(current_count))
         response = call(
             "execute_python",
             {"code": sum_loop_code(count), "timeout_seconds": timeout_seconds},
@@ -1051,13 +1052,16 @@ def case_execute_python_timeout_race() -> None:
                     f"race normal result mismatch: {result} != {expected}"
                 )
             normal += 1
+            current_count = current_count * 1.15 + 100.0
         elif response.get("success") is False:
             error = response.get("error") or {}
             if error.get("type") != "Timeout":
                 raise AssertionError(f"race unexpected error: {response}")
             timed_out += 1
+            current_count = current_count * 0.87
         else:
             raise AssertionError(f"race malformed response: {response}")
+        current_count = max(100.0, current_count)
     if normal == 0 or timed_out == 0:
         raise AssertionError(
             f"race expected both outcomes; normal={normal}, timeout={timed_out}"
@@ -4008,6 +4012,2833 @@ def case_mesh_recalculate_normals() -> None:
     )
 
 
+def case_mesh_select_optional_element_type() -> None:
+    """select_mesh_elements accepts omitted element_type for all/none only."""
+    cube = create_cube("Cube")
+    all_result = assert_ok(
+        call("select_mesh_elements", {"name": "Cube", "mode": "all"}),
+        "select all without element_type",
+    )
+    if all_result.get("selection") != "all":
+        raise AssertionError(f"unexpected all result: {all_result}")
+    if not all(v.select for v in cube.data.vertices) or not all(
+        p.select for p in cube.data.polygons
+    ):
+        raise AssertionError("select all without element_type did not select everything")
+    none_result = assert_ok(
+        call("select_mesh_elements", {"name": "Cube", "mode": "none"}),
+        "select none without element_type",
+    )
+    if none_result.get("selection") != "none":
+        raise AssertionError(f"unexpected none result: {none_result}")
+    if any(v.select for v in cube.data.vertices) or any(
+        p.select for p in cube.data.polygons
+    ):
+        raise AssertionError("select none without element_type left selection")
+    for params, label in (
+        ({"name": "Cube", "mode": "invert"}, "invert"),
+        ({"name": "Cube", "mode": "indices", "indices": [0]}, "indices"),
+    ):
+        error = assert_error(
+            call("select_mesh_elements", params),
+            "InvalidParams",
+            f"select {label} missing element_type",
+        )
+        if "element_type" not in str(error.get("message", "")).lower():
+            raise AssertionError(f"missing element_type message unclear: {error}")
+    assert_ok(
+        call(
+            "select_mesh_elements",
+            {"name": "Cube", "mode": "indices", "element_type": "vertex", "indices": [0]},
+        ),
+        "select vertex with element_type",
+    )
+    if [v.index for v in cube.data.vertices if v.select] != [0]:
+        raise AssertionError("indices selection with explicit element_type failed")
+
+
+def world_bounds(obj: Any) -> dict[str, list[float]]:
+    """Return world-space AABB bounds for an object."""
+    bpy.context.view_layer.update()
+    corners = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
+    mins = [min(point[index] for point in corners) for index in range(3)]
+    maxs = [max(point[index] for point in corners) for index in range(3)]
+    center = [(mins[index] + maxs[index]) / 2.0 for index in range(3)]
+    dimensions = [maxs[index] - mins[index] for index in range(3)]
+    return {"min": mins, "max": maxs, "center": center, "dimensions": dimensions}
+
+
+def world_vertex_points(obj: Any) -> list[tuple[float, float, float]]:
+    """Return world-space mesh vertex coordinates."""
+    bpy.context.view_layer.update()
+    return [
+        tuple(round(float(value), 5) for value in (obj.matrix_world @ vertex.co))
+        for vertex in obj.data.vertices
+    ]
+
+
+def assert_error_terms(
+    response: dict[str, Any],
+    expected_error: str,
+    label: str,
+    terms: tuple[str, ...],
+) -> dict[str, Any]:
+    """Assert a structured error and required message terms."""
+    error = assert_error(response, expected_error, label)
+    message = str(error.get("message", "")).lower()
+    missing = [term for term in terms if term.lower() not in message]
+    if missing:
+        raise AssertionError(f"{label} message lacks {missing}: {error}")
+    return error
+
+
+def select_only(obj: Any) -> None:
+    """Select and activate only one object."""
+    for candidate in bpy.context.view_layer.objects:
+        candidate.select_set(False)
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+
+
+def case_modeling_create_primitive() -> None:
+    """create_primitive creates every schema type with transforms and metadata."""
+    primitive_types = [
+        "cube",
+        "box",
+        "beveled_box",
+        "plane",
+        "cylinder",
+        "cone",
+        "sphere",
+        "uv_sphere",
+        "icosphere",
+        "torus",
+        "wedge",
+        "capsule",
+        "pipe",
+        "column",
+        "panel",
+        "slab",
+    ]
+    for index, primitive_type in enumerate(primitive_types):
+        name = f"Prim_{primitive_type}"
+        response = assert_ok(
+            call(
+                "create_primitive",
+                {
+                    "type": primitive_type,
+                    "name": name,
+                    "location": [index * 3.0, 0.0, 0.0],
+                    "rotation": [0.1, 0.2, 0.3],
+                    "size": [2.0, 2.0, 3.0],
+                    "metadata": {"kind": primitive_type},
+                },
+            ),
+            f"create primitive {primitive_type}",
+        )
+        obj = bpy.data.objects.get(name)
+        if obj is None or obj.type != "MESH" or len(obj.data.vertices) == 0:
+            raise AssertionError(f"primitive {primitive_type} missing or empty")
+        if not near(obj.location, (index * 3.0, 0.0, 0.0), 1e-3):
+            raise AssertionError(f"{primitive_type} location mismatch: {list(obj.location)}")
+        if primitive_type not in str(obj.get("mcp:metadata", "")):
+            raise AssertionError(f"{primitive_type} metadata not written")
+        if response.get("name") != name or response.get("primitive_type") != primitive_type:
+            raise AssertionError(f"unexpected primitive response: {response}")
+
+    fresh_scene()
+    assert_ok(call("create_primitive", {"type": "cube", "name": "DefaultCube"}), "default cube")
+    bounds = world_bounds(bpy.data.objects["DefaultCube"])
+    if not near(bounds["dimensions"], (1.0, 1.0, 1.0), 1e-3):
+        raise AssertionError(f"default cube dimensions mismatch: {bounds}")
+
+    fresh_scene()
+    assert_ok(
+        call(
+            "create_primitive",
+            {"type": "cube", "name": "Sized", "size": [2.0, 4.0, 6.0]},
+        ),
+        "sized cube",
+    )
+    sized_bounds = world_bounds(bpy.data.objects["Sized"])
+    if not near(sized_bounds["dimensions"], (2.0, 4.0, 6.0), 1e-3):
+        raise AssertionError(f"sized cube dimensions mismatch: {sized_bounds}")
+
+    fresh_scene()
+    assert_ok(
+        call(
+            "create_primitive",
+            {"type": "icosphere", "name": "Ico", "size": [2.0, 4.0, 6.0]},
+        ),
+        "sized icosphere",
+    )
+    ico_bounds = world_bounds(bpy.data.objects["Ico"])
+    if not near(ico_bounds["dimensions"], (2.0, 4.0, 6.0), 0.05):
+        raise AssertionError(f"icosphere ignored size: {ico_bounds}")
+
+    fresh_scene()
+    assert_ok(
+        call("create_primitive", {"type": "sphere", "name": "Sph", "radius": 2.0}),
+        "sphere radius",
+    )
+    sph_bounds = world_bounds(bpy.data.objects["Sph"])
+    if not near(sph_bounds["dimensions"], (4.0, 4.0, 4.0), 0.05):
+        raise AssertionError(f"sphere radius mismatch: {sph_bounds}")
+
+    fresh_scene()
+    assert_ok(
+        call(
+            "create_primitive",
+            {"type": "cylinder", "name": "Cyl", "radius": 1.5, "depth": 4.0},
+        ),
+        "cylinder radius depth",
+    )
+    cyl_bounds = world_bounds(bpy.data.objects["Cyl"])
+    if not near(cyl_bounds["dimensions"], (3.0, 3.0, 4.0), 0.05):
+        raise AssertionError(f"cylinder dimensions mismatch: {cyl_bounds}")
+
+    fresh_scene()
+    assert_ok(
+        call(
+            "create_primitive",
+            {"type": "capsule", "name": "Cap", "radius": 0.5, "depth": 3.0},
+        ),
+        "capsule",
+    )
+    cap = bpy.data.objects["Cap"]
+    cap_bounds = world_bounds(cap)
+    if len(cap.data.vertices) < 16 or abs(cap_bounds["dimensions"][2] - 3.0) > 0.05:
+        raise AssertionError(f"capsule geometry mismatch: {cap_bounds}")
+
+    fresh_scene()
+    assert_ok(
+        call("create_primitive", {"type": "cylinder", "name": "C8", "segments": 8}),
+        "cylinder 8",
+    )
+    low_segments = len(bpy.data.objects["C8"].data.vertices)
+    fresh_scene()
+    assert_ok(
+        call("create_primitive", {"type": "cylinder", "name": "C24", "segments": 24}),
+        "cylinder 24",
+    )
+    high_segments = len(bpy.data.objects["C24"].data.vertices)
+    if high_segments <= low_segments:
+        raise AssertionError(
+            f"segments not observable: {low_segments} vs {high_segments}"
+        )
+
+    fresh_scene()
+    assert_ok(
+        call(
+            "create_primitive",
+            {"type": "beveled_box", "name": "Bev", "size": [2.0, 2.0, 2.0], "bevel": 0.1},
+        ),
+        "beveled box",
+    )
+    beveled = bpy.data.objects["Bev"]
+    bevel_modifiers = [mod for mod in beveled.modifiers if mod.type == "BEVEL"]
+    if len(bevel_modifiers) != 1 or not near((bevel_modifiers[0].width,), (0.1,), 1e-3):
+        raise AssertionError(f"bevel modifier missing or wrong: {beveled.modifiers}")
+    if bevel_modifiers[0].segments != 2:
+        raise AssertionError("bevel modifier segments should be 2")
+    if not any(mod.type == "WEIGHTED_NORMAL" for mod in beveled.modifiers):
+        raise AssertionError("beveled primitive missing weighted normals")
+    fresh_scene()
+    assert_ok(call("create_primitive", {"type": "cube", "name": "Plain"}), "plain cube")
+    if any(mod.type == "BEVEL" for mod in bpy.data.objects["Plain"].modifiers):
+        raise AssertionError("plain cube unexpectedly got bevel modifier")
+
+    fresh_scene()
+    edited = create_cube("Edited")
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "Edited"}), "enter edit primitive")
+    assert_ok(
+        call("create_primitive", {"type": "cube", "name": "WhileEdit"}),
+        "create primitive while edit",
+    )
+    if "WhileEdit" not in bpy.data.objects:
+        raise AssertionError("create_primitive failed while another object edited")
+    if mesh_snapshot(bpy.data.objects["Edited"]) != edited_before:
+        raise AssertionError("create_primitive changed object in EDIT mode")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("create_primitive left wrong mode")
+
+    fresh_scene()
+    count_before = len(bpy.data.objects)
+    zero_size = call(
+        "create_primitive",
+        {"type": "cube", "name": "BadSize", "size": [0.0, 1.0, 1.0]},
+    )
+    assert_error(zero_size, "InvalidParams", "zero primitive size")
+    bad_type = call("create_primitive", {"type": "not_a_type", "name": "BadType"})
+    assert_error_terms(bad_type, "UnsupportedPrimitive", "bad primitive type", ("not_a_type",))
+    missing_type = call("create_primitive", {"name": "MissingType"})
+    assert_error_terms(missing_type, "InvalidParams", "missing primitive type", ("type",))
+    bad_segments = call(
+        "create_primitive",
+        {"type": "cylinder", "name": "BadSeg", "segments": 2},
+    )
+    assert_error(bad_segments, "InvalidParams", "bad segments")
+    if len(bpy.data.objects) != count_before:
+        raise AssertionError("invalid create_primitive left extra objects")
+
+
+def case_modeling_create_curve_path() -> None:
+    """create_curve_path builds editable cyclic/non-cyclic curves with metadata."""
+    response = assert_ok(
+        call(
+            "create_curve_path",
+            {
+                "name": "Path",
+                "points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 2.0, 0.0]],
+                "bevel_depth": 0.1,
+                "cyclic": True,
+                "metadata": {"role": "path"},
+            },
+        ),
+        "create curve path",
+    )
+    obj = bpy.data.objects["Path"]
+    if obj.type != "CURVE" or len(obj.data.splines) != 1:
+        raise AssertionError("curve object/spline missing")
+    spline = obj.data.splines[0]
+    if spline.type != "POLY" or len(spline.points) != 3 or not spline.use_cyclic_u:
+        raise AssertionError("curve spline options mismatch")
+    if not near((obj.data.bevel_depth,), (0.1,), 1e-4) or not obj.data.use_path:
+        raise AssertionError("curve bevel/path flags mismatch")
+    if not near(obj.location, (0.0, 0.0, 0.0)):
+        raise AssertionError("curve should be created at world origin")
+    if "path" not in str(obj.get("mcp:metadata", "")):
+        raise AssertionError("curve metadata missing")
+    if response.get("points") != 3 or not near((response.get("bevel_depth"),), (0.1,)):
+        raise AssertionError(f"unexpected curve response: {response}")
+
+    assert_ok(
+        call(
+            "create_curve_path",
+            {"name": "Line", "points": [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]},
+        ),
+        "default curve",
+    )
+    line = bpy.data.objects["Line"]
+    line_spline = line.data.splines[0]
+    if len(line_spline.points) != 2 or line_spline.use_cyclic_u:
+        raise AssertionError("default curve cyclic/points mismatch")
+    if not near((line.data.bevel_depth,), (0.0,)):
+        raise AssertionError("default curve bevel_depth should be 0")
+
+    fresh_scene()
+    count_before = len(bpy.data.objects)
+    invalid_cases = [
+        ({"name": "OnePoint", "points": [[0.0, 0.0, 0.0]]}, "one point"),
+        ({"name": "EmptyPoints", "points": []}, "empty points"),
+        (
+            {"name": "BadDepth", "points": [[0, 0, 0], [1, 0, 0]], "bevel_depth": -0.1},
+            "negative bevel",
+        ),
+        (
+            {"name": "BadCoord", "points": [[0, 0, 0], [1, "x", 0]]},
+            "bad coord",
+        ),
+    ]
+    for params, label in invalid_cases:
+        assert_error(
+            call("create_curve_path", params),
+            "InvalidParams",
+            f"curve {label}",
+        )
+    if len(bpy.data.objects) != count_before:
+        raise AssertionError("invalid create_curve_path left objects behind")
+
+    fresh_scene()
+    edited = create_cube("Edited")
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "Edited"}), "enter edit curve")
+    assert_ok(
+        call(
+            "create_curve_path",
+            {"name": "WhileEditCurve", "points": [[0, 0, 0], [0, 1, 0]]},
+        ),
+        "curve while edit",
+    )
+    if mesh_snapshot(bpy.data.objects["Edited"]) != edited_before:
+        raise AssertionError("create_curve_path changed object in EDIT mode")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("create_curve_path left wrong mode")
+
+
+def case_modeling_create_pipe_along_path() -> None:
+    """create_pipe_along_path creates beveled curves, caps, and material."""
+    material = bpy.data.materials.new("PipeMat")
+    material.use_nodes = True
+    response = assert_ok(
+        call(
+            "create_pipe_along_path",
+            {
+                "name": "Pipe",
+                "points": [[0.0, 0.0, 0.0], [0.0, 0.0, 2.0], [1.0, 0.0, 2.0]],
+                "radius": 0.2,
+                "fill_caps": True,
+                "material_name": "PipeMat",
+                "metadata": {"role": "pipe"},
+            },
+        ),
+        "create pipe",
+    )
+    obj = bpy.data.objects["Pipe"]
+    if obj.type != "CURVE" or not near((obj.data.bevel_depth,), (0.2,), 1e-4):
+        raise AssertionError("pipe curve bevel depth mismatch")
+    if obj.data.fill_mode != "FULL" or not obj.data.use_fill_caps:
+        raise AssertionError("pipe fill mode/caps mismatch")
+    if not any(slot.material and slot.material.name == "PipeMat" for slot in obj.material_slots):
+        raise AssertionError("pipe material not assigned")
+    if "pipe" not in str(obj.get("mcp:metadata", "")):
+        raise AssertionError("pipe metadata missing")
+    if not near((response.get("radius"),), (0.2,)) or response.get("fill_caps") is not True:
+        raise AssertionError(f"unexpected pipe response: {response}")
+
+    assert_ok(
+        call(
+            "create_pipe_along_path",
+            {
+                "name": "PipeNoCaps",
+                "points": [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                "radius": 0.1,
+                "fill_caps": False,
+            },
+        ),
+        "pipe no caps",
+    )
+    no_caps = bpy.data.objects["PipeNoCaps"]
+    if no_caps.data.use_fill_caps:
+        raise AssertionError("fill_caps=False was ignored")
+    if no_caps.material_slots:
+        raise AssertionError("pipe without material_name got material slot")
+
+    assert_ok(
+        call(
+            "create_pipe_along_path",
+            {"name": "PipeDefaultCaps", "points": [[0, 0, 0], [0, 0, 1]], "radius": 0.1},
+        ),
+        "pipe default caps",
+    )
+    if not bpy.data.objects["PipeDefaultCaps"].data.use_fill_caps:
+        raise AssertionError("default fill_caps should be True")
+
+    count_before = len(bpy.data.objects)
+    missing_material = call(
+        "create_pipe_along_path",
+        {
+            "name": "OrphanPipe",
+            "points": [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            "radius": 0.1,
+            "material_name": "MissingMat",
+        },
+    )
+    assert_error(missing_material, "MaterialNotFound", "pipe missing material")
+    if len(bpy.data.objects) != count_before or "OrphanPipe" in bpy.data.objects:
+        raise AssertionError("failed pipe creation left orphan object")
+    for params, label in (
+        (
+            {
+                "name": "PipeBadRadius",
+                "points": [[0, 0, 0], [0, 0, 1]],
+                "radius": 0.0,
+            },
+            "zero radius",
+        ),
+        (
+            {"name": "PipeBadPoints", "points": [[0, 0, 0]], "radius": 0.1},
+            "one point",
+        ),
+    ):
+        assert_error(
+            call("create_pipe_along_path", params),
+            "InvalidParams",
+            f"pipe {label}",
+        )
+    if len(bpy.data.objects) != count_before:
+        raise AssertionError("invalid pipe creation left objects")
+
+
+def case_modeling_boolean_operation() -> None:
+    """boolean_operation applies operations, handles cutters, and reports errors."""
+    target = create_cube("Target")
+    cutter = create_cube("Cutter")
+    cutter.location = (1.0, 0.0, 0.0)
+    third = create_cube("Third")
+    third.location = (5.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    third_before = mesh_snapshot(third)
+    target_bounds_before = world_bounds(target)
+    result = assert_ok(
+        call(
+            "boolean_operation",
+            {"target": "Target", "cutter": "Cutter", "operation": "DIFFERENCE"},
+        ),
+        "boolean difference",
+    )
+    if "Cutter" in bpy.data.objects or "Target" not in bpy.data.objects:
+        raise AssertionError("difference did not remove cutter or target")
+    if len(target.data.vertices) == 0:
+        raise AssertionError("difference produced empty target")
+    if world_bounds(target) == target_bounds_before:
+        raise AssertionError("difference did not change target bounds")
+    if mesh_snapshot(third) != third_before:
+        raise AssertionError("boolean changed unrelated mesh")
+    if result.get("applied") is not True or result.get("cutter_removed") is not True:
+        raise AssertionError(f"unexpected boolean response: {result}")
+
+    fresh_scene()
+    target = create_cube("TargetKeep")
+    cutter = create_cube("CutterKeep")
+    cutter.location = (1.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    cutter_before = mesh_snapshot(cutter)
+    assert_ok(
+        call(
+            "boolean_operation",
+            {
+                "target": "TargetKeep",
+                "cutter": "CutterKeep",
+                "operation": "DIFFERENCE",
+                "keep_cutter": True,
+            },
+        ),
+        "boolean keep cutter",
+    )
+    if "CutterKeep" not in bpy.data.objects or mesh_snapshot(cutter) != cutter_before:
+        raise AssertionError("keep_cutter did not preserve cutter")
+    if len(target.data.vertices) == 0:
+        raise AssertionError("keep_cutter difference produced empty target")
+
+    fresh_scene()
+    target = create_cube("UnionA")
+    cutter = create_cube("UnionB")
+    cutter.location = (0.8, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    before_union = world_bounds(target)
+    union_result = assert_ok(
+        call(
+            "boolean_operation",
+            {"target": "UnionA", "cutter": "UnionB", "operation": "UNION"},
+        ),
+        "boolean union",
+    )
+    if union_result.get("operation") != "UNION" or len(target.data.vertices) == 0:
+        raise AssertionError("union did not produce geometry")
+    if world_bounds(target)["max"][0] <= before_union["max"][0]:
+        raise AssertionError("union bounds did not grow")
+
+    fresh_scene()
+    target = create_cube("InterA")
+    cutter = create_cube("InterB")
+    cutter.location = (1.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    inter_result = assert_ok(
+        call(
+            "boolean_operation",
+            {"target": "InterA", "cutter": "InterB", "operation": "INTERSECT"},
+        ),
+        "boolean intersect",
+    )
+    if inter_result.get("operation") != "INTERSECT" or len(target.data.vertices) == 0:
+        raise AssertionError("intersect did not produce geometry")
+
+    fresh_scene()
+    target = create_cube("SameA")
+    cutter = create_cube("SameB")
+    target_before = mesh_snapshot(target)
+    cutter_before = mesh_snapshot(cutter)
+    count_before = len(bpy.data.objects)
+    empty = call(
+        "boolean_operation",
+        {"target": "SameA", "cutter": "SameB", "operation": "DIFFERENCE"},
+    )
+    empty_error = assert_error_terms(
+        empty,
+        "EmptyBooleanResult",
+        "empty boolean",
+        ("empty", "changed"),
+    )
+    if empty_error.get("type") != "EmptyBooleanResult":
+        raise AssertionError("empty boolean error type mismatch")
+    if "SameA" not in bpy.data.objects or "SameB" not in bpy.data.objects:
+        raise AssertionError("empty boolean removed objects")
+    if mesh_snapshot(bpy.data.objects["SameA"]) != target_before:
+        raise AssertionError("empty boolean changed target")
+    if mesh_snapshot(bpy.data.objects["SameB"]) != cutter_before:
+        raise AssertionError("empty boolean changed cutter")
+    if len(bpy.data.objects) != count_before:
+        raise AssertionError("empty boolean left extra objects")
+    if any(mod.type == "BOOLEAN" for mod in bpy.data.objects["SameA"].modifiers):
+        raise AssertionError("empty boolean left modifier")
+
+    fresh_scene()
+    target = create_cube("ModTarget")
+    cutter = create_cube("ModCutter")
+    cutter.location = (1.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    target_before = mesh_snapshot(target)
+    mod_result = assert_ok(
+        call(
+            "boolean_operation",
+            {
+                "target": "ModTarget",
+                "cutter": "ModCutter",
+                "operation": "DIFFERENCE",
+                "apply": False,
+                "modifier_name": "CustomBool",
+            },
+        ),
+        "boolean non destructive",
+    )
+    if mesh_snapshot(target) != target_before:
+        raise AssertionError("apply=False changed target geometry")
+    if "ModCutter" not in bpy.data.objects:
+        raise AssertionError("apply=False removed cutter")
+    modifiers = [
+        mod
+        for mod in target.modifiers
+        if mod.type == "BOOLEAN" and mod.object == cutter and mod.name == "CustomBool"
+    ]
+    if len(modifiers) != 1:
+        raise AssertionError(f"boolean modifier missing: {target.modifiers}")
+    if mod_result.get("applied") is not False or mod_result.get("cutter_removed") is not False:
+        raise AssertionError(f"unexpected non-destructive response: {mod_result}")
+
+    fresh_scene()
+    target = create_cube("ErrTarget")
+    cutter = create_cube("ErrCutter")
+    bpy.context.view_layer.update()
+    target_before = mesh_snapshot(target)
+    cutter_before = mesh_snapshot(cutter)
+    count_before = len(bpy.data.objects)
+    for params, label in (
+        ({"target": "Missing", "cutter": "ErrCutter"}, "missing target"),
+        ({"target": "ErrTarget", "cutter": "Missing"}, "missing cutter"),
+    ):
+        assert_error(call("boolean_operation", params), "ObjectNotFound", label)
+    for params, label in (
+        ({"target": "ErrTarget", "cutter": "ErrTarget"}, "self boolean"),
+        (
+            {"target": "ErrTarget", "cutter": "ErrCutter", "operation": "XOR"},
+            "bad operation",
+        ),
+    ):
+        assert_error(call("boolean_operation", params), "InvalidParams", label)
+    if mesh_snapshot(target) != target_before or mesh_snapshot(cutter) != cutter_before:
+        raise AssertionError("invalid boolean changed meshes")
+    if len(bpy.data.objects) != count_before:
+        raise AssertionError("invalid boolean changed object count")
+
+    assert_ok(call("create_light", {"name": "BoolLamp", "light_type": "POINT"}), "lamp")
+    non_mesh = call("boolean_operation", {"target": "ErrTarget", "cutter": "BoolLamp"})
+    assert_error(non_mesh, "InvalidObjectType", "boolean non-mesh cutter")
+    non_mesh_target = call("boolean_operation", {"target": "BoolLamp", "cutter": "ErrCutter"})
+    assert_error(non_mesh_target, "InvalidObjectType", "boolean non-mesh target")
+    if mesh_snapshot(target) != target_before or mesh_snapshot(cutter) != cutter_before:
+        raise AssertionError("non-mesh boolean changed meshes")
+
+    cutter.hide_viewport = True
+    bpy.context.view_layer.update()
+    hidden = call("boolean_operation", {"target": "ErrTarget", "cutter": "ErrCutter"})
+    assert_error_terms(hidden, "ObjectHidden", "boolean hidden cutter", ("ErrCutter", "hidden"))
+    if not cutter.hide_viewport or mesh_snapshot(target) != target_before:
+        raise AssertionError("hidden boolean changed visibility or target")
+    cutter.hide_viewport = False
+    bpy.context.view_layer.update()
+
+    shared = bpy.data.objects.new("SharedTarget", target.data)
+    bpy.context.scene.collection.objects.link(shared)
+    bpy.context.view_layer.update()
+    shared_before = mesh_snapshot(shared)
+    shared_error = call("boolean_operation", {"target": "ErrTarget", "cutter": "ErrCutter"})
+    assert_error_terms(
+        shared_error,
+        "SharedMesh",
+        "boolean shared mesh",
+        ("shared", "duplicate"),
+    )
+    if mesh_snapshot(target) != target_before or mesh_snapshot(shared) != shared_before:
+        raise AssertionError("shared mesh boolean changed data")
+    bpy.data.objects.remove(shared, do_unlink=True)
+
+    fresh_scene()
+    target = create_cube("EditTarget")
+    cutter = create_cube("EditCutter")
+    cutter.location = (1.0, 0.0, 0.0)
+    edited = create_cube("Edited")
+    bpy.context.view_layer.update()
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "Edited"}), "enter edit boolean")
+    assert_ok(
+        call("boolean_operation", {"target": "EditTarget", "cutter": "EditCutter"}),
+        "boolean while edit",
+    )
+    if mesh_snapshot(bpy.data.objects["Edited"]) != edited_before:
+        raise AssertionError("boolean changed object in EDIT mode")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("boolean left wrong mode")
+
+
+def case_modeling_bevel_edges() -> None:
+    """bevel_edges adds/applies modifiers with real parameters and validation."""
+    cube = create_cube("Beveled")
+    before = mesh_snapshot(cube)
+    response = assert_ok(
+        call(
+            "bevel_edges",
+            {
+                "object_name": "Beveled",
+                "width": 0.1,
+                "segments": 3,
+                "affect": "EDGES",
+                "angle_limit": 0.5,
+                "modifier_name": "CustomBevel",
+            },
+        ),
+        "bevel modifier",
+    )
+    if mesh_snapshot(cube) != before:
+        raise AssertionError("bevel apply=False changed geometry")
+    bevels = [mod for mod in cube.modifiers if mod.type == "BEVEL"]
+    if len(bevels) != 1:
+        raise AssertionError(f"bevel modifier missing: {cube.modifiers}")
+    modifier = bevels[0]
+    if modifier.name != "CustomBevel" or modifier.segments != 3:
+        raise AssertionError("bevel modifier name/segments mismatch")
+    if not near((modifier.width,), (0.1,), 1e-4):
+        raise AssertionError("bevel width mismatch")
+    if modifier.affect != "EDGES" or modifier.limit_method != "ANGLE":
+        raise AssertionError("bevel affect/limit mode mismatch")
+    if not near((modifier.angle_limit,), (0.5,), 1e-4):
+        raise AssertionError("bevel angle_limit mismatch")
+    if not any(mod.type == "WEIGHTED_NORMAL" for mod in cube.modifiers):
+        raise AssertionError("bevel weighted normals missing")
+    if response.get("modifier_name") != "CustomBevel" or response.get("applied") is not False:
+        raise AssertionError(f"unexpected bevel response: {response}")
+
+    fresh_scene()
+    cube = create_cube("DefaultBevel")
+    assert_ok(
+        call("bevel_edges", {"object_name": "DefaultBevel", "width": 0.05}),
+        "default bevel modifier",
+    )
+    default_mod = next(mod for mod in cube.modifiers if mod.type == "BEVEL")
+    if default_mod.segments != 2 or default_mod.affect != "EDGES":
+        raise AssertionError("bevel defaults mismatch")
+    if default_mod.limit_method != "NONE":
+        raise AssertionError("angle_limit=None should bevel all edges")
+
+    fresh_scene()
+    cube = create_cube("VertexBevel")
+    assert_ok(
+        call(
+            "bevel_edges",
+            {
+                "object_name": "VertexBevel",
+                "width": 0.05,
+                "affect": "VERTICES",
+                "apply": False,
+            },
+        ),
+        "vertex bevel",
+    )
+    vertex_mod = next(mod for mod in cube.modifiers if mod.type == "BEVEL")
+    if vertex_mod.affect != "VERTICES":
+        raise AssertionError("bevel affect=VERTICES ignored")
+
+    fresh_scene()
+    cube = create_cube("AppliedBevel")
+    cube.scale = (2.0, 2.0, 2.0)
+    cube.rotation_euler = (0.2, 0.0, 0.3)
+    cube.location = (1.0, 2.0, 3.0)
+    bpy.context.view_layer.update()
+    before_counts = mesh_counts(cube)
+    transform_before = list(cube.location), list(cube.rotation_euler), list(cube.scale)
+    applied = assert_ok(
+        call(
+            "bevel_edges",
+            {"object_name": "AppliedBevel", "width": 0.1, "segments": 2, "apply": True},
+        ),
+        "apply bevel",
+    )
+    after_counts = mesh_counts(cube)
+    if after_counts["vertices"] <= before_counts["vertices"]:
+        raise AssertionError(f"applied bevel did not change geometry: {after_counts}")
+    if after_counts["faces"] <= before_counts["faces"]:
+        raise AssertionError("applied bevel did not add faces")
+    if any(mod.type == "BEVEL" for mod in cube.modifiers):
+        raise AssertionError("applied bevel modifier was not removed")
+    transform_after = list(cube.location), list(cube.rotation_euler), list(cube.scale)
+    if transform_after != transform_before:
+        raise AssertionError("apply bevel changed object transform")
+    if applied.get("applied") is not True:
+        raise AssertionError("apply=True response mismatch")
+    if applied.get("vertices") != after_counts["vertices"]:
+        raise AssertionError("apply bevel response counts mismatch")
+
+    fresh_scene()
+    cube = create_cube("BadBevel")
+    before = mesh_snapshot(cube)
+    for params, label in (
+        ({"object_name": "BadBevel"}, "missing width"),
+        ({"object_name": "BadBevel", "width": 0.0}, "zero width"),
+        ({"object_name": "BadBevel", "width": 0.1, "segments": 0}, "zero segments"),
+        (
+            {"object_name": "BadBevel", "width": 0.1, "affect": "FACES"},
+            "bad affect",
+        ),
+        (
+            {"object_name": "BadBevel", "width": 0.1, "angle_limit": 4.0},
+            "bad angle",
+        ),
+    ):
+        assert_error(call("bevel_edges", params), "InvalidParams", f"bevel {label}")
+    if cube.modifiers or mesh_snapshot(cube) != before:
+        raise AssertionError("invalid bevel changed modifiers or mesh")
+    missing = call("bevel_edges", {"object_name": "Missing", "width": 0.1})
+    assert_error(missing, "ObjectNotFound", "bevel missing object")
+    assert_ok(call("create_light", {"name": "BevelLamp", "light_type": "POINT"}), "lamp")
+    non_mesh = call("bevel_edges", {"object_name": "BevelLamp", "width": 0.1})
+    assert_error(non_mesh, "InvalidObjectType", "bevel non-mesh")
+
+    cube.hide_viewport = True
+    bpy.context.view_layer.update()
+    hidden = call("bevel_edges", {"object_name": "BadBevel", "width": 0.1})
+    assert_error_terms(hidden, "ObjectHidden", "bevel hidden", ("BadBevel", "hidden"))
+    if not cube.hide_viewport or cube.modifiers:
+        raise AssertionError("hidden bevel changed visibility or modifiers")
+    cube.hide_viewport = False
+    bpy.context.view_layer.update()
+
+    shared = bpy.data.objects.new("SharedBevel", cube.data)
+    bpy.context.scene.collection.objects.link(shared)
+    bpy.context.view_layer.update()
+    shared_before = mesh_snapshot(shared)
+    shared_error = call(
+        "bevel_edges",
+        {"object_name": "BadBevel", "width": 0.1, "apply": True},
+    )
+    assert_error_terms(
+        shared_error,
+        "SharedMesh",
+        "bevel shared mesh",
+        ("shared", "duplicate"),
+    )
+    if mesh_snapshot(cube) != before or mesh_snapshot(shared) != shared_before:
+        raise AssertionError("shared bevel changed mesh data")
+    if cube.modifiers:
+        raise AssertionError("shared bevel left modifiers")
+    bpy.data.objects.remove(shared, do_unlink=True)
+
+    empty = create_empty_mesh_object("EmptyBevel")
+    empty_error = call("bevel_edges", {"object_name": "EmptyBevel", "width": 0.1})
+    assert_error(empty_error, "EmptyMesh", "bevel empty mesh")
+    if empty.modifiers:
+        raise AssertionError("empty bevel added modifier")
+
+    fresh_scene()
+    create_cube("BevelTarget")
+    edited = create_cube("Edited")
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "Edited"}), "enter edit bevel")
+    assert_ok(
+        call(
+            "bevel_edges",
+            {"object_name": "BevelTarget", "width": 0.1, "apply": True},
+        ),
+        "bevel while edit",
+    )
+    if mesh_snapshot(bpy.data.objects["Edited"]) != edited_before:
+        raise AssertionError("bevel_edges changed object in EDIT mode")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("bevel_edges left wrong mode")
+
+
+def points_near(
+    left: list[tuple[float, float, float]],
+    right: list[tuple[float, float, float]],
+    tolerance: float = 1e-3,
+) -> bool:
+    """Compare ordered world vertex point lists within tolerance."""
+    return len(left) == len(right) and all(
+        near(a, b, tolerance) for a, b in zip(left, right, strict=True)
+    )
+
+
+def case_modeling_set_origin() -> None:
+    """set_origin changes pivots without moving visible geometry or other objects."""
+    cube = create_cube("GeoCube")
+    cube.location = (1.0, 2.0, 3.0)
+    cube.rotation_euler = (0.2, 0.1, 0.4)
+    cube.scale = (2.0, 1.5, 1.0)
+    other = create_cube("Other")
+    other.location = (-2.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    cube_points = world_vertex_points(cube)
+    other_before = mesh_snapshot(other)
+    cube.select_set(True)
+    other.select_set(True)
+    selection_before = sorted(item.name for item in bpy.context.selected_objects)
+    geometry_result = assert_ok(
+        call("set_origin", {"object_name": "GeoCube", "mode": "GEOMETRY"}),
+        "set geometry origin",
+    )
+    bpy.context.view_layer.update()
+    if not points_near(world_vertex_points(cube), cube_points):
+        raise AssertionError("set_origin GEOMETRY moved visible geometry")
+    geometry_center = world_bounds(cube)["center"]
+    if not near(cube.location, geometry_center, 1e-3):
+        raise AssertionError(f"GEOMETRY origin mismatch: {list(cube.location)}")
+    if mesh_snapshot(other) != other_before:
+        raise AssertionError("set_origin changed another selected object")
+    if sorted(item.name for item in bpy.context.selected_objects) != selection_before:
+        raise AssertionError("set_origin changed selection")
+    if not near(geometry_result.get("origin", []), list(cube.location), 1e-3):
+        raise AssertionError(f"set_origin response origin mismatch: {geometry_result}")
+
+    bpy.context.scene.cursor.location = (9.0, 9.0, 9.0)
+    cube_points = world_vertex_points(cube)
+    cursor_result = assert_ok(
+        call(
+            "set_origin",
+            {"object_name": "GeoCube", "mode": "CURSOR", "location": [1.0, 2.0, 3.0]},
+        ),
+        "set cursor origin",
+    )
+    bpy.context.view_layer.update()
+    if not points_near(world_vertex_points(cube), cube_points):
+        raise AssertionError("set_origin CURSOR moved visible geometry")
+    if not near(cube.location, (1.0, 2.0, 3.0), 1e-3):
+        raise AssertionError(f"CURSOR origin mismatch: {list(cube.location)}")
+    if not near(bpy.context.scene.cursor.location, (9.0, 9.0, 9.0), 1e-3):
+        raise AssertionError("set_origin CURSOR changed scene cursor permanently")
+    if not near(cursor_result.get("origin", []), [1.0, 2.0, 3.0], 1e-3):
+        raise AssertionError(f"cursor response mismatch: {cursor_result}")
+
+    fresh_scene()
+    world_cube = create_cube("WorldCube")
+    world_cube.location = (4.0, 5.0, 6.0)
+    world_cube.scale = (2.0, 2.0, 2.0)
+    bpy.context.scene.cursor.location = (7.0, 8.0, 9.0)
+    bpy.context.view_layer.update()
+    world_points = world_vertex_points(world_cube)
+    world_result = assert_ok(
+        call("set_origin", {"object_name": "WorldCube", "mode": "WORLD_ORIGIN"}),
+        "set world origin",
+    )
+    bpy.context.view_layer.update()
+    if not points_near(world_vertex_points(world_cube), world_points):
+        raise AssertionError("set_origin WORLD_ORIGIN moved visible geometry")
+    if not near(world_cube.location, (0.0, 0.0, 0.0), 1e-3):
+        raise AssertionError(f"WORLD_ORIGIN origin mismatch: {list(world_cube.location)}")
+    if not near(bpy.context.scene.cursor.location, (7.0, 8.0, 9.0), 1e-3):
+        raise AssertionError("set_origin WORLD_ORIGIN left cursor at world origin")
+    if not near(world_result.get("origin", []), [0.0, 0.0, 0.0], 1e-3):
+        raise AssertionError(f"world origin response mismatch: {world_result}")
+
+    fresh_scene()
+    wedge = create_primitive_object("WedgeGeom", "wedge", (2.0, 3.0, 4.0))
+    wedge_points = world_vertex_points(wedge)
+    assert_ok(
+        call("set_origin", {"object_name": "WedgeGeom", "mode": "GEOMETRY"}),
+        "wedge geometry",
+    )
+    geom_loc = list(wedge.location)
+    if not points_near(world_vertex_points(wedge), wedge_points):
+        raise AssertionError("wedge GEOMETRY moved geometry")
+    wedge2 = create_primitive_object("WedgeCom", "wedge", (2.0, 3.0, 4.0))
+    assert_ok(
+        call("set_origin", {"object_name": "WedgeCom", "mode": "CENTER_OF_MASS"}),
+        "wedge com",
+    )
+    if near(list(wedge2.location), geom_loc, 1e-3):
+        raise AssertionError("CENTER_OF_MASS produced same origin as GEOMETRY")
+
+    fresh_scene()
+    parent = create_cube("ParentOrigin")
+    parent.location = (2.0, 1.0, 0.0)
+    parent.rotation_euler = (0.0, 0.0, 0.7)
+    parent.scale = (2.0, 2.0, 2.0)
+    child = create_cube("ChildOrigin")
+    child.parent = parent
+    child.matrix_parent_inverse.identity()
+    child.location = (1.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    parent_before = mesh_snapshot(parent)
+    child_points = world_vertex_points(child)
+    assert_ok(
+        call("set_origin", {"object_name": "ChildOrigin", "mode": "GEOMETRY"}),
+        "parented origin",
+    )
+    bpy.context.view_layer.update()
+    if not points_near(world_vertex_points(child), child_points):
+        raise AssertionError("parented set_origin moved visible child geometry")
+    if mesh_snapshot(parent) != parent_before:
+        raise AssertionError("parented set_origin changed parent")
+
+    fresh_scene()
+    shared_owner = create_cube("OriginSharedA")
+    shared = bpy.data.objects.new("OriginSharedB", shared_owner.data)
+    bpy.context.scene.collection.objects.link(shared)
+    bpy.context.view_layer.update()
+    owner_before = mesh_snapshot(shared_owner)
+    shared_before = mesh_snapshot(shared)
+    shared_error = call(
+        "set_origin",
+        {"object_name": "OriginSharedA", "mode": "CURSOR", "location": [1, 2, 3]},
+    )
+    assert_error_terms(shared_error, "SharedMesh", "origin shared", ("shared", "duplicate"))
+    if mesh_snapshot(shared_owner) != owner_before or mesh_snapshot(shared) != shared_before:
+        raise AssertionError("shared set_origin changed data")
+    bpy.data.objects.remove(shared, do_unlink=True)
+
+    shared_owner.hide_viewport = True
+    bpy.context.view_layer.update()
+    hidden = call("set_origin", {"object_name": "OriginSharedA", "mode": "GEOMETRY"})
+    assert_error_terms(hidden, "ObjectHidden", "origin hidden", ("OriginSharedA", "hidden"))
+    if not shared_owner.hide_viewport:
+        raise AssertionError("hidden set_origin changed visibility")
+    shared_owner.hide_viewport = False
+
+    fresh_scene()
+    empty = create_empty_mesh_object("OriginEmpty")
+    assert_error(
+        call("set_origin", {"object_name": "OriginEmpty", "mode": "GEOMETRY"}),
+        "EmptyMesh",
+        "origin empty mesh",
+    )
+    assert_ok(call("create_light", {"name": "OriginLamp", "light_type": "POINT"}), "lamp")
+    assert_error(
+        call("set_origin", {"object_name": "OriginLamp", "mode": "GEOMETRY"}),
+        "InvalidObjectType",
+        "origin non-mesh",
+    )
+    assert_error(
+        call("set_origin", {"object_name": "Missing", "mode": "GEOMETRY"}),
+        "ObjectNotFound",
+        "origin missing",
+    )
+    cube = create_cube("ModeCube")
+    before_mode = mesh_snapshot(cube)
+    assert_error(
+        call("set_origin", {"object_name": "ModeCube", "mode": "NOPE"}),
+        "InvalidParams",
+        "origin bad mode",
+    )
+    assert_error(
+        call(
+            "set_origin",
+            {"object_name": "ModeCube", "mode": "GEOMETRY", "location": [1, 2, 3]},
+        ),
+        "InvalidParams",
+        "origin location wrong mode",
+    )
+    if mesh_snapshot(cube) != before_mode:
+        raise AssertionError("invalid set_origin changed mesh")
+    if empty.name not in bpy.data.objects:
+        raise AssertionError("empty object disappeared")
+
+    fresh_scene()
+    create_cube("OriginTarget")
+    edited = create_cube("Edited")
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "Edited"}), "enter edit origin")
+    assert_ok(
+        call("set_origin", {"object_name": "OriginTarget", "mode": "GEOMETRY"}),
+        "origin while edit",
+    )
+    if mesh_snapshot(bpy.data.objects["Edited"]) != edited_before:
+        raise AssertionError("set_origin changed object in EDIT mode")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("set_origin left wrong mode")
+
+
+def create_primitive_object(
+    name: str,
+    primitive_type: str,
+    size: tuple[float, float, float] = (2.0, 2.0, 2.0),
+) -> Any:
+    """Create a primitive via the addon handler and return the object."""
+    assert_ok(
+        call(
+            "create_primitive",
+            {"type": primitive_type, "name": name, "size": list(size)},
+        ),
+        f"create primitive {name}",
+    )
+    return bpy.data.objects[name]
+
+
+def case_modeling_get_bounding_box() -> None:
+    """get_bounding_box reports global bounds and preserves query context."""
+    parent = create_cube("Parent")
+    parent.location = (1.0, 2.0, 3.0)
+    parent.rotation_euler = (0.2, 0.1, 0.5)
+    parent.scale = (2.0, 2.0, 2.0)
+    child = create_cube("Child")
+    child.parent = parent
+    child.matrix_parent_inverse.identity()
+    child.location = (0.0, 1.0, 0.0)
+    child.rotation_euler = (0.0, 0.0, 0.3)
+    child.scale = (0.5, 1.0, 2.0)
+    extra = create_cube("Extra")
+    extra.location = (-4.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    extra_before = mesh_snapshot(extra)
+
+    no_children = assert_ok(
+        call("get_bounding_box", {"objects": ["Parent"], "include_children": False}),
+        "bounds no children",
+    )
+    if [item["name"] for item in no_children.get("objects", [])] != ["Parent"]:
+        raise AssertionError(f"include_children=False returned children: {no_children}")
+    parent_bounds = world_bounds(parent)
+    if not near(no_children["combined"]["min"], parent_bounds["min"], 1e-3):
+        raise AssertionError("Parent combined min mismatch")
+    if not near(no_children["combined"]["max"], parent_bounds["max"], 1e-3):
+        raise AssertionError("Parent combined max mismatch")
+
+    with_children = assert_ok(
+        call("get_bounding_box", {"objects": ["Parent"]}),
+        "bounds default children",
+    )
+    child_names = {item["name"] for item in with_children.get("objects", [])}
+    if child_names != {"Parent", "Child"}:
+        raise AssertionError(f"default include_children mismatch: {child_names}")
+    child_bounds = world_bounds(child)
+    expected_min = [
+        min(parent_bounds["min"][i], child_bounds["min"][i]) for i in range(3)
+    ]
+    expected_max = [
+        max(parent_bounds["max"][i], child_bounds["max"][i]) for i in range(3)
+    ]
+    if not near(with_children["combined"]["min"], expected_min, 1e-3):
+        raise AssertionError("parent+child combined min mismatch")
+    if not near(with_children["combined"]["max"], expected_max, 1e-3):
+        raise AssertionError("parent+child combined max mismatch")
+    if not near(
+        with_children["combined"]["dimensions"],
+        [expected_max[i] - expected_min[i] for i in range(3)],
+        1e-3,
+    ):
+        raise AssertionError("parent+child combined dimensions mismatch")
+
+    combined = assert_ok(
+        call(
+            "get_bounding_box",
+            {"objects": ["Parent", "Extra", "Parent"], "include_children": False},
+        ),
+        "bounds multiple deduped",
+    )
+    names = [item["name"] for item in combined.get("objects", [])]
+    if names != ["Parent", "Extra"]:
+        raise AssertionError(f"duplicate objects not deduped: {names}")
+    if mesh_snapshot(extra) != extra_before:
+        raise AssertionError("get_bounding_box changed Extra")
+
+    assert_ok(call("enter_edit_mode", {"name": "Parent"}), "enter edit bounds")
+    active_before = bpy.context.view_layer.objects.active.name
+    selected_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    assert_ok(call("get_bounding_box", {"objects": ["Parent"]}), "bounds while edit")
+    if bpy.context.object.mode != "EDIT":
+        raise AssertionError("get_bounding_box changed EDIT mode")
+    if bpy.context.view_layer.objects.active.name != active_before:
+        raise AssertionError("get_bounding_box changed active object")
+    if sorted(obj.name for obj in bpy.context.selected_objects) != selected_before:
+        raise AssertionError("get_bounding_box changed selection")
+    assert_ok(call("exit_edit_mode", {}), "exit edit bounds")
+
+    for params, label in (
+        ({"objects": []}, "empty objects"),
+        ({"objects": "Parent"}, "non-list objects"),
+    ):
+        assert_error(call("get_bounding_box", params), "InvalidParams", label)
+    missing = call("get_bounding_box", {"objects": ["Missing"]})
+    assert_error(missing, "ObjectNotFound", "bounds missing object")
+
+
+def case_modeling_snap_to_ground() -> None:
+    """snap_to_ground uses global bounds/origins and preserves other objects."""
+    cube = create_cube("Cube")
+    cube.location = (2.0, 3.0, 5.0)
+    cube.rotation_euler = (0.2, 0.3, 0.4)
+    cube.scale = (2.0, 1.5, 1.0)
+    other = create_cube("Other")
+    other.location = (5.0, 0.0, 1.0)
+    bpy.context.view_layer.update()
+    before_bounds = world_bounds(cube)
+    other_before = mesh_snapshot(other)
+    result = assert_ok(
+        call("snap_to_ground", {"objects": ["Cube"], "ground_z": 0.5}),
+        "snap to ground",
+    )
+    bpy.context.view_layer.update()
+    after_bounds = world_bounds(cube)
+    if not near((after_bounds["min"][2],), (0.5,), 1e-3):
+        raise AssertionError(f"snap ground_z mismatch: {after_bounds}")
+    if mesh_snapshot(other) != other_before:
+        raise AssertionError("snap_to_ground changed another object")
+    if not near(cube.rotation_euler, (0.2, 0.3, 0.4), 1e-4):
+        raise AssertionError("snap_to_ground changed rotation")
+    if not near(cube.scale, (2.0, 1.5, 1.0), 1e-4):
+        raise AssertionError("snap_to_ground changed scale")
+    moved = result.get("moved", [])
+    if len(moved) != 1 or moved[0]["name"] != "Cube":
+        raise AssertionError(f"unexpected snap response: {result}")
+    if abs(moved[0].get("delta_z", 0.0) - (0.5 - before_bounds["min"][2])) > 1e-3:
+        raise AssertionError(f"snap delta_z mismatch: {moved}")
+
+    fresh_scene()
+    cube = create_cube("DefaultSnap")
+    cube.location = (0.0, 0.0, 2.0)
+    assert_ok(call("snap_to_ground", {"objects": ["DefaultSnap"]}), "snap default")
+    bpy.context.view_layer.update()
+    if not near((world_bounds(cube)["min"][2],), (0.0,), 1e-3):
+        raise AssertionError("default snap ground_z/use_origin mismatch")
+
+    fresh_scene()
+    cube = create_cube("OriginSnap")
+    cube.location = (1.0, 2.0, 4.0)
+    cube.rotation_euler = (0.1, 0.2, 0.3)
+    cube.scale = (2.0, 1.0, 1.0)
+    assert_ok(
+        call(
+            "snap_to_ground",
+            {"objects": ["OriginSnap"], "ground_z": 1.0, "use_origin": True},
+        ),
+        "snap origin",
+    )
+    bpy.context.view_layer.update()
+    if not near((cube.matrix_world.translation.z,), (1.0,), 1e-3):
+        raise AssertionError("use_origin snap did not set world origin z")
+
+    fresh_scene()
+    parent = create_cube("SnapParent")
+    parent.location = (2.0, 1.0, 1.0)
+    parent.rotation_euler = (0.0, 0.0, 0.7)
+    parent.scale = (2.0, 2.0, 2.0)
+    child = create_cube("SnapChild")
+    child.parent = parent
+    child.matrix_parent_inverse.identity()
+    child.location = (1.0, 0.0, 1.0)
+    bpy.context.view_layer.update()
+    parent_before = mesh_snapshot(parent)
+    assert_ok(
+        call("snap_to_ground", {"objects": ["SnapChild"], "ground_z": 2.0}),
+        "snap parented",
+    )
+    bpy.context.view_layer.update()
+    if not near((world_bounds(child)["min"][2],), (2.0,), 1e-3):
+        raise AssertionError("parented snap did not use global bounds")
+    if mesh_snapshot(parent) != parent_before:
+        raise AssertionError("snap_to_ground changed parent")
+
+    fresh_scene()
+    target = create_cube("SnapTarget")
+    target.location = (0.0, 0.0, 3.0)
+    edited = create_cube("Edited")
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "Edited"}), "enter edit snap")
+    assert_ok(call("snap_to_ground", {"objects": ["SnapTarget"]}), "snap while edit")
+    if mesh_snapshot(bpy.data.objects["Edited"]) != edited_before:
+        raise AssertionError("snap_to_ground changed object in EDIT mode")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("snap_to_ground left wrong mode")
+    if not near((world_bounds(target)["min"][2],), (0.0,), 1e-3):
+        raise AssertionError("snap_to_ground failed while another edited")
+
+    fresh_scene()
+    cube = create_cube("BadSnap")
+    cube.location = (0.0, 0.0, 2.0)
+    bpy.context.view_layer.update()
+    before = mesh_snapshot(cube)
+    for params, label in (
+        ({"objects": []}, "empty objects"),
+        ({"objects": ["BadSnap"], "ground_z": "bad"}, "bad ground_z"),
+        ({"objects": ["BadSnap"], "use_origin": "yes"}, "bad use_origin"),
+        ({"objects": ["BadSnap", "BadSnap"]}, "duplicate object"),
+    ):
+        assert_error(call("snap_to_ground", params), "InvalidParams", label)
+    assert_error(
+        call("snap_to_ground", {"objects": ["Missing"]}),
+        "ObjectNotFound",
+        "snap missing",
+    )
+    if mesh_snapshot(cube) != before:
+        raise AssertionError("invalid snap_to_ground moved object")
+
+
+def case_modeling_align_objects() -> None:
+    """align_objects aligns global bounds/origins on one axis."""
+    first = create_cube("AlignA")
+    second = create_cube("AlignB")
+    third = create_cube("AlignOther")
+    second.location = (5.0, 0.0, 0.0)
+    second.rotation_euler = (0.0, 0.0, 0.3)
+    second.scale = (1.5, 0.5, 1.0)
+    third.location = (-4.0, 2.0, 0.0)
+    bpy.context.view_layer.update()
+    third_before = mesh_snapshot(third)
+    min_result = assert_ok(
+        call(
+            "align_objects",
+            {"objects": ["AlignA", "AlignB"], "axis": "X", "mode": "MIN", "target": 1.0},
+        ),
+        "align min",
+    )
+    bpy.context.view_layer.update()
+    if not near((world_bounds(first)["min"][0],), (1.0,), 1e-3):
+        raise AssertionError("align MIN first mismatch")
+    if not near((world_bounds(second)["min"][0],), (1.0,), 1e-3):
+        raise AssertionError("align MIN rotated/scaled mismatch")
+    if mesh_snapshot(third) != third_before:
+        raise AssertionError("align_objects changed unlisted object")
+    if min_result.get("axis") != "X" or min_result.get("mode") != "MIN":
+        raise AssertionError(f"align response mismatch: {min_result}")
+
+    assert_ok(
+        call(
+            "align_objects",
+            {"objects": ["AlignA", "AlignB"], "axis": "X", "mode": "CENTER", "target": 5.0},
+        ),
+        "align center",
+    )
+    bpy.context.view_layer.update()
+    for obj in (first, second):
+        if not near((world_bounds(obj)["center"][0],), (5.0,), 1e-3):
+            raise AssertionError(f"align CENTER mismatch for {obj.name}")
+
+    assert_ok(
+        call(
+            "align_objects",
+            {"objects": ["AlignA", "AlignB"], "axis": "X", "mode": "MAX", "target": 10.0},
+        ),
+        "align max",
+    )
+    bpy.context.view_layer.update()
+    for obj in (first, second):
+        if not near((world_bounds(obj)["max"][0],), (10.0,), 1e-3):
+            raise AssertionError(f"align MAX mismatch for {obj.name}")
+
+    assert_ok(
+        call(
+            "align_objects",
+            {"objects": ["AlignA", "AlignB"], "axis": "X", "mode": "ORIGIN", "target": 3.0},
+        ),
+        "align origin",
+    )
+    bpy.context.view_layer.update()
+    for obj in (first, second):
+        if not near((obj.matrix_world.translation.x,), (3.0,), 1e-3):
+            raise AssertionError(f"align ORIGIN mismatch for {obj.name}")
+
+    fresh_scene()
+    def_a = create_cube("DefaultA")
+    def_b = create_cube("DefaultB")
+    def_b.location = (4.0, 2.0, 5.0)
+    bpy.context.view_layer.update()
+    default_target = world_bounds(def_a)["min"][2]
+    assert_ok(
+        call("align_objects", {"objects": ["DefaultA", "DefaultB"]}),
+        "align defaults",
+    )
+    bpy.context.view_layer.update()
+    for obj in (def_a, def_b):
+        if not near((world_bounds(obj)["min"][2],), (default_target,), 1e-3):
+            raise AssertionError("align default Z MIN mismatch")
+
+    fresh_scene()
+    parent = create_cube("AlignParent")
+    parent.location = (1.0, 2.0, 0.0)
+    parent.rotation_euler = (0.0, 0.0, 0.7)
+    parent.scale = (2.0, 2.0, 2.0)
+    child = create_cube("AlignChild")
+    child.parent = parent
+    child.matrix_parent_inverse.identity()
+    child.location = (1.0, 0.0, 0.0)
+    other = create_cube("AlignPlain")
+    other.location = (0.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    parent_before = mesh_snapshot(parent)
+    assert_ok(
+        call(
+            "align_objects",
+            {
+                "objects": ["AlignChild", "AlignPlain"],
+                "axis": "X",
+                "mode": "MAX",
+                "target": 8.0,
+            },
+        ),
+        "align parented",
+    )
+    bpy.context.view_layer.update()
+    if not near((world_bounds(child)["max"][0],), (8.0,), 1e-3):
+        raise AssertionError("parented align did not use global bounds")
+    if mesh_snapshot(parent) != parent_before:
+        raise AssertionError("align_objects changed parent")
+
+    fresh_scene()
+    a = create_cube("ErrAlignA")
+    b = create_cube("ErrAlignB")
+    b.location = (3.0, 0.0, 0.0)
+    before_a = mesh_snapshot(a)
+    for params, label in (
+        ({"objects": ["ErrAlignA"]}, "one object"),
+        (
+            {"objects": ["ErrAlignA", "ErrAlignB"], "axis": "W"},
+            "bad axis",
+        ),
+        (
+            {"objects": ["ErrAlignA", "ErrAlignB"], "mode": "BAD"},
+            "bad mode",
+        ),
+        (
+            {"objects": ["ErrAlignA", "ErrAlignB"], "target": "bad"},
+            "bad target",
+        ),
+    ):
+        assert_error(call("align_objects", params), "InvalidParams", label)
+    assert_error(
+        call("align_objects", {"objects": ["ErrAlignA", "Missing"]}),
+        "ObjectNotFound",
+        "align missing",
+    )
+    if mesh_snapshot(a) != before_a:
+        raise AssertionError("invalid align changed objects")
+
+    fresh_scene()
+    create_cube("EditAlignA")
+    target_b = create_cube("EditAlignB")
+    target_b.location = (3.0, 0.0, 0.0)
+    edited = create_cube("Edited")
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "Edited"}), "enter edit align")
+    assert_ok(
+        call("align_objects", {"objects": ["EditAlignA", "EditAlignB"], "axis": "X"}),
+        "align while edit",
+    )
+    if mesh_snapshot(bpy.data.objects["Edited"]) != edited_before:
+        raise AssertionError("align_objects changed object in EDIT mode")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("align_objects left wrong mode")
+
+
+def gap_check(a: Any, b: Any, axis_index: int, expected_gap: float) -> None:
+    """Assert the world-space bbox gap between two objects along an axis."""
+    gap = world_bounds(b)["min"][axis_index] - world_bounds(a)["max"][axis_index]
+    if abs(gap - expected_gap) > 1e-3:
+        raise AssertionError(f"expected gap {expected_gap}, got {gap}")
+
+
+def case_modeling_distribute_objects() -> None:
+    """distribute_objects spaces world bounds or world origins on an axis."""
+    a = create_cube("DistA")
+    b = create_cube("DistB")
+    c = create_cube("DistC")
+    other = create_cube("DistOther")
+    a.location = (-5.0, 0.0, 0.0)
+    b.location = (0.0, 0.0, 0.0)
+    c.location = (8.0, 0.0, 0.0)
+    a.scale = (2.0, 1.0, 1.0)
+    b.scale = (1.0, 2.0, 1.0)
+    c.scale = (3.0, 1.0, 1.0)
+    b.rotation_euler = (0.0, 0.0, 0.2)
+    other.location = (20.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    other_before = mesh_snapshot(other)
+    transforms_before = [(list(obj.rotation_euler), list(obj.scale)) for obj in (a, b, c)]
+    result = assert_ok(
+        call(
+            "distribute_objects",
+            {
+                "objects": ["DistA", "DistB", "DistC"],
+                "axis": "X",
+                "spacing": 1.0,
+                "start": 0.0,
+            },
+        ),
+        "distribute spacing",
+    )
+    bpy.context.view_layer.update()
+    if not near((world_bounds(a)["min"][0],), (0.0,), 1e-3):
+        raise AssertionError("spacing start did not set first min edge")
+    gap_check(a, b, 0, 1.0)
+    gap_check(b, c, 0, 1.0)
+    if mesh_snapshot(other) != other_before:
+        raise AssertionError("distribute_objects changed unlisted object")
+    transforms_after = [(list(obj.rotation_euler), list(obj.scale)) for obj in (a, b, c)]
+    if any(
+        not near(before_rot, after_rot, 1e-4) or not near(before_scale, after_scale, 1e-4)
+        for (before_rot, before_scale), (after_rot, after_scale) in zip(
+            transforms_before, transforms_after, strict=True
+        )
+    ):
+        raise AssertionError("distribute_objects changed rotation/scale")
+    if len(result.get("positions", [])) != 3:
+        raise AssertionError(f"distribute positions missing: {result}")
+    expected_centers = [world_bounds(obj)["center"][0] for obj in (a, b, c)]
+    if not near(result["positions"], expected_centers, 1e-3):
+        raise AssertionError("distribute positions are not world centers")
+
+    fresh_scene()
+    a = create_cube("SpacingA")
+    b = create_cube("SpacingB")
+    a.location = (5.0, 0.0, 0.0)
+    b.location = (12.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    a_bounds_before = world_bounds(a)
+    assert_ok(
+        call(
+            "distribute_objects",
+            {"objects": ["SpacingA", "SpacingB"], "axis": "X", "spacing": 0.5},
+        ),
+        "distribute spacing default start",
+    )
+    bpy.context.view_layer.update()
+    if not near(world_bounds(a)["min"], a_bounds_before["min"], 1e-3):
+        raise AssertionError("spacing without start moved first object")
+    gap_check(a, b, 0, 0.5)
+
+    fresh_scene()
+    a = create_cube("RangeA")
+    b = create_cube("RangeB")
+    c = create_cube("RangeC")
+    a.location = (2.0, 3.0, 0.0)
+    b.location = (-2.0, -4.0, 0.0)
+    c.location = (8.0, 1.0, 0.0)
+    bpy.context.view_layer.update()
+    range_result = assert_ok(
+        call(
+            "distribute_objects",
+            {
+                "objects": ["RangeA", "RangeB", "RangeC"],
+                "axis": "Y",
+                "start": -2.0,
+                "end": 4.0,
+            },
+        ),
+        "distribute range",
+    )
+    bpy.context.view_layer.update()
+    for obj, expected_y in zip((a, b, c), (-2.0, 1.0, 4.0), strict=True):
+        if not near((obj.matrix_world.translation.y,), (expected_y,), 1e-3):
+            raise AssertionError(f"range mode world Y mismatch for {obj.name}")
+    if not near(range_result.get("positions", []), [-2.0, 1.0, 4.0], 1e-3):
+        raise AssertionError("range mode positions mismatch")
+
+    fresh_scene()
+    parent = create_cube("DistParent")
+    parent.location = (1.0, 2.0, 0.0)
+    parent.rotation_euler = (0.0, 0.0, 0.7)
+    parent.scale = (2.0, 2.0, 2.0)
+    child_a = create_cube("DistChildA")
+    child_b = create_cube("DistChildB")
+    for child, local_x in ((child_a, 1.0), (child_b, 3.0)):
+        child.parent = parent
+        child.matrix_parent_inverse.identity()
+        child.location = (local_x, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    parent_before = mesh_snapshot(parent)
+    assert_ok(
+        call(
+            "distribute_objects",
+            {
+                "objects": ["DistChildA", "DistChildB"],
+                "axis": "X",
+                "start": -1.0,
+                "end": 3.0,
+            },
+        ),
+        "distribute parented range",
+    )
+    bpy.context.view_layer.update()
+    if not near((child_a.matrix_world.translation.x,), (-1.0,), 1e-3):
+        raise AssertionError("parented range start mismatch")
+    if not near((child_b.matrix_world.translation.x,), (3.0,), 1e-3):
+        raise AssertionError("parented range end mismatch")
+    if mesh_snapshot(parent) != parent_before:
+        raise AssertionError("distribute_objects changed parent")
+
+    fresh_scene()
+    create_cube("EditDistA")
+    target_b = create_cube("EditDistB")
+    target_b.location = (4.0, 0.0, 0.0)
+    edited = create_cube("Edited")
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "Edited"}), "enter edit distribute")
+    assert_ok(
+        call(
+            "distribute_objects",
+            {"objects": ["EditDistA", "EditDistB"], "axis": "X", "spacing": 0.5},
+        ),
+        "distribute while edit",
+    )
+    if mesh_snapshot(bpy.data.objects["Edited"]) != edited_before:
+        raise AssertionError("distribute_objects changed object in EDIT mode")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("distribute_objects left wrong mode")
+
+    fresh_scene()
+    bad_a = create_cube("ErrDistA")
+    bad_b = create_cube("ErrDistB")
+    bad_b.location = (3.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    before_a = mesh_snapshot(bad_a)
+    before_b = mesh_snapshot(bad_b)
+    for params, label in (
+        ({"objects": ["ErrDistA"]}, "one object"),
+        ({"objects": ["ErrDistA", "ErrDistB"]}, "no spacing or range"),
+        (
+            {"objects": ["ErrDistA", "ErrDistB"], "spacing": 0.0},
+            "zero spacing",
+        ),
+        (
+            {"objects": ["ErrDistA", "ErrDistB"], "spacing": 0.5, "end": 4.0},
+            "spacing with end",
+        ),
+        (
+            {"objects": ["ErrDistA", "ErrDistB"], "start": 0.0},
+            "start without end",
+        ),
+        (
+            {"objects": ["ErrDistA", "ErrDistB"], "axis": "W", "spacing": 0.5},
+            "bad axis",
+        ),
+    ):
+        assert_error(call("distribute_objects", params), "InvalidParams", label)
+    assert_error(
+        call(
+            "distribute_objects",
+            {"objects": ["ErrDistA", "Missing"], "spacing": 0.5},
+        ),
+        "ObjectNotFound",
+        "distribute missing",
+    )
+    if mesh_snapshot(bad_a) != before_a or mesh_snapshot(bad_b) != before_b:
+        raise AssertionError("invalid distribute_objects moved objects")
+
+
+def case_modeling_duplicate_along_axis() -> None:
+    """duplicate_along_axis applies world offsets and linked/unlinked data."""
+    source = create_cube("Post")
+    source.location = (1.0, 2.0, 3.0)
+    source.rotation_euler = (0.2, 0.1, 0.3)
+    source.scale = (1.5, 1.0, 2.0)
+    other = create_cube("Bystander")
+    other.location = (0.0, 5.0, 0.0)
+    bpy.context.view_layer.update()
+    source_before = mesh_snapshot(source)
+    other_before = mesh_snapshot(other)
+    response = assert_ok(
+        call(
+            "duplicate_along_axis",
+            {
+                "object_name": "Post",
+                "count": 3,
+                "offset": [2.0, 0.0, 0.0],
+                "name_prefix": "Copy",
+            },
+        ),
+        "duplicate along axis",
+    )
+    expected_names = ["Copy_001", "Copy_002", "Copy_003"]
+    if response.get("created") != expected_names:
+        raise AssertionError(f"unexpected duplicate names: {response}")
+    source_world = list(source.matrix_world.translation)
+    for index, name in enumerate(expected_names, start=1):
+        copy = bpy.data.objects.get(name)
+        if copy is None or copy.data is source.data:
+            raise AssertionError(f"copy {name} missing or shares mesh data")
+        bpy.context.view_layer.update()
+        expected = [
+            source_world[axis] + ([2.0, 0.0, 0.0][axis] * index) for axis in range(3)
+        ]
+        if not near(copy.matrix_world.translation, expected, 1e-3):
+            raise AssertionError(
+                f"copy {name} world offset mismatch: {list(copy.matrix_world.translation)}"
+            )
+        if not near(copy.rotation_euler, source.rotation_euler, 1e-4):
+            raise AssertionError(f"copy {name} rotation mismatch")
+        if not near(copy.scale, source.scale, 1e-4):
+            raise AssertionError(f"copy {name} scale mismatch")
+    if mesh_snapshot(source) != source_before:
+        raise AssertionError("duplicate_along_axis changed source")
+    if mesh_snapshot(other) != other_before:
+        raise AssertionError("duplicate_along_axis changed unrelated object")
+
+    fresh_scene()
+    parent = create_cube("DupParent")
+    parent.location = (2.0, 1.0, 0.0)
+    parent.rotation_euler = (0.0, 0.0, 0.7)
+    parent.scale = (2.0, 2.0, 2.0)
+    child = create_cube("DupChild")
+    child.parent = parent
+    child.matrix_parent_inverse.identity()
+    child.location = (1.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    parent_before = mesh_snapshot(parent)
+    child_world = list(child.matrix_world.translation)
+    assert_ok(
+        call(
+            "duplicate_along_axis",
+            {
+                "object_name": "DupChild",
+                "count": 2,
+                "offset": [1.0, 0.0, 0.0],
+                "name_prefix": "ChildCopy",
+            },
+        ),
+        "duplicate parented",
+    )
+    for index, name in enumerate(("ChildCopy_001", "ChildCopy_002"), start=1):
+        copy = bpy.data.objects.get(name)
+        if copy is None:
+            raise AssertionError(f"parented copy {name} missing")
+        expected = [
+            child_world[axis] + ([1.0, 0.0, 0.0][axis] * index) for axis in range(3)
+        ]
+        if not near(copy.matrix_world.translation, expected, 1e-3):
+            raise AssertionError(f"parented copy {name} world offset mismatch")
+        if copy.parent != parent:
+            raise AssertionError(f"parented copy {name} lost parent")
+    if mesh_snapshot(parent) != parent_before:
+        raise AssertionError("duplicate_along_axis changed parent")
+
+    fresh_scene()
+    linked_source = create_cube("LinkedSource")
+    assert_ok(
+        call(
+            "duplicate_along_axis",
+            {
+                "object_name": "LinkedSource",
+                "count": 1,
+                "offset": [0.0, 1.0, 0.0],
+                "name_prefix": "LinkedCopy",
+                "linked": True,
+            },
+        ),
+        "duplicate linked",
+    )
+    linked_copy = bpy.data.objects["LinkedCopy_001"]
+    if linked_copy.data is not linked_source.data:
+        raise AssertionError("linked=True did not share mesh data")
+
+    fresh_scene()
+    source = create_cube("ErrDup")
+    count_before = len(bpy.data.objects)
+    for params, label in (
+        (
+            {"object_name": "ErrDup", "count": 0, "offset": [1, 0, 0]},
+            "zero count",
+        ),
+        (
+            {"object_name": "ErrDup", "count": 1001, "offset": [1, 0, 0]},
+            "too many",
+        ),
+        (
+            {"object_name": "ErrDup", "count": 1, "offset": [1, 0]},
+            "bad offset",
+        ),
+        (
+            {"object_name": "ErrDup", "count": 1, "offset": [1, 0, 0], "name_prefix": ""},
+            "empty prefix",
+        ),
+    ):
+        assert_error(call("duplicate_along_axis", params), "InvalidParams", label)
+    assert_error(
+        call(
+            "duplicate_along_axis",
+            {"object_name": "Missing", "count": 1, "offset": [1, 0, 0]},
+        ),
+        "ObjectNotFound",
+        "duplicate missing",
+    )
+    if len(bpy.data.objects) != count_before:
+        raise AssertionError("invalid duplicate_along_axis created objects")
+
+    fresh_scene()
+    create_cube("DupTarget")
+    edited = create_cube("Edited")
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "Edited"}), "enter edit duplicate")
+    assert_ok(
+        call(
+            "duplicate_along_axis",
+            {"object_name": "DupTarget", "count": 1, "offset": [1, 0, 0]},
+        ),
+        "duplicate while edit",
+    )
+    if mesh_snapshot(bpy.data.objects["Edited"]) != edited_before:
+        raise AssertionError("duplicate_along_axis changed object in EDIT mode")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("duplicate_along_axis left wrong mode")
+
+
+def case_modeling_create_component_group() -> None:
+    """create_component_group parents children keeping world transforms."""
+    parent = create_cube("ExistingParent")
+    parent.location = (1.0, 2.0, 0.0)
+    parent.rotation_euler = (0.0, 0.0, 0.5)
+    parent.scale = (2.0, 2.0, 2.0)
+    child_a = create_cube("ChildA")
+    child_a.parent = parent
+    child_a.matrix_parent_inverse.identity()
+    child_a.location = (1.0, 0.0, 0.0)
+    child_b = create_cube("ChildB")
+    child_b.location = (-2.0, 1.0, 3.0)
+    child_b.rotation_euler = (0.1, 0.2, 0.3)
+    child_b.scale = (1.5, 0.5, 2.0)
+    other = create_cube("GroupOther")
+    other.location = (5.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    points_a = world_vertex_points(child_a)
+    points_b = world_vertex_points(child_b)
+    parent_before = mesh_snapshot(parent)
+    other_before = mesh_snapshot(other)
+    response = assert_ok(
+        call(
+            "create_component_group",
+            {
+                "name": "Robot",
+                "children": ["ChildA", "ChildB"],
+                "collection": "RobotCol",
+                "metadata": {"role": "group"},
+            },
+        ),
+        "component group",
+    )
+    empty = bpy.data.objects.get("Robot")
+    if empty is None or empty.type != "EMPTY":
+        raise AssertionError("component group empty missing")
+    if child_a.parent != empty or child_b.parent != empty:
+        raise AssertionError("children not parented to group")
+    bpy.context.view_layer.update()
+    if not points_near(world_vertex_points(child_a), points_a):
+        raise AssertionError("component group moved parented child geometry")
+    if not points_near(world_vertex_points(child_b), points_b):
+        raise AssertionError("component group moved child geometry")
+    collection = bpy.data.collections.get("RobotCol")
+    if collection is None or empty.name not in collection.objects:
+        raise AssertionError("component group collection missing")
+    if {item.name for item in empty.users_collection} != {"RobotCol"}:
+        raise AssertionError(
+            f"group linked to wrong collections: {[c.name for c in empty.users_collection]}"
+        )
+    if "role" not in str(empty.get("mcp:metadata", "")):
+        raise AssertionError("group metadata missing")
+    if mesh_snapshot(parent) != parent_before:
+        raise AssertionError("create_component_group changed existing parent")
+    if mesh_snapshot(other) != other_before:
+        raise AssertionError("create_component_group changed unrelated object")
+    if response.get("children") != ["ChildA", "ChildB"]:
+        raise AssertionError(f"unexpected group response: {response}")
+
+    solo = assert_ok(call("create_component_group", {"name": "SoloGroup"}), "solo group")
+    if "SoloGroup" not in bpy.data.objects or solo.get("children") != []:
+        raise AssertionError("solo component group mismatch")
+
+    fresh_scene()
+    keep = create_cube("KeepChild")
+    bpy.context.view_layer.update()
+    keep_before = mesh_snapshot(keep)
+    count_before = len(bpy.data.objects)
+    assert_error(
+        call(
+            "create_component_group",
+            {"name": "BrokenGroup", "children": ["KeepChild", "Missing"]},
+        ),
+        "ObjectNotFound",
+        "group missing child",
+    )
+    if "BrokenGroup" in bpy.data.objects or len(bpy.data.objects) != count_before:
+        raise AssertionError("missing child left group object behind")
+    if keep.parent is not None or mesh_snapshot(keep) != keep_before:
+        raise AssertionError("missing child partially parented existing child")
+    for params, label in (
+        ({"name": "BadChildren", "children": "KeepChild"}, "non-list children"),
+        ({"name": "BadChildType", "children": [123]}, "non-string child"),
+        ({"name": "BadMetadata", "metadata": "bad"}, "bad metadata"),
+        ({"name": "BadCollection", "collection": ""}, "empty collection"),
+    ):
+        assert_error(call("create_component_group", params), "InvalidParams", label)
+
+    fresh_scene()
+    create_cube("GroupTarget")
+    edited = create_cube("Edited")
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "Edited"}), "enter edit group")
+    assert_ok(
+        call("create_component_group", {"name": "EditGroup", "children": ["GroupTarget"]}),
+        "group while edit",
+    )
+    if mesh_snapshot(bpy.data.objects["Edited"]) != edited_before:
+        raise AssertionError("create_component_group changed object in EDIT mode")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("create_component_group left wrong mode")
+
+
+def raw_metadata(obj: Any, namespace: str = "mcp") -> dict[str, Any]:
+    """Decode metadata JSON stored on an object."""
+    value = obj.get(f"{namespace}:metadata")
+    return json.loads(value) if isinstance(value, str) and value else {}
+
+
+def write_raw_metadata(obj: Any, data: dict[str, Any], namespace: str = "mcp") -> None:
+    """Write metadata using the addon storage format."""
+    obj[f"{namespace}:metadata"] = json.dumps(data)
+    for key, value in data.items():
+        if isinstance(value, str | int | float | bool):
+            obj[f"{namespace}:{key}"] = value
+
+
+def case_modeling_set_object_metadata() -> None:
+    """set_object_metadata merges/replaces atomically with namespaces."""
+    first = create_cube("MetaA")
+    second = create_cube("MetaB")
+    third = create_cube("MetaC")
+    first_before = mesh_snapshot(first)
+    second_before = mesh_snapshot(second)
+    third_before = mesh_snapshot(third)
+    response = assert_ok(
+        call(
+            "set_object_metadata",
+            {
+                "objects": ["MetaA", "MetaB"],
+                "metadata": {"role": "part", "weight": 2.5},
+            },
+        ),
+        "set metadata",
+    )
+    for obj in (first, second):
+        if raw_metadata(obj) != {"role": "part", "weight": 2.5}:
+            raise AssertionError(f"metadata mismatch on {obj.name}: {raw_metadata(obj)}")
+        if obj.get("mcp:role") != "part" or abs(float(obj.get("mcp:weight")) - 2.5) > 1e-6:
+            raise AssertionError(f"scalar metadata keys missing on {obj.name}")
+    if raw_metadata(third):
+        raise AssertionError("metadata leaked to unlisted object")
+    if mesh_snapshot(first) != first_before or mesh_snapshot(second) != second_before:
+        raise AssertionError("set_object_metadata changed geometry")
+    if mesh_snapshot(third) != third_before:
+        raise AssertionError("set_object_metadata changed unrelated geometry")
+    if response.get("namespace") != "mcp" or len(response.get("objects", [])) != 2:
+        raise AssertionError(f"unexpected metadata response: {response}")
+
+    assert_ok(
+        call(
+            "set_object_metadata",
+            {"objects": ["MetaA"], "metadata": {"role": "new"}},
+        ),
+        "merge metadata",
+    )
+    if raw_metadata(first) != {"role": "new", "weight": 2.5}:
+        raise AssertionError(f"merge metadata result mismatch: {raw_metadata(first)}")
+
+    assert_ok(
+        call(
+            "set_object_metadata",
+            {"objects": ["MetaA"], "metadata": {"x": 1}, "namespace": "custom"},
+        ),
+        "custom namespace metadata",
+    )
+    assert_ok(
+        call(
+            "set_object_metadata",
+            {
+                "objects": ["MetaA"],
+                "metadata": {"y": 2},
+                "namespace": "custom",
+                "merge": False,
+            },
+        ),
+        "replace metadata",
+    )
+    if raw_metadata(first, "custom") != {"y": 2}:
+        raise AssertionError(
+            f"merge=False did not replace metadata: {raw_metadata(first, 'custom')}"
+        )
+    if first.get("custom:x") is not None:
+        raise AssertionError("merge=False left stale scalar custom:x key")
+    if raw_metadata(first, "mcp") != {"role": "new", "weight": 2.5}:
+        raise AssertionError("custom namespace changed mcp metadata")
+
+    fresh_scene()
+    keep = create_cube("MetaKeep")
+    write_raw_metadata(keep, {"old": True})
+    snapshot = mesh_snapshot(keep)
+    assert_error(
+        call(
+            "set_object_metadata",
+            {"objects": ["MetaKeep", "Missing"], "metadata": {"new": 1}},
+        ),
+        "ObjectNotFound",
+        "metadata missing object",
+    )
+    if raw_metadata(keep) != {"old": True} or mesh_snapshot(keep) != snapshot:
+        raise AssertionError("failed metadata update changed existing object")
+    for params, label in (
+        ({"objects": [], "metadata": {"a": 1}}, "empty objects"),
+        ({"objects": ["MetaKeep"], "metadata": {}}, "empty metadata"),
+        ({"objects": ["MetaKeep"], "metadata": "bad"}, "non-dict metadata"),
+        ({"objects": ["MetaKeep"], "metadata": {"a": 1}, "namespace": ""}, "empty namespace"),
+        (
+            {"objects": ["MetaKeep"], "metadata": {"a": 1}, "merge": "yes"},
+            "bad merge flag",
+        ),
+    ):
+        assert_error(call("set_object_metadata", params), "InvalidParams", label)
+    if raw_metadata(keep) != {"old": True}:
+        raise AssertionError("invalid metadata call changed existing object")
+
+    fresh_scene()
+    create_cube("MetaTarget")
+    edited = create_cube("Edited")
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "Edited"}), "enter edit metadata")
+    assert_ok(
+        call("set_object_metadata", {"objects": ["MetaTarget"], "metadata": {"a": 1}}),
+        "metadata while edit",
+    )
+    if mesh_snapshot(bpy.data.objects["Edited"]) != edited_before:
+        raise AssertionError("set_object_metadata changed object in EDIT mode")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("set_object_metadata left wrong mode")
+
+
+def case_modeling_find_objects() -> None:
+    """find_objects filters by name, type, material, metadata, and bounds."""
+    alpha = create_cube("Alpha")
+    beta = create_cube("Beta")
+    alpha.location = (1.0, 0.0, 0.0)
+    beta.location = (-5.0, 0.0, 0.0)
+    mat_a = bpy.data.materials.new("MatA")
+    material_b = bpy.data.materials.new("MatB")
+    alpha.data.materials.append(mat_a)
+    beta.data.materials.append(material_b)
+    write_raw_metadata(alpha, {"tag": "alpha", "group": 1})
+    write_raw_metadata(beta, {"tag": "beta", "group": 2})
+    bpy.context.view_layer.update()
+    lamp = bpy.data.objects.new("FindLamp", bpy.data.lights.new("FindLampData", "POINT"))
+    bpy.context.scene.collection.objects.link(lamp)
+    lamp.location = (10.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+
+    def names_for(params: dict[str, Any], label: str) -> list[str]:
+        result = assert_ok(call("find_objects", params), label)
+        if result.get("count") != len(result.get("objects", [])):
+            raise AssertionError(f"count mismatch in {label}: {result}")
+        return [item["name"] for item in result["objects"]]
+
+    if names_for({"name_contains": "alp"}, "name filter") != ["Alpha"]:
+        raise AssertionError("name_contains filter failed")
+    if set(names_for({"object_type": "MESH"}, "type filter")) != {"Alpha", "Beta"}:
+        raise AssertionError("object_type filter failed")
+    if set(names_for({"object_type": "mesh"}, "lowercase type filter")) != {"Alpha", "Beta"}:
+        raise AssertionError("case-insensitive object_type filter failed")
+    if names_for({"material_name": "MatA"}, "material filter") != ["Alpha"]:
+        raise AssertionError("material_name filter failed")
+    if names_for({"metadata": {"tag": "alpha"}}, "metadata filter") != ["Alpha"]:
+        raise AssertionError("metadata filter failed")
+    if names_for({"metadata": {"group": 2}}, "metadata int filter") != ["Beta"]:
+        raise AssertionError("metadata int filter failed")
+    if names_for({"metadata": {"tag": "missing"}}, "metadata empty filter") != []:
+        raise AssertionError("metadata missing filter returned results")
+    if names_for(
+        {
+            "within_bounds": [[0.5, -1.0, -1.0], [1.5, 1.0, 1.0]],
+            "object_type": "MESH",
+        },
+        "bounds filter",
+    ) != ["Alpha"]:
+        raise AssertionError("within_bounds filter failed")
+
+    alpha.location = (3.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    if names_for(
+        {
+            "within_bounds": [[2.5, -1.0, -1.0], [3.5, 1.0, 1.0]],
+            "object_type": "MESH",
+        },
+        "bounds filter moved",
+    ) != ["Alpha"]:
+        raise AssertionError("within_bounds used stale transform")
+
+    parent = create_cube("FindParent")
+    parent.location = (4.0, 0.0, 0.0)
+    parent.rotation_euler = (0.0, 0.0, 0.6)
+    parent.scale = (2.0, 2.0, 2.0)
+    child = create_cube("FindChild")
+    child.parent = parent
+    child.matrix_parent_inverse.identity()
+    child.location = (1.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    expected_child = world_bounds(child)["center"]
+    found_child = names_for(
+        {
+            "name_contains": "FindChild",
+            "within_bounds": [
+                [expected_child[0] - 0.1, expected_child[1] - 0.1, expected_child[2] - 0.1],
+                [expected_child[0] + 0.1, expected_child[1] + 0.1, expected_child[2] + 0.8],
+            ],
+        },
+        "parented bounds filter",
+    )
+    if found_child != ["FindChild"]:
+        raise AssertionError(f"parented bounds filter failed: {found_child}")
+
+    for name in ("LimitA", "LimitB", "LimitC"):
+        create_cube(name)
+    limited = assert_ok(
+        call("find_objects", {"name_contains": "Limit", "limit": 2}),
+        "limit filter",
+    )
+    if limited.get("count") != 2 or len(limited.get("objects", [])) != 2:
+        raise AssertionError(f"limit filter failed: {limited}")
+    all_matches = assert_ok(call("find_objects", {"name_contains": "Limit"}), "all limits")
+    if all_matches.get("count") != 3:
+        raise AssertionError("default limit/name filter failed")
+
+    assert_ok(call("enter_edit_mode", {"name": "Beta"}), "enter edit find")
+    active_before = bpy.context.view_layer.objects.active.name
+    selected_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    assert_ok(call("find_objects", {"name_contains": "Beta"}), "find while edit")
+    if bpy.context.object.mode != "EDIT":
+        raise AssertionError("find_objects changed EDIT mode")
+    if bpy.context.view_layer.objects.active.name != active_before:
+        raise AssertionError("find_objects changed active object")
+    if sorted(obj.name for obj in bpy.context.selected_objects) != selected_before:
+        raise AssertionError("find_objects changed selection")
+    assert_ok(call("exit_edit_mode", {}), "exit edit find")
+
+    for params, label in (
+        ({"name_contains": ""}, "empty name filter"),
+        ({"material_name": ""}, "empty material filter"),
+        ({"metadata": {}}, "empty metadata filter"),
+        ({"object_type": "BOGUS"}, "bad object type"),
+        ({"within_bounds": [[0, 0], [1, 1]]}, "bad bounds shape"),
+        ({"within_bounds": [[2, 0, 0], [1, 1, 1]]}, "inverted bounds"),
+        ({"limit": 0}, "zero limit"),
+    ):
+        assert_error(call("find_objects", params), "InvalidParams", label)
+
+
+def case_modeling_validate_model() -> None:
+    """validate_model detects floating, missing material, and overlapping meshes."""
+    fresh_scene()
+    cube = create_primitive_object("GoodCube", "cube", (2.0, 2.0, 2.0))
+    cube.location = (0.0, 0.0, 1.0)
+    cube.data.materials.append(bpy.data.materials.new("GoodMat"))
+    bpy.context.view_layer.update()
+    clean = assert_ok(call("validate_model", {"objects": ["GoodCube"]}), "valid model")
+    if clean.get("valid") is not True or clean.get("issues") != []:
+        raise AssertionError(f"false warning on clean cube: {clean}")
+    if clean.get("checked") != 1:
+        raise AssertionError(f"checked count mismatch: {clean}")
+
+    cube.location = (0.0, 0.0, 2.5)
+    bpy.context.view_layer.update()
+    floating = assert_ok(call("validate_model", {"objects": ["GoodCube"]}), "floating model")
+    issue_types = [issue.get("type") for issue in floating.get("issues", [])]
+    if floating.get("valid") is not False or "FloatingObject" not in issue_types:
+        raise AssertionError(f"floating object not detected: {floating}")
+    if any(issue.get("object") != "GoodCube" for issue in floating.get("issues", [])):
+        raise AssertionError(f"floating issue wrong object: {floating}")
+    grounded = assert_ok(
+        call("validate_model", {"objects": ["GoodCube"], "ground_z": 1.5}),
+        "ground_z threshold",
+    )
+    if grounded.get("valid") is not True:
+        raise AssertionError(f"ground_z parameter not applied: {grounded}")
+
+    fresh_scene()
+    no_mat = create_primitive_object("NoMat", "cube", (2.0, 2.0, 2.0))
+    no_mat.location = (0.0, 0.0, 1.0)
+    bpy.context.view_layer.update()
+    missing = assert_ok(call("validate_model", {"objects": ["NoMat"]}), "missing material")
+    if [issue.get("type") for issue in missing.get("issues", [])] != ["MissingMaterial"]:
+        raise AssertionError(f"missing material not detected: {missing}")
+
+    fresh_scene()
+    overlap_a = create_primitive_object("OverlapA", "cube", (2.0, 2.0, 2.0))
+    overlap_b = create_primitive_object("OverlapB", "cube", (2.0, 2.0, 2.0))
+    overlap_a.location = (1.0, 0.0, 1.0)
+    overlap_b.location = (1.8, 0.0, 1.0)
+    overlap_a.data.materials.append(bpy.data.materials.new("MatOverlapA"))
+    overlap_b.data.materials.append(bpy.data.materials.new("MatOverlapB"))
+    bpy.context.view_layer.update()
+    overlaps = assert_ok(
+        call("validate_model", {"objects": ["OverlapA", "OverlapB"]}),
+        "overlap model",
+    )
+    overlap_issues = [
+        issue for issue in overlaps.get("issues", []) if issue.get("type") == "BoundsOverlap"
+    ]
+    if not overlap_issues or set(overlap_issues[0].get("objects", [])) != {"OverlapA", "OverlapB"}:
+        raise AssertionError(f"overlap not detected: {overlaps}")
+    suppressed = assert_ok(
+        call(
+            "validate_model",
+            {"objects": ["OverlapA", "OverlapB"], "check_overlaps": False},
+        ),
+        "overlap disabled",
+    )
+    if suppressed.get("valid") is not True:
+        raise AssertionError(f"check_overlaps=False not respected: {suppressed}")
+
+    overlap_b.location = (3.0, 0.0, 1.0)
+    bpy.context.view_layer.update()
+    touching = assert_ok(
+        call("validate_model", {"objects": ["OverlapA", "OverlapB"]}),
+        "touching model",
+    )
+    if touching.get("valid") is not True:
+        raise AssertionError(f"touching cubes reported overlap: {touching}")
+    too_big_overlap = assert_ok(
+        call("validate_model", {"objects": ["OverlapA", "OverlapB"], "tolerance": 2.0}),
+        "high tolerance overlap",
+    )
+    if too_big_overlap.get("valid") is not True:
+        raise AssertionError("tolerance not applied to overlap check")
+
+    floating_suppressed = assert_ok(
+        call(
+            "validate_model",
+            {
+                "objects": ["OverlapA"],
+                "check_floating": False,
+                "ground_z": -10.0,
+            },
+        ),
+        "floating disabled",
+    )
+    if floating_suppressed.get("valid") is not True:
+        raise AssertionError("check_floating=False not respected")
+    no_material_far = create_primitive_object("NoMatFar", "cube", (2.0, 2.0, 2.0))
+    no_material_far.location = (20.0, 0.0, 1.0)
+    bpy.context.view_layer.update()
+    no_mat_suppressed = assert_ok(
+        call(
+            "validate_model",
+            {
+                "objects": ["NoMatFar"],
+                "check_missing_materials": False,
+                "check_overlaps": False,
+            },
+        ),
+        "material disabled",
+    )
+    if any(issue.get("type") == "MissingMaterial" for issue in no_mat_suppressed.get("issues", [])):
+        raise AssertionError("check_missing_materials=False not respected")
+
+    fresh_scene()
+    good = create_primitive_object("QueryCube", "cube", (2.0, 2.0, 2.0))
+    good.location = (0.0, 0.0, 1.0)
+    good.data.materials.append(bpy.data.materials.new("QueryMat"))
+    bpy.context.view_layer.update()
+    assert_ok(call("enter_edit_mode", {"name": "QueryCube"}), "enter edit validate")
+    active_before = bpy.context.view_layer.objects.active.name
+    selected_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    assert_ok(call("validate_model", {"objects": ["QueryCube"]}), "validate while edit")
+    if bpy.context.object.mode != "EDIT":
+        raise AssertionError("validate_model changed EDIT mode")
+    if bpy.context.view_layer.objects.active.name != active_before:
+        raise AssertionError("validate_model changed active object")
+    if sorted(obj.name for obj in bpy.context.selected_objects) != selected_before:
+        raise AssertionError("validate_model changed selection")
+    assert_ok(call("exit_edit_mode", {}), "exit edit validate")
+
+    for params, label in (
+        ({"objects": []}, "empty objects"),
+        ({"objects": ["QueryCube"], "ground_z": "bad"}, "bad ground_z"),
+        ({"objects": ["QueryCube"], "tolerance": -1.0}, "negative tolerance"),
+        ({"objects": ["QueryCube"], "check_overlaps": "yes"}, "bad flag"),
+    ):
+        assert_error(call("validate_model", params), "InvalidParams", label)
+    assert_error(
+        call("validate_model", {"objects": ["Missing"]}),
+        "ObjectNotFound",
+        "validate missing object",
+    )
+
+
+def crease_values(obj: Any) -> list[float]:
+    """Return crease_edge attribute values when present."""
+    attribute = obj.data.attributes.get("crease_edge")
+    if attribute is None:
+        return []
+    return [float(item.value) for item in attribute.data]
+
+
+def case_modeling_setup_subdivision_modeling() -> None:
+    """setup_subdivision_modeling adds an editable creased subdivision modifier."""
+    cube = create_primitive_object("SubCube", "cube", (2.0, 2.0, 2.0))
+    cube.location = (1.0, 2.0, 3.0)
+    cube.rotation_euler = (0.2, 0.3, 0.4)
+    cube.scale = (1.5, 1.2, 1.0)
+    bpy.context.view_layer.update()
+    before = mesh_snapshot(cube)
+    result = assert_ok(
+        call("setup_subdivision_modeling", {"object_name": "SubCube"}),
+        "setup subdivision",
+    )
+    bpy.context.view_layer.update()
+    if mesh_snapshot(cube) != before:
+        raise AssertionError("setup_subdivision_modeling changed object transform/geometry")
+    subsurf = [mod for mod in cube.modifiers if mod.type == "SUBSURF"]
+    if len(subsurf) != 1:
+        raise AssertionError(f"subdivision modifier missing: {cube.modifiers}")
+    modifier = subsurf[0]
+    if modifier.name != "MCP_Subdivision" or modifier.levels != 2 or modifier.render_levels != 3:
+        raise AssertionError("subdivision default modifier settings mismatch")
+    if result.get("subdivision_levels") != 2 or result.get("render_levels") != 3:
+        raise AssertionError(f"subdivision response mismatch: {result}")
+    if result.get("applied") is not False or result.get("editable") is not True:
+        raise AssertionError("subdivision response did not report editable modifier")
+    if result.get("sharp_edges_creased") != 12:
+        raise AssertionError(f"cube sharp edges mismatch: {result}")
+    values = crease_values(cube)
+    if not values or min(values) < 0.999:
+        raise AssertionError(f"cube crease values missing: {values}")
+    if len(cube.data.vertices) != 8:
+        raise AssertionError("subdivision modifier was applied to mesh data")
+
+    fresh_scene()
+    param_cube = create_primitive_object("SubParams", "cube", (2.0, 2.0, 2.0))
+    param_result = assert_ok(
+        call(
+            "setup_subdivision_modeling",
+            {
+                "object_name": "SubParams",
+                "levels": 1,
+                "render_levels": 4,
+                "angle_limit": 100.0,
+                "crease_weight": 0.4,
+            },
+        ),
+        "subdivision params",
+    )
+    param_mod = next(mod for mod in param_cube.modifiers if mod.type == "SUBSURF")
+    if param_mod.levels != 1 or param_mod.render_levels != 4:
+        raise AssertionError("subdivision level params ignored")
+    if param_result.get("sharp_edges_creased") != 0:
+        raise AssertionError(f"angle_limit=100 should not crease cube: {param_result}")
+    param_values = crease_values(param_cube)
+    if param_values and max(param_values) > 1e-4:
+        raise AssertionError(f"angle_limit=100 left crease values: {param_values}")
+
+    fresh_scene()
+    weight_cube = create_primitive_object("SubWeight", "cube", (2.0, 2.0, 2.0))
+    weight_result = assert_ok(
+        call(
+            "setup_subdivision_modeling",
+            {
+                "object_name": "SubWeight",
+                "angle_limit": 40.0,
+                "crease_weight": 0.35,
+            },
+        ),
+        "subdivision crease weight",
+    )
+    weight_values = crease_values(weight_cube)
+    if weight_result.get("sharp_edges_creased") != 12 or not weight_values:
+        raise AssertionError(f"crease weight setup failed: {weight_result}")
+    if abs(min(weight_values) - 0.35) > 1e-3 or abs(max(weight_values) - 0.35) > 1e-3:
+        raise AssertionError(f"crease_weight not applied: {weight_values}")
+
+    fresh_scene()
+    plane = create_primitive_object("SubPlane", "plane", (2.0, 2.0, 0.1))
+    plane_result = assert_ok(
+        call(
+            "setup_subdivision_modeling",
+            {"object_name": "SubPlane", "crease_weight": 0.5},
+        ),
+        "subdivision boundary",
+    )
+    if plane_result.get("sharp_edges_creased") != 4:
+        raise AssertionError(f"boundary edges not creased: {plane_result}")
+    plane_values = crease_values(plane)
+    if not plane_values or any(abs(value - 0.5) > 1e-3 for value in plane_values):
+        raise AssertionError(f"boundary crease weight not applied: {plane_values}")
+
+    assert_ok(
+        call("setup_subdivision_modeling", {"object_name": "SubPlane", "levels": 3}),
+        "replace subdivision",
+    )
+    if len([mod for mod in plane.modifiers if mod.type == "SUBSURF"]) != 1:
+        raise AssertionError("subdivision rerun left duplicate modifiers")
+
+    fresh_scene()
+    shared_owner = create_primitive_object("SubSharedA", "cube", (2.0, 2.0, 2.0))
+    shared = bpy.data.objects.new("SubSharedB", shared_owner.data)
+    bpy.context.scene.collection.objects.link(shared)
+    bpy.context.view_layer.update()
+    owner_before = mesh_snapshot(shared_owner)
+    shared_before = mesh_snapshot(shared)
+    shared_error = call("setup_subdivision_modeling", {"object_name": "SubSharedA"})
+    assert_error_terms(shared_error, "SharedMesh", "subdivision shared", ("shared", "duplicate"))
+    if mesh_snapshot(shared_owner) != owner_before or mesh_snapshot(shared) != shared_before:
+        raise AssertionError("shared subdivision changed mesh data")
+    if shared_owner.modifiers:
+        raise AssertionError("shared subdivision left modifiers")
+    bpy.data.objects.remove(shared, do_unlink=True)
+
+    shared_owner.hide_viewport = True
+    bpy.context.view_layer.update()
+    hidden = call("setup_subdivision_modeling", {"object_name": "SubSharedA"})
+    assert_error_terms(hidden, "ObjectHidden", "subdivision hidden", ("SubSharedA", "hidden"))
+    if not shared_owner.hide_viewport or shared_owner.modifiers:
+        raise AssertionError("hidden subdivision changed visibility/modifiers")
+    shared_owner.hide_viewport = False
+
+    fresh_scene()
+    create_empty_mesh_object("SubEmpty")
+    assert_error(
+        call("setup_subdivision_modeling", {"object_name": "SubEmpty"}),
+        "EmptyMesh",
+        "subdivision empty",
+    )
+    assert_ok(call("create_light", {"name": "SubLamp", "light_type": "POINT"}), "lamp")
+    assert_error(
+        call("setup_subdivision_modeling", {"object_name": "SubLamp"}),
+        "InvalidObjectType",
+        "subdivision non-mesh",
+    )
+    assert_error(
+        call("setup_subdivision_modeling", {"object_name": "Missing"}),
+        "ObjectNotFound",
+        "subdivision missing",
+    )
+    cube = create_primitive_object("SubBad", "cube", (2.0, 2.0, 2.0))
+    for params, label in (
+        ({"object_name": "SubBad", "levels": 7}, "bad levels"),
+        ({"object_name": "SubBad", "render_levels": -1}, "bad render levels"),
+        ({"object_name": "SubBad", "angle_limit": 200.0}, "bad angle"),
+        ({"object_name": "SubBad", "crease_weight": 1.5}, "bad crease weight"),
+    ):
+        assert_error(call("setup_subdivision_modeling", params), "InvalidParams", label)
+    if cube.modifiers:
+        raise AssertionError("invalid subdivision added modifiers")
+
+    fresh_scene()
+    create_primitive_object("SubTarget", "cube", (2.0, 2.0, 2.0))
+    edited = create_primitive_object("SubEdited", "cube", (2.0, 2.0, 2.0))
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "SubEdited"}), "enter edit subdivision")
+    assert_ok(
+        call("setup_subdivision_modeling", {"object_name": "SubTarget"}),
+        "subdivision while edit",
+    )
+    if mesh_snapshot(bpy.data.objects["SubEdited"]) != edited_before:
+        raise AssertionError("setup_subdivision changed object in EDIT mode")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("setup_subdivision left wrong mode")
+
+
+def case_modeling_remesh_for_sculpting() -> None:
+    """remesh_for_sculpting applies destructive voxel/quadriflow remeshing."""
+    cube = create_primitive_object("VoxCube", "cube", (2.0, 2.0, 2.0))
+    cube.location = (1.0, 2.0, 3.0)
+    cube.rotation_euler = (0.2, 0.3, 0.4)
+    cube.scale = (2.0, 1.5, 1.0)
+    bpy.context.view_layer.update()
+    before_points = world_vertex_points(cube)
+    before_count = len(cube.data.vertices)
+    result = assert_ok(
+        call(
+            "remesh_for_sculpting",
+            {"object_name": "VoxCube", "remesh_type": "VOXEL", "voxel_size": 0.2},
+        ),
+        "voxel remesh",
+    )
+    bpy.context.view_layer.update()
+    if len(cube.data.vertices) == 0 or len(cube.data.vertices) == before_count:
+        raise AssertionError("voxel remesh did not change mesh")
+    if not near(cube.location, (1.0, 2.0, 3.0), 1e-3):
+        raise AssertionError("voxel remesh changed object location")
+    if not near(cube.rotation_euler, (0.2, 0.3, 0.4), 1e-3):
+        raise AssertionError("voxel remesh changed object rotation")
+    if not near(cube.scale, (2.0, 1.5, 1.0), 1e-3):
+        raise AssertionError("voxel remesh changed object scale")
+    if any(mod.type in {"REMESH"} for mod in cube.modifiers):
+        raise AssertionError("voxel remesh left modifier instead of applying")
+    if result.get("remesh_type") != "VOXEL" or result.get("applied") is not True:
+        raise AssertionError(f"unexpected voxel response: {result}")
+    if result.get("editable") is not False or result.get("vertices") != len(cube.data.vertices):
+        raise AssertionError(f"voxel response not real: {result}")
+    if abs(float(cube.data.remesh_voxel_size) - 0.2) > 1e-4:
+        raise AssertionError("voxel_size not stored on mesh")
+    if before_points and not world_bounds(cube)["dimensions"][0]:
+        raise AssertionError("voxel remesh produced degenerate bounds")
+
+    fresh_scene()
+    big_voxel = create_primitive_object("VoxBig", "cube", (2.0, 2.0, 2.0))
+    assert_ok(
+        call("remesh_for_sculpting", {"object_name": "VoxBig", "voxel_size": 0.5}),
+        "big voxel",
+    )
+    big_count = len(big_voxel.data.vertices)
+    fresh_scene()
+    small_voxel = create_primitive_object("VoxSmall", "cube", (2.0, 2.0, 2.0))
+    assert_ok(
+        call("remesh_for_sculpting", {"object_name": "VoxSmall", "voxel_size": 0.2}),
+        "small voxel",
+    )
+    small_count = len(small_voxel.data.vertices)
+    if small_count <= big_count:
+        raise AssertionError(f"voxel_size not observable: {big_count} vs {small_count}")
+
+    fresh_scene()
+    quad = create_primitive_object("QuadCube", "cube", (2.0, 2.0, 2.0))
+    quad_before_faces = len(quad.data.polygons)
+    quad_result = assert_ok(
+        call(
+            "remesh_for_sculpting",
+            {
+                "object_name": "QuadCube",
+                "remesh_type": "QUADRIFLOW",
+                "target_faces": 100,
+                "use_symmetry": False,
+                "preserve_sharp": True,
+            },
+        ),
+        "quadriflow remesh",
+    )
+    if len(quad.data.polygons) == 0 or len(quad.data.polygons) == quad_before_faces:
+        raise AssertionError("quadriflow remesh did not change faces")
+    if quad_result.get("remesh_type") != "QUADRIFLOW" or quad_result.get("applied") is not True:
+        raise AssertionError(f"unexpected quadriflow response: {quad_result}")
+
+    fresh_scene()
+    shared_owner = create_primitive_object("RemeshSharedA", "cube", (2.0, 2.0, 2.0))
+    shared = bpy.data.objects.new("RemeshSharedB", shared_owner.data)
+    bpy.context.scene.collection.objects.link(shared)
+    bpy.context.view_layer.update()
+    owner_before = mesh_snapshot(shared_owner)
+    shared_before = mesh_snapshot(shared)
+    shared_error = call("remesh_for_sculpting", {"object_name": "RemeshSharedA"})
+    assert_error_terms(shared_error, "SharedMesh", "remesh shared", ("shared", "duplicate"))
+    if mesh_snapshot(shared_owner) != owner_before or mesh_snapshot(shared) != shared_before:
+        raise AssertionError("shared remesh changed mesh data")
+    bpy.data.objects.remove(shared, do_unlink=True)
+
+    shared_owner.hide_viewport = True
+    bpy.context.view_layer.update()
+    hidden = call("remesh_for_sculpting", {"object_name": "RemeshSharedA"})
+    assert_error_terms(hidden, "ObjectHidden", "remesh hidden", ("RemeshSharedA", "hidden"))
+    if not shared_owner.hide_viewport:
+        raise AssertionError("hidden remesh changed visibility")
+    shared_owner.hide_viewport = False
+
+    fresh_scene()
+    create_empty_mesh_object("RemeshEmpty")
+    assert_error(
+        call("remesh_for_sculpting", {"object_name": "RemeshEmpty"}),
+        "EmptyMesh",
+        "remesh empty",
+    )
+    assert_ok(call("create_light", {"name": "RemeshLamp", "light_type": "POINT"}), "lamp")
+    assert_error(
+        call("remesh_for_sculpting", {"object_name": "RemeshLamp"}),
+        "InvalidObjectType",
+        "remesh non-mesh",
+    )
+    assert_error(
+        call("remesh_for_sculpting", {"object_name": "Missing"}),
+        "ObjectNotFound",
+        "remesh missing",
+    )
+    cube = create_primitive_object("RemeshBad", "cube", (2.0, 2.0, 2.0))
+    before_bad = mesh_snapshot(cube)
+    for params, label in (
+        ({"object_name": "RemeshBad", "remesh_type": "MAGIC"}, "bad type"),
+        ({"object_name": "RemeshBad", "voxel_size": 0.0}, "zero voxel"),
+        ({"object_name": "RemeshBad", "target_faces": 1}, "tiny target"),
+        ({"object_name": "RemeshBad", "use_symmetry": "yes"}, "bad symmetry"),
+        ({"object_name": "RemeshBad", "preserve_sharp": "yes"}, "bad sharp flag"),
+    ):
+        assert_error(call("remesh_for_sculpting", params), "InvalidParams", label)
+    if mesh_snapshot(cube) != before_bad:
+        raise AssertionError("invalid remesh changed object")
+
+    fresh_scene()
+    create_primitive_object("RemeshTarget", "cube", (2.0, 2.0, 2.0))
+    edited = create_primitive_object("RemeshEdited", "cube", (2.0, 2.0, 2.0))
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "RemeshEdited"}), "enter edit remesh")
+    assert_ok(
+        call(
+            "remesh_for_sculpting",
+            {"object_name": "RemeshTarget", "voxel_size": 0.3},
+        ),
+        "remesh while edit",
+    )
+    if mesh_snapshot(bpy.data.objects["RemeshEdited"]) != edited_before:
+        raise AssertionError("remesh_for_sculpting changed object in EDIT mode")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("remesh_for_sculpting left wrong mode")
+
+
+def asset_objects(prefix: str) -> list[Any]:
+    """Return objects belonging to a generated named lowpoly asset."""
+    return [
+        obj for obj in bpy.data.objects if obj.name == prefix or obj.name.startswith(f"{prefix}_")
+    ]
+
+
+def case_modeling_create_lowpoly_asset() -> None:
+    """create_lowpoly_asset honors types, parameters, collections, and replacement."""
+    fresh_scene()
+    response = assert_ok(
+        call(
+            "create_lowpoly_asset",
+            {
+                "asset_type": "cargo_ship",
+                "name": "CargoOne",
+                "scale": 1.0,
+                "quality_target": "clean",
+                "container_rows": 2,
+                "container_tiers": 2,
+                "include_crane": True,
+                "include_metadata": True,
+            },
+        ),
+        "cargo ship",
+    )
+    parent = bpy.data.objects.get("CargoOne")
+    if parent is None or parent.type != "EMPTY":
+        raise AssertionError("lowpoly parent empty missing")
+    created_names = response.get("objects", [])
+    if not created_names or any(name not in bpy.data.objects for name in created_names):
+        raise AssertionError(f"lowpoly objects missing: {response}")
+    collection = bpy.data.collections.get("CargoOne")
+    if collection is None or parent.name not in collection.objects:
+        raise AssertionError("lowpoly default collection missing")
+    for name in created_names:
+        if name not in collection.objects:
+            raise AssertionError(f"lowpoly object {name} not in collection")
+        obj = bpy.data.objects[name]
+        if obj.type != "MESH" or len(obj.data.vertices) == 0:
+            raise AssertionError(f"lowpoly object {name} empty/non-mesh")
+        if not obj.material_slots:
+            raise AssertionError(f"lowpoly object {name} lacks material")
+        if obj.parent != parent:
+            raise AssertionError(f"lowpoly object {name} not parented to parent")
+        md = raw_metadata(obj)
+        if md.get("asset") != "CargoOne" or md.get("generated_by") != "create_lowpoly_asset":
+            raise AssertionError(f"lowpoly child metadata mismatch on {name}: {md}")
+    parent_md = raw_metadata(parent)
+    if parent_md.get("asset_type") != "cargo_ship":
+        raise AssertionError(f"lowpoly parent asset_type mismatch: {parent_md}")
+    if parent_md.get("quality_target") != "clean":
+        raise AssertionError(f"quality_target not stored: {parent_md}")
+    if response.get("asset_type") != "cargo_ship" or response.get("quality_target") != "clean":
+        raise AssertionError(f"lowpoly response mismatch: {response}")
+    if not isinstance(response.get("quality"), dict):
+        raise AssertionError("lowpoly quality report missing")
+
+    fresh_scene()
+    big = assert_ok(
+        call(
+            "create_lowpoly_asset",
+            {
+                "name": "ScaledShip",
+                "scale": 2.0,
+                "container_rows": 1,
+                "container_tiers": 1,
+                "include_crane": False,
+                "include_metadata": False,
+            },
+        ),
+        "scaled lowpoly",
+    )
+    hull_big = world_bounds(bpy.data.objects["ScaledShip_Hull"])
+    if raw_metadata(bpy.data.objects["ScaledShip"]) or raw_metadata(
+        bpy.data.objects["ScaledShip_Hull"]
+    ):
+        raise AssertionError("include_metadata=False wrote metadata")
+    fresh_scene()
+    small = assert_ok(
+        call(
+            "create_lowpoly_asset",
+            {
+                "name": "SmallShip",
+                "scale": 1.0,
+                "container_rows": 1,
+                "container_tiers": 1,
+                "include_crane": False,
+                "include_metadata": False,
+            },
+        ),
+        "small lowpoly",
+    )
+    hull_small = world_bounds(bpy.data.objects["SmallShip_Hull"])
+    if not all(
+        abs(hull_big["dimensions"][axis] - 2.0 * hull_small["dimensions"][axis]) < 0.05
+        for axis in range(3)
+    ):
+        raise AssertionError(f"scale not applied to hull bounds: {hull_big} vs {hull_small}")
+    if any("Mast" in name or "CraneArm" in name for name in big.get("objects", [])):
+        raise AssertionError("include_crane=False still created crane")
+
+    def count_for(rows: int, tiers: int, crane: bool, metadata: bool) -> int:
+        fresh_scene()
+        result = assert_ok(
+            call(
+                "create_lowpoly_asset",
+                {
+                    "name": f"Count_{rows}_{tiers}_{int(crane)}_{int(metadata)}",
+                    "container_rows": rows,
+                    "container_tiers": tiers,
+                    "include_crane": crane,
+                    "include_metadata": metadata,
+                },
+            ),
+            f"lowpoly count {rows}/{tiers}/{crane}/{metadata}",
+        )
+        return len(result.get("objects", []))
+
+    rows1 = count_for(1, 1, False, False)
+    rows2 = count_for(2, 1, False, False)
+    rows3 = count_for(3, 1, False, False)
+    if not (rows1 < rows2 < rows3):
+        raise AssertionError(f"container_rows not observable: {rows1}, {rows2}, {rows3}")
+    tiers1 = count_for(1, 1, False, False)
+    tiers2 = count_for(1, 2, False, False)
+    tiers3 = count_for(1, 3, False, False)
+    if not (tiers1 < tiers2 < tiers3):
+        raise AssertionError(f"container_tiers not observable: {tiers1}, {tiers2}, {tiers3}")
+    if not (count_for(1, 1, True, False) > count_for(1, 1, False, False)):
+        raise AssertionError("include_crane not observable")
+
+    fresh_scene()
+    industrial = assert_ok(
+        call(
+            "create_lowpoly_asset",
+            {
+                "asset_type": "industrial_cargo_ship",
+                "name": "IndustrialOne",
+                "container_rows": 1,
+                "container_tiers": 1,
+                "include_crane": False,
+                "include_metadata": True,
+            },
+        ),
+        "industrial asset",
+    )
+    if industrial.get("asset_type") != "industrial_cargo_ship":
+        raise AssertionError(f"industrial response asset_type mismatch: {industrial}")
+    industrial_parent = bpy.data.objects["IndustrialOne"]
+    if raw_metadata(industrial_parent).get("asset_type") != "industrial_cargo_ship":
+        raise AssertionError("industrial metadata asset_type mismatch")
+    cargo_count = len(small.get("objects", []))
+    industrial_count = len(industrial.get("objects", []))
+    if industrial_count == cargo_count:
+        raise AssertionError("industrial_cargo_ship geometry identical to cargo_ship")
+
+    fresh_scene()
+    custom = assert_ok(
+        call(
+            "create_lowpoly_asset",
+            {
+                "name": "CustomShip",
+                "collection": "CustomCol",
+                "container_rows": 1,
+                "container_tiers": 1,
+                "include_crane": False,
+                "include_metadata": False,
+            },
+        ),
+        "custom collection asset",
+    )
+    custom_collection = bpy.data.collections.get("CustomCol")
+    if custom_collection is None:
+        raise AssertionError("custom collection missing")
+    custom_objects = [bpy.data.objects["CustomShip"], *(
+        bpy.data.objects[name] for name in custom.get("objects", [])
+    )]
+    for obj in custom_objects:
+        if {col.name for col in obj.users_collection} != {"CustomCol"}:
+            raise AssertionError(f"{obj.name} linked to wrong collections")
+
+    fresh_scene()
+    first = assert_ok(
+        call(
+            "create_lowpoly_asset",
+            {"name": "ReplaceShip", "container_rows": 1, "container_tiers": 1,
+             "include_crane": False, "include_metadata": False},
+        ),
+        "replace initial",
+    )
+    first_names = set(first.get("objects", [])) | {"ReplaceShip"}
+    assert_ok(
+        call(
+            "create_lowpoly_asset",
+            {"name": "ReplaceShip", "container_rows": 1, "container_tiers": 1,
+             "include_crane": False, "include_metadata": False},
+        ),
+        "replace overwrite",
+    )
+    replaced_names = {obj.name for obj in asset_objects("ReplaceShip")}
+    if replaced_names != first_names:
+        raise AssertionError("replace_existing=True changed object naming/count")
+    assert_ok(
+        call(
+            "create_lowpoly_asset",
+            {"name": "ReplaceShip", "container_rows": 1, "container_tiers": 1,
+             "include_crane": False, "include_metadata": False, "replace_existing": False},
+        ),
+        "replace disabled",
+    )
+    if not first_names.issubset({obj.name for obj in asset_objects("ReplaceShip")}):
+        raise AssertionError("replace_existing=False deleted old objects")
+    if len(asset_objects("ReplaceShip")) <= len(first_names):
+        raise AssertionError("replace_existing=False did not create new objects")
+
+    fresh_scene()
+    count_before = len(bpy.data.objects)
+    collections_before = len(bpy.data.collections)
+    assert_error(
+        call("create_lowpoly_asset", {"name": "BadAsset", "asset_type": "unknown"}),
+        "UnsupportedAssetType",
+        "bad asset type",
+    )
+    for params, label in (
+        ({"name": "BadScale", "scale": 0.0}, "zero scale"),
+        ({"name": "BadScaleHigh", "scale": 101.0}, "high scale"),
+        ({"name": "BadRows", "container_rows": 0}, "bad rows"),
+        ({"name": "BadTiers", "container_tiers": 4}, "bad tiers"),
+        ({"name": "BadQuality", "quality_target": "ultra"}, "bad quality"),
+        ({"name": "BadCrane", "include_crane": "yes"}, "bad crane"),
+        ({"name": "BadMeta", "include_metadata": "yes"}, "bad metadata flag"),
+        ({"name": "BadReplace", "replace_existing": "yes"}, "bad replace flag"),
+        ({"name": ""}, "empty name"),
+        ({"name": "BadCol", "collection": ""}, "empty collection"),
+    ):
+        assert_error(call("create_lowpoly_asset", params), "InvalidParams", label)
+    if len(bpy.data.objects) != count_before or len(bpy.data.collections) != collections_before:
+        raise AssertionError("invalid lowpoly asset left objects/collections")
+
+    fresh_scene()
+    edited = create_primitive_object("LowpolyEdited", "cube", (2.0, 2.0, 2.0))
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "LowpolyEdited"}), "enter edit lowpoly")
+    assert_ok(
+        call(
+            "create_lowpoly_asset",
+            {"name": "EditShip", "container_rows": 1, "container_tiers": 1,
+             "include_crane": False, "include_metadata": False},
+        ),
+        "lowpoly while edit",
+    )
+    if mesh_snapshot(bpy.data.objects["LowpolyEdited"]) != edited_before:
+        raise AssertionError("create_lowpoly_asset changed object in EDIT mode")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("create_lowpoly_asset left wrong mode")
+
+
 CASES: list[tuple[str, Callable[[], None]]] = [
     ("A_mode_restore_and_keep_edit", case_mode_restore_and_keep_edit),
     ("A_mode_other_object_editing", case_mode_other_object_editing),
@@ -4095,6 +6926,25 @@ CASES: list[tuple[str, Callable[[], None]]] = [
     ("M_bridge_edge_loops", case_mesh_bridge_edge_loops),
     ("M_flip_normals", case_mesh_flip_normals),
     ("M_recalculate_normals", case_mesh_recalculate_normals),
+ ("M_select_optional_element_type", case_mesh_select_optional_element_type),
+ ("MC_create_primitive", case_modeling_create_primitive),
+ ("MC_create_curve_path", case_modeling_create_curve_path),
+ ("MC_create_pipe_along_path", case_modeling_create_pipe_along_path),
+ ("MC_boolean_operation", case_modeling_boolean_operation),
+ ("MC_bevel_edges", case_modeling_bevel_edges),
+ ("MC_set_origin", case_modeling_set_origin),
+ ("MC_get_bounding_box", case_modeling_get_bounding_box),
+ ("MC_snap_to_ground", case_modeling_snap_to_ground),
+ ("MC_align_objects", case_modeling_align_objects),
+ ("MC_distribute_objects", case_modeling_distribute_objects),
+ ("MC_duplicate_along_axis", case_modeling_duplicate_along_axis),
+ ("MC_create_component_group", case_modeling_create_component_group),
+ ("MC_set_object_metadata", case_modeling_set_object_metadata),
+ ("MC_find_objects", case_modeling_find_objects),
+ ("MC_validate_model", case_modeling_validate_model),
+ ("MC_setup_subdivision", case_modeling_setup_subdivision_modeling),
+ ("MC_remesh_for_sculpting", case_modeling_remesh_for_sculpting),
+ ("MC_create_lowpoly_asset", case_modeling_create_lowpoly_asset),
 ]
 
 

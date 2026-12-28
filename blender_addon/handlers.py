@@ -191,6 +191,42 @@ def _raise_if_hidden(obj: Any, operation: str) -> None:
     )
 
 
+def _raise_if_shared_data(obj: Any, operation: str) -> None:
+    """Reject objects whose data-block is shared with other objects."""
+    data = getattr(obj, "data", None)
+    if data is None:
+        return
+    sharing = [
+        other.name
+        for other in bpy.data.objects
+        if other is not obj and getattr(other, "data", None) is data
+    ]
+    if not sharing:
+        return
+    names_text = ", ".join(sharing[:5])
+    if len(sharing) > 5:
+        names_text += f", ... ({len(sharing)} total)"
+    raise CommandError(
+        "SharedMesh",
+        f"Cannot {operation} '{obj.name}': data '{data.name}' is shared with "
+        f"{names_text}. Duplicate the object first with duplicate_object (or make the "
+        "mesh single-user) and work on the independent copy.",
+        409,
+    )
+
+
+def _restore_selection(previous_selection: list[Any], previous_active: Any) -> None:
+    """Restore object-mode selection and active object."""
+    bpy.ops.object.select_all(action="DESELECT")
+    for item in previous_selection:
+        if item.name in bpy.data.objects:
+            item.select_set(True)
+    if previous_active is not None and previous_active.name in bpy.data.objects:
+        bpy.context.view_layer.objects.active = previous_active
+    else:
+        bpy.context.view_layer.objects.active = None
+
+
 def _mesh_loose_component_count(mesh: Any) -> int:
     """Count connected vertex components in a mesh without changing it."""
     bm = bmesh.new()
@@ -1367,14 +1403,6 @@ def _mesh_op(name: str, params: dict[str, Any]) -> dict[str, Any]:
 
     validated: dict[str, Any] = {}
     if name == "select_mesh_elements":
-        element_type = str(params.get("element_type") or "").upper()
-        if element_type not in {"VERTEX", "VERT", "EDGE", "FACE"}:
-            raise CommandError(
-                "InvalidParams",
-                f"Unsupported element_type '{params.get('element_type')}'; "
-                "use vertex, edge, or face.",
-                400,
-            )
         mode = params.get("mode", "indices")
         if mode not in {"indices", "all", "none", "invert"}:
             raise CommandError(
@@ -1382,6 +1410,25 @@ def _mesh_op(name: str, params: dict[str, Any]) -> dict[str, Any]:
                 f"mode must be 'indices', 'all', 'none', or 'invert'; got '{mode}'.",
                 400,
             )
+        raw_element_type = params.get("element_type")
+        element_type: str | None = None
+        if raw_element_type is None:
+            if mode in {"indices", "invert"}:
+                raise CommandError(
+                    "InvalidParams",
+                    "element_type is required when mode is 'indices' or 'invert'; "
+                    "use vertex, edge, or face.",
+                    400,
+                )
+        else:
+            element_type = str(raw_element_type).upper()
+            if element_type not in {"VERTEX", "VERT", "EDGE", "FACE"}:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Unsupported element_type '{raw_element_type}'; "
+                    "use vertex, edge, or face.",
+                    400,
+                )
         indices = params.get("indices")
         if mode == "indices":
             if not isinstance(indices, list) or not indices:
@@ -2708,74 +2755,257 @@ def _generic_object_tool(tool: str, params: dict[str, Any]) -> Any:
     raise CommandError("UnsupportedTool", f"Tool '{tool}' needs a specialized handler.", 501)
 
 
+def _capsule_object(
+    name: str,
+    radius: float,
+    depth: float,
+    segments: int,
+) -> bpy.types.Object:
+    """Create a single capsule mesh centered on its local origin along Z."""
+    seg = max(8, int(segments))
+    r = abs(radius)
+    half_body = max(0.0, abs(depth) / 2.0 - r)
+    ring_count = max(4, seg // 4)
+    rings: list[tuple[float, float]] = []
+    if half_body <= 1e-9:
+        for k in range(1, ring_count * 2):
+            theta = -math.pi / 2.0 + math.pi * k / (ring_count * 2)
+            rings.append((r * math.cos(theta), r * math.sin(theta)))
+    else:
+        for k in range(1, ring_count + 1):
+            theta = -math.pi / 2.0 + (math.pi / 2.0) * k / ring_count
+            rings.append((r * math.cos(theta), -half_body + r * math.sin(theta)))
+        rings.append((r, half_body))
+        for k in range(1, ring_count):
+            theta = (math.pi / 2.0) * k / ring_count
+            rings.append((r * math.cos(theta), half_body + r * math.sin(theta)))
+    verts: list[tuple[float, float, float]] = [(0.0, 0.0, -half_body - r)]
+    for ring_radius, ring_z in rings:
+        for index in range(seg):
+            angle = math.tau * index / seg
+            verts.append(
+                (ring_radius * math.cos(angle), ring_radius * math.sin(angle), ring_z)
+            )
+    top_tip = len(verts)
+    verts.append((0.0, 0.0, half_body + r))
+    faces: list[tuple[int, ...]] = []
+    first_ring = 1
+    for index in range(seg):
+        nxt = (index + 1) % seg
+        faces.append((0, first_ring + nxt, first_ring + index))
+    for ring_index in range(len(rings) - 1):
+        lower = 1 + ring_index * seg
+        upper = 1 + (ring_index + 1) * seg
+        for index in range(seg):
+            nxt = (index + 1) % seg
+            faces.append(
+                (lower + index, lower + nxt, upper + nxt, upper + index)
+            )
+    last_ring = 1 + (len(rings) - 1) * seg
+    for index in range(seg):
+        nxt = (index + 1) % seg
+        faces.append((top_tip, last_ring + index, last_ring + nxt))
+    mesh = bpy.data.meshes.new(f"{name}Mesh")
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    _shade_flat(obj)
+    return _link_object(obj)
+
+
+def _center_object_origin(obj: bpy.types.Object) -> None:
+    """Center the object origin on its bounds without affecting other objects."""
+    bpy.ops.object.select_all(action="DESELECT")
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
+    bpy.ops.object.origin_set(type="ORIGIN_GEOMETRY", center="BOUNDS")
+
+
+def _local_mesh_dimensions(obj: bpy.types.Object) -> tuple[float, float, float]:
+    """Return local mesh AABB dimensions without object transforms."""
+    if obj.type != "MESH" or not obj.data.vertices:
+        return (1.0, 1.0, 1.0)
+    xs = [vertex.co.x for vertex in obj.data.vertices]
+    ys = [vertex.co.y for vertex in obj.data.vertices]
+    zs = [vertex.co.z for vertex in obj.data.vertices]
+    return (max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs))
+
+
 def create_primitive(params: dict[str, Any]) -> dict[str, Any]:
     """Create a universal modeling primitive."""
-    primitive_type = params["type"]
+    primitive_type = params.get("type")
+    if not isinstance(primitive_type, str) or not primitive_type:
+        raise CommandError(
+            "InvalidParams",
+            "type is required; choose a supported primitive type.",
+            400,
+        )
+    supported = {
+        "cube",
+        "box",
+        "beveled_box",
+        "plane",
+        "cylinder",
+        "cone",
+        "sphere",
+        "uv_sphere",
+        "icosphere",
+        "torus",
+        "wedge",
+        "capsule",
+        "pipe",
+        "column",
+        "panel",
+        "slab",
+        "monkey",
+    }
+    if primitive_type not in supported:
+        raise CommandError(
+            "UnsupportedPrimitive",
+            f"Primitive '{primitive_type}' is not supported; choose one of "
+            f"{sorted(supported)}.",
+            400,
+        )
     name = params.get("name")
-    location = _vec(params.get("location"), (0.0, 0.0, 0.0))
-    rotation = _vec(params.get("rotation"), (0.0, 0.0, 0.0))
-    size = _vec(params.get("size"), (1.0, 1.0, 1.0))
-    radius = float(params.get("radius") or max(abs(size[0]), abs(size[1])) / 2)
-    depth = float(params.get("depth") or abs(size[2]))
-    segments = int(params.get("segments", 24))
-
+    if name is not None and (not isinstance(name, str) or not name.strip()):
+        raise CommandError("InvalidParams", "name must be non-empty when provided.", 400)
+    location = _parse_vector3(params.get("location", (0.0, 0.0, 0.0)), "location")
+    rotation = _parse_vector3(params.get("rotation", (0.0, 0.0, 0.0)), "rotation")
+    size = _parse_vector3(params.get("size", (1.0, 1.0, 1.0)), "size")
+    if any(abs(component) <= 1e-12 for component in size):
+        raise CommandError(
+            "InvalidParams", "size components must be non-zero XYZ dimensions in meters.",
+            400,
+        )
+    radius_explicit = params.get("radius") is not None
+    depth_explicit = params.get("depth") is not None
+    size_explicit = "size" in params
+    default_radius = max(abs(size[0]), abs(size[1])) / 2.0
+    radius = (
+        _require_number(params["radius"], "radius", positive=True)
+        if radius_explicit
+        else default_radius
+    )
+    depth = (
+        _require_number(params["depth"], "depth", positive=True)
+        if depth_explicit
+        else abs(size[2])
+    )
+    segments = _require_integer(params.get("segments", 24), "segments", minimum=3)
+    if segments > 256:
+        raise CommandError("InvalidParams", "segments must be at most 256.", 400)
+    bevel_value = _require_number(params.get("bevel", 0.0), "bevel", nonnegative=True)
+    metadata = params.get("metadata", {})
+    if not isinstance(metadata, dict):
+        raise CommandError("InvalidParams", "metadata must be an object/dict.", 400)
+    display_name = name or primitive_type.title()
+    obj: bpy.types.Object
     if primitive_type in {"cube", "box", "beveled_box", "panel", "slab"}:
-        obj = _box_object(name or primitive_type.title(), size, location, rotation)
-    elif primitive_type in {"cylinder", "column"}:
-        bpy.ops.mesh.primitive_cylinder_add(vertices=segments, radius=radius, depth=depth, location=location, rotation=rotation)
-        obj = bpy.context.object
-    elif primitive_type == "cone":
-        bpy.ops.mesh.primitive_cone_add(vertices=segments, radius1=radius, radius2=0.0, depth=depth, location=location, rotation=rotation)
-        obj = bpy.context.object
-    elif primitive_type in {"sphere", "uv_sphere"}:
-        bpy.ops.mesh.primitive_uv_sphere_add(segments=segments, ring_count=max(8, segments // 2), radius=radius, location=location, rotation=rotation)
-        obj = bpy.context.object
-        obj.scale = (size[0] / (radius * 2), size[1] / (radius * 2), size[2] / (radius * 2))
-    elif primitive_type == "icosphere":
-        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=3, radius=radius, location=location, rotation=rotation)
-        obj = bpy.context.object
-    elif primitive_type == "torus":
-        bpy.ops.mesh.primitive_torus_add(major_radius=radius, minor_radius=max(0.01, abs(size[2]) / 2), major_segments=segments, minor_segments=max(8, segments // 3), location=location)
-        obj = bpy.context.object
-        obj.rotation_euler = rotation
+        obj = _box_object(display_name, size, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
     elif primitive_type == "plane":
-        obj = _plane_object(name or "Plane", size, location, rotation)
+        obj = _plane_object(display_name, size, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
     elif primitive_type == "wedge":
-        sx, sy, sz = size[0] / 2, size[1] / 2, size[2]
-        verts = [(-sx, -sy, 0), (sx, -sy, 0), (-sx, sy, 0), (sx, sy, 0), (-sx, -sy, sz), (sx, -sy, sz)]
+        sx, sy, sz = abs(size[0]) / 2.0, abs(size[1]) / 2.0, abs(size[2])
+        verts = [
+            (-sx, -sy, -sz / 2.0),
+            (sx, -sy, -sz / 2.0),
+            (-sx, sy, -sz / 2.0),
+            (sx, sy, -sz / 2.0),
+            (-sx, -sy, sz / 2.0),
+            (sx, -sy, sz / 2.0),
+        ]
         faces = [(0, 1, 3, 2), (0, 4, 5, 1), (0, 2, 4), (1, 5, 3), (2, 3, 5, 4)]
-        mesh = bpy.data.meshes.new(f"{name or 'Wedge'}Mesh")
+        mesh = bpy.data.meshes.new(f"{display_name}Mesh")
         mesh.from_pydata(verts, [], faces)
         mesh.update()
-        obj = bpy.data.objects.new(name or "Wedge", mesh)
-        bpy.context.collection.objects.link(obj)
-        obj.location = location
-        obj.rotation_euler = rotation
+        obj = bpy.data.objects.new(display_name, mesh)
+        _link_object(obj)
     elif primitive_type == "capsule":
-        bpy.ops.mesh.primitive_cylinder_add(vertices=segments, radius=radius, depth=max(0.01, depth - 2 * radius), location=location, rotation=rotation)
+        obj = _capsule_object(display_name, radius, depth, segments)
+        if size_explicit and not radius_explicit:
+            obj.scale = (
+                abs(size[0]) / max(2.0 * radius, 1e-9),
+                abs(size[1]) / max(2.0 * radius, 1e-9),
+                1.0,
+            )
+    elif primitive_type in {"cylinder", "column", "pipe"}:
+        bpy.ops.mesh.primitive_cylinder_add(
+            vertices=segments,
+            radius=radius,
+            depth=depth,
+            location=(0.0, 0.0, 0.0),
+            rotation=(0.0, 0.0, 0.0),
+        )
         obj = bpy.context.object
-        obj.name = name or "Capsule"
-        bpy.ops.mesh.primitive_uv_sphere_add(segments=segments, ring_count=max(8, segments // 2), radius=radius, location=(location[0], location[1], location[2] + max(0.0, depth / 2 - radius)))
-        top = bpy.context.object
-        top.name = f"{obj.name}_Top"
-        bpy.ops.mesh.primitive_uv_sphere_add(segments=segments, ring_count=max(8, segments // 2), radius=radius, location=(location[0], location[1], location[2] - max(0.0, depth / 2 - radius)))
-        bottom = bpy.context.object
-        bottom.name = f"{obj.name}_Bottom"
-        bpy.context.view_layer.objects.active = obj
-        obj.select_set(True)
-        bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='BOUNDS')
-        bpy.context.view_layer.objects.active = top
-        top.select_set(True)
-        bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='BOUNDS')
-        bpy.context.view_layer.objects.active = bottom
-        bottom.select_set(True)
-        bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='BOUNDS')
-        return {"name": obj.name, "parts": [obj.name, top.name, bottom.name], "type": "capsule"}
-    elif primitive_type == "pipe":
-        bpy.ops.mesh.primitive_cylinder_add(vertices=segments, radius=radius, depth=depth, location=location, rotation=rotation)
+        if size_explicit and not radius_explicit:
+            obj.scale = (
+                abs(size[0]) / max(2.0 * radius, 1e-9),
+                abs(size[1]) / max(2.0 * radius, 1e-9),
+                1.0,
+            )
+        _center_object_origin(obj)
+        if primitive_type == "pipe":
+            solidify = obj.modifiers.new("Pipe_Wall", "SOLIDIFY")
+            solidify.thickness = max(0.01, radius * 0.18)
+    elif primitive_type == "cone":
+        bpy.ops.mesh.primitive_cone_add(
+            vertices=segments,
+            radius1=radius,
+            radius2=0.0,
+            depth=depth,
+            location=(0.0, 0.0, 0.0),
+            rotation=(0.0, 0.0, 0.0),
+        )
         obj = bpy.context.object
-        solidify = obj.modifiers.new("Pipe_Wall", "SOLIDIFY")
-        solidify.thickness = max(0.01, radius * 0.18)
+        if size_explicit and not radius_explicit:
+            obj.scale = (
+                abs(size[0]) / max(2.0 * radius, 1e-9),
+                abs(size[1]) / max(2.0 * radius, 1e-9),
+                1.0,
+            )
+        _center_object_origin(obj)
+    elif primitive_type in {"sphere", "uv_sphere", "icosphere"}:
+        if primitive_type == "icosphere":
+            subdivisions = max(1, min(5, segments // 8))
+            bpy.ops.mesh.primitive_ico_sphere_add(
+                subdivisions=subdivisions,
+                radius=1.0,
+                location=(0.0, 0.0, 0.0),
+                rotation=(0.0, 0.0, 0.0),
+            )
+        else:
+            bpy.ops.mesh.primitive_uv_sphere_add(
+                segments=segments,
+                ring_count=max(8, segments // 2),
+                radius=1.0,
+                location=(0.0, 0.0, 0.0),
+                rotation=(0.0, 0.0, 0.0),
+            )
+        obj = bpy.context.object
+        if radius_explicit and not size_explicit:
+            obj.scale = (radius, radius, radius)
+        else:
+            local_bounds = _local_mesh_dimensions(obj)
+            obj.scale = (
+                abs(size[0]) / max(local_bounds[0], 1e-9),
+                abs(size[1]) / max(local_bounds[1], 1e-9),
+                abs(size[2]) / max(local_bounds[2], 1e-9),
+            )
+        _center_object_origin(obj)
+    elif primitive_type == "torus":
+        major_segments = segments
+        minor_segments = max(8, segments // 3)
+        minor_radius = max(0.01, abs(size[2]) / 2.0)
+        bpy.ops.mesh.primitive_torus_add(
+            major_radius=radius,
+            minor_radius=minor_radius,
+            major_segments=major_segments,
+            minor_segments=minor_segments,
+            location=(0.0, 0.0, 0.0),
+            rotation=(0.0, 0.0, 0.0),
+        )
+        obj = bpy.context.object
+        _center_object_origin(obj)
     elif primitive_type == "monkey":
         if "primitive_monkey_add" not in dir(bpy.ops.mesh):
             raise CommandError(
@@ -2783,113 +3013,455 @@ def create_primitive(params: dict[str, Any]) -> dict[str, Any]:
                 "Monkey primitive is not supported in this Blender version.",
                 400,
             )
-        bpy.ops.mesh.primitive_monkey_add(location=location, rotation=rotation, scale=size)
+        bpy.ops.mesh.primitive_monkey_add(location=(0.0, 0.0, 0.0))
         obj = bpy.context.object
+        obj.scale = (abs(size[0]), abs(size[1]), abs(size[2]))
     else:
-        raise CommandError("UnsupportedPrimitive", f"Primitive '{primitive_type}' is not supported.", 400)
-
+        raise CommandError(
+            "UnsupportedPrimitive",
+            f"Primitive '{primitive_type}' is not supported.",
+            400,
+        )
     if name:
         obj.name = name
-    if params.get("bevel", 0) > 0:
+    obj.location = location
+    obj.rotation_euler = rotation
+    if bevel_value > 0:
         bevel = obj.modifiers.new("MCP_Primitive_Bevel", "BEVEL")
-        bevel.width = params["bevel"]
+        bevel.width = bevel_value
         bevel.segments = 2
         obj.modifiers.new("MCP_Weighted_Normals", "WEIGHTED_NORMAL")
-    if params.get("metadata"):
-        _write_metadata(obj, params["metadata"])
-    bpy.context.view_layer.objects.active = obj
-    obj.select_set(True)
-    bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='BOUNDS')
-    return {**_object_summary(obj), "bounds": _bounds_for(obj), "primitive_type": primitive_type}
+    if metadata:
+        _write_metadata(obj, metadata)
+    bpy.context.view_layer.update()
+    bounds = _bounds_for(obj)
+    return {
+        **_object_summary(obj),
+        "bounds": bounds,
+        "primitive_type": primitive_type,
+        "vertices": len(obj.data.vertices) if obj.type == "MESH" else 0,
+        "faces": len(obj.data.polygons) if obj.type == "MESH" else 0,
+        "modifiers": [modifier.name for modifier in obj.modifiers],
+    }
+
 
 
 def create_curve_path(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a polyline curve path."""
-    curve = bpy.data.curves.new(params["name"], "CURVE")
+    """Create a validated polyline curve path in world-space meters."""
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    raw_points = params.get("points")
+    if not isinstance(raw_points, list) or len(raw_points) < 2:
+        raise CommandError(
+            "InvalidParams",
+            "points must contain at least 2 XYZ coordinates in meters (X/Y/Z, Z up).",
+            400,
+        )
+    points = [_parse_vector3(point, f"points[{index}]") for index, point in enumerate(raw_points)]
+    bevel_depth = _require_number(
+        params.get("bevel_depth", 0.0), "bevel_depth", nonnegative=True
+    )
+    cyclic = params.get("cyclic", False)
+    if not isinstance(cyclic, bool):
+        raise CommandError("InvalidParams", "cyclic must be a boolean.", 400)
+    metadata = params.get("metadata", {})
+    if not isinstance(metadata, dict):
+        raise CommandError("InvalidParams", "metadata must be an object/dict.", 400)
+    curve = bpy.data.curves.new(name, "CURVE")
     curve.dimensions = "3D"
     curve.resolution_u = 2
-    curve.bevel_depth = float(params.get("bevel_depth", 0.0))
+    curve.bevel_depth = bevel_depth
     curve.use_path = True
     poly = curve.splines.new("POLY")
-    points = params["points"]
     poly.points.add(len(points) - 1)
     for point, co in zip(poly.points, points, strict=False):
         point.co = (float(co[0]), float(co[1]), float(co[2]), 1.0)
-    poly.use_cyclic_u = bool(params.get("cyclic", False))
-    obj = bpy.data.objects.new(params["name"], curve)
+    poly.use_cyclic_u = cyclic
+    obj = bpy.data.objects.new(name, curve)
     bpy.context.collection.objects.link(obj)
-    if params.get("metadata"):
-        _write_metadata(obj, params["metadata"])
-    return {**_object_summary(obj), "points": len(points), "bevel_depth": curve.bevel_depth}
+    if metadata:
+        _write_metadata(obj, metadata)
+    bpy.context.view_layer.update()
+    return {
+        **_object_summary(obj),
+        "points": len(points),
+        "bevel_depth": curve.bevel_depth,
+        "bounds": _bounds_for(obj),
+    }
 
 
 def create_pipe_along_path(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a pipe by using a beveled 3D curve."""
-    result = create_curve_path({**params, "bevel_depth": params["radius"]})
+    """Create a beveled curve pipe with caps and optional material."""
+    material = None
+    material_name = params.get("material_name")
+    if material_name is not None:
+        if not isinstance(material_name, str) or not material_name:
+            raise CommandError("InvalidParams", "material_name must be non-empty.", 400)
+        material = _material(material_name)
+    radius = _require_number(params.get("radius"), "radius", positive=True)
+    fill_caps = params.get("fill_caps", True)
+    if not isinstance(fill_caps, bool):
+        raise CommandError("InvalidParams", "fill_caps must be a boolean.", 400)
+    result = create_curve_path({**params, "bevel_depth": radius})
     obj = _object(result["name"])
     obj.data.fill_mode = "FULL"
-    obj.data.use_fill_caps = bool(params.get("fill_caps", True))
-    if params.get("material_name"):
-        obj.data.materials.append(_material(params["material_name"]))
-    return {**result, "radius": params["radius"], "fill_caps": obj.data.use_fill_caps}
+    obj.data.use_fill_caps = fill_caps
+    if material is not None:
+        obj.data.materials.append(material)
+    bpy.context.view_layer.update()
+    return {
+        **result,
+        "radius": radius,
+        "fill_caps": obj.data.use_fill_caps,
+        "material_name": material.name if material is not None else None,
+        "bounds": _bounds_for(obj),
+    }
 
 
 def boolean_operation(params: dict[str, Any]) -> dict[str, Any]:
-    """Run a Boolean modifier between target and cutter."""
-    target = _object(params["target"])
-    cutter = _object(params["cutter"])
-    modifier = target.modifiers.new(params.get("modifier_name", "MCP_Boolean"), "BOOLEAN")
-    modifier.operation = params.get("operation", "DIFFERENCE")
-    modifier.solver = params.get("solver", "EXACT")
+    """Run a Boolean operation between target and cutter with rollback on empty results."""
+    target_name = params.get("target")
+    cutter_name = params.get("cutter")
+    if not isinstance(target_name, str) or not target_name:
+        raise CommandError("InvalidParams", "target must be a non-empty object name.", 400)
+    if not isinstance(cutter_name, str) or not cutter_name:
+        raise CommandError("InvalidParams", "cutter must be a non-empty object name.", 400)
+    target = _object(target_name)
+    cutter = _object(cutter_name)
+    if target is cutter:
+        raise CommandError(
+            "InvalidParams",
+            "target and cutter must be different objects; duplicate one first.",
+            400,
+        )
+    for obj, label in ((target, "target"), (cutter, "cutter")):
+        if obj.type != "MESH":
+            raise CommandError(
+                "InvalidObjectType",
+                f"boolean_operation {label} '{obj.name}' must be a MESH object; got {obj.type}.",
+                400,
+            )
+        _raise_if_hidden(obj, "boolean_operation")
+    raw_operation = params.get("operation", "DIFFERENCE")
+    if not isinstance(raw_operation, str):
+        raise CommandError("InvalidParams", "operation must be UNION, DIFFERENCE, or INTERSECT.", 400)
+    operation = raw_operation.upper()
+    if operation not in {"UNION", "DIFFERENCE", "INTERSECT"}:
+        raise CommandError(
+            "InvalidParams",
+            f"operation must be UNION, DIFFERENCE, or INTERSECT; got '{raw_operation}'.",
+            400,
+        )
+    apply = params.get("apply", True)
+    keep_cutter = params.get("keep_cutter", False)
+    if not isinstance(apply, bool) or not isinstance(keep_cutter, bool):
+        raise CommandError("InvalidParams", "apply and keep_cutter must be booleans.", 400)
+    modifier_name = params.get("modifier_name", "MCP_Boolean")
+    if not isinstance(modifier_name, str) or not modifier_name.strip():
+        raise CommandError("InvalidParams", "modifier_name must be a non-empty string.", 400)
+    if apply:
+        _raise_if_shared_data(target, "apply a Boolean operation to")
+    original_data_name = target.data.name
+    backup_mesh = target.data.copy() if apply else None
+    modifier = target.modifiers.new(modifier_name, "BOOLEAN")
+    modifier.operation = operation
+    modifier.solver = "EXACT"
     modifier.object = cutter
-    bpy.context.view_layer.objects.active = target
-    if params.get("apply", True):
-        bpy.ops.object.modifier_apply(modifier=modifier.name)
-        if not params.get("keep_cutter", False):
-            bpy.data.objects.remove(cutter, do_unlink=True)
-    return {"target": target.name, "cutter": params["cutter"], "operation": modifier.operation, "applied": params.get("apply", True)}
+    actual_modifier_name = modifier.name
+    if not apply:
+        bpy.context.view_layer.update()
+        return {
+            "target": target.name,
+            "cutter": cutter.name,
+            "operation": operation,
+            "applied": False,
+            "modifier_name": actual_modifier_name,
+            "cutter_removed": False,
+            "vertices": len(target.data.vertices),
+            "faces": len(target.data.polygons),
+        }
+    previous_selection = list(bpy.context.selected_objects)
+    previous_active = bpy.context.view_layer.objects.active
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = target
+        target.select_set(True)
+        bpy.context.view_layer.update()
+        apply_result = bpy.ops.object.modifier_apply(modifier=actual_modifier_name)
+        if "FINISHED" not in apply_result:
+            raise CommandError(
+                "BooleanApplyFailed",
+                f"Blender did not apply Boolean {operation} to '{target.name}'.",
+                500,
+            )
+        if len(target.data.vertices) == 0 or len(target.data.polygons) == 0:
+            raise CommandError(
+                "EmptyBooleanResult",
+                f"Boolean {operation} between '{target.name}' and '{cutter_name}' "
+                "produced an empty mesh; nothing was changed. Adjust overlaps or geometry.",
+                400,
+            )
+    except Exception as exc:  # noqa: BLE001 - restore state on any operator failure
+        current_data = target.data
+        target.data = backup_mesh
+        if current_data.users == 0:
+            bpy.data.meshes.remove(current_data)
+        backup_mesh.name = original_data_name
+        leftover = target.modifiers.get(actual_modifier_name)
+        if leftover is not None:
+            target.modifiers.remove(leftover)
+        _restore_selection(previous_selection, previous_active)
+        if isinstance(exc, CommandError):
+            raise
+        raise CommandError("BooleanFailed", f"Boolean {operation} failed: {exc}", 500) from exc
+    if backup_mesh is not None and backup_mesh.users == 0:
+        bpy.data.meshes.remove(backup_mesh)
+    cutter_removed = False
+    if not keep_cutter:
+        cutter_data = cutter.data
+        previous_selection = [item for item in previous_selection if item is not cutter]
+        if previous_active is cutter:
+            previous_active = None
+        bpy.data.objects.remove(cutter, do_unlink=True)
+        if cutter_data is not None and cutter_data.users == 0 and isinstance(cutter_data, bpy.types.Mesh):
+            bpy.data.meshes.remove(cutter_data)
+        cutter_removed = True
+    _restore_selection(previous_selection, previous_active)
+    bpy.context.view_layer.update()
+    return {
+        "target": target.name,
+        "cutter": cutter_name,
+        "operation": operation,
+        "applied": True,
+        "modifier_name": actual_modifier_name,
+        "cutter_removed": cutter_removed,
+        "vertices": len(target.data.vertices),
+        "faces": len(target.data.polygons),
+    }
 
 
 def bevel_edges(params: dict[str, Any]) -> dict[str, Any]:
-    """Add or apply a bevel modifier."""
-    obj = _object(params["object_name"])
-    modifier = obj.modifiers.new(params.get("modifier_name", "MCP_Bevel"), "BEVEL")
-    modifier.width = params["width"]
-    modifier.segments = params.get("segments", 2)
-    modifier.affect = params.get("affect", "EDGES")
+    """Add an editable bevel modifier or apply it destructively to one mesh."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name:
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    if obj.type != "MESH":
+        raise CommandError(
+            "InvalidObjectType",
+            f"bevel_edges requires a MESH object; '{obj.name}' is {obj.type}.",
+            400,
+        )
+    _raise_if_hidden(obj, "bevel_edges")
+    if obj.data is None or len(obj.data.vertices) == 0:
+        raise CommandError(
+            "EmptyMesh",
+            f"Mesh object '{obj.name}' has no geometry to bevel; create or add mesh data first.",
+            400,
+        )
+    width = _require_number(params.get("width"), "width", positive=True)
+    segments = _require_integer(params.get("segments", 2), "segments", minimum=1)
+    if segments > 64:
+        raise CommandError("InvalidParams", "segments must be at most 64.", 400)
+    raw_affect = params.get("affect", "EDGES")
+    if not isinstance(raw_affect, str) or raw_affect.upper() not in {"EDGES", "VERTICES"}:
+        raise CommandError("InvalidParams", "affect must be EDGES or VERTICES.", 400)
+    affect = raw_affect.upper()
+    angle_limit: float | None = None
     if params.get("angle_limit") is not None:
+        angle_limit = _require_number(params["angle_limit"], "angle_limit", nonnegative=True)
+        if angle_limit > 3.14159:
+            raise CommandError("InvalidParams", "angle_limit must be at most 3.14159 radians.", 400)
+    apply = params.get("apply", False)
+    if not isinstance(apply, bool):
+        raise CommandError("InvalidParams", "apply must be a boolean.", 400)
+    modifier_name = params.get("modifier_name", "MCP_Bevel")
+    if not isinstance(modifier_name, str) or not modifier_name.strip():
+        raise CommandError("InvalidParams", "modifier_name must be a non-empty string.", 400)
+    if apply:
+        _raise_if_shared_data(obj, "apply bevel to")
+    original_data_name = obj.data.name
+    backup_mesh = obj.data.copy() if apply else None
+    modifier = obj.modifiers.new(modifier_name, "BEVEL")
+    modifier.width = width
+    modifier.segments = segments
+    modifier.affect = affect
+    if angle_limit is None:
+        modifier.limit_method = "NONE"
+    else:
         modifier.limit_method = "ANGLE"
-        modifier.angle_limit = params["angle_limit"]
-    obj.modifiers.new(f"{modifier.name}_Weighted_Normals", "WEIGHTED_NORMAL")
-    if params.get("apply", False):
+        modifier.angle_limit = angle_limit
+    actual_modifier_name = modifier.name
+    weighted_name = obj.modifiers.new(
+        f"{actual_modifier_name}_Weighted_Normals", "WEIGHTED_NORMAL"
+    ).name
+    if not apply:
+        bpy.context.view_layer.update()
+        return {
+            "object_name": obj.name,
+            "modifier_name": actual_modifier_name,
+            "weighted_normals": weighted_name,
+            "applied": False,
+            "vertices": len(obj.data.vertices),
+            "faces": len(obj.data.polygons),
+        }
+    previous_selection = list(bpy.context.selected_objects)
+    previous_active = bpy.context.view_layer.objects.active
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
         bpy.context.view_layer.objects.active = obj
-        bpy.ops.object.modifier_apply(modifier=modifier.name)
-    return {"object_name": obj.name, "modifier_name": modifier.name, "applied": params.get("apply", False)}
+        obj.select_set(True)
+        bpy.context.view_layer.update()
+        apply_result = bpy.ops.object.modifier_apply(modifier=actual_modifier_name)
+        if "FINISHED" not in apply_result or obj.modifiers.get(actual_modifier_name) is not None:
+            raise CommandError(
+                "BevelApplyFailed",
+                f"Blender did not apply bevel modifier '{actual_modifier_name}' to '{obj.name}'.",
+                500,
+            )
+    except Exception as exc:  # noqa: BLE001 - restore state on failure
+        current_data = obj.data
+        obj.data = backup_mesh
+        if current_data.users == 0:
+            bpy.data.meshes.remove(current_data)
+        backup_mesh.name = original_data_name
+        for mod_name in (actual_modifier_name, weighted_name):
+            leftover = obj.modifiers.get(mod_name)
+            if leftover is not None:
+                obj.modifiers.remove(leftover)
+        _restore_selection(previous_selection, previous_active)
+        if isinstance(exc, CommandError):
+            raise
+        raise CommandError("BevelFailed", f"Bevel apply failed: {exc}", 500) from exc
+    if backup_mesh is not None and backup_mesh.users == 0:
+        bpy.data.meshes.remove(backup_mesh)
+    _restore_selection(previous_selection, previous_active)
+    bpy.context.view_layer.update()
+    return {
+        "object_name": obj.name,
+        "modifier_name": actual_modifier_name,
+        "weighted_normals": weighted_name,
+        "applied": True,
+        "vertices": len(obj.data.vertices),
+        "faces": len(obj.data.polygons),
+    }
+
+
+def _parent_depth(obj: Any) -> int:
+    """Return parenting depth so roots are applied before children."""
+    depth = 0
+    current = getattr(obj, "parent", None)
+    while current is not None:
+        depth += 1
+        current = getattr(current, "parent", None)
+    return depth
+
+
+def _apply_world_plans(plans: list[tuple[Any, float, Any]]) -> None:
+    """Apply planned world-space matrices in parent-before-child order."""
+    for obj, _, matrix in sorted(plans, key=lambda item: _parent_depth(item[0])):
+        obj.matrix_world = matrix
+    bpy.context.view_layer.update()
 
 
 def set_origin(params: dict[str, Any]) -> dict[str, Any]:
-    """Set object origin/pivot."""
-    obj = _object(params["object_name"])
-    bpy.context.view_layer.objects.active = obj
-    obj.select_set(True)
-    mode = params.get("mode", "GEOMETRY")
-    if mode == "WORLD_ORIGIN":
-        bpy.context.scene.cursor.location = (0, 0, 0)
-        bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
-    elif mode == "CURSOR":
-        if params.get("location"):
-            bpy.context.scene.cursor.location = params["location"]
-        bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
-    elif mode == "CENTER_OF_MASS":
-        bpy.ops.object.origin_set(type="ORIGIN_CENTER_OF_MASS")
-    else:
-        bpy.ops.object.origin_set(type="ORIGIN_GEOMETRY", center="BOUNDS")
-    return {**_object_summary(obj), "origin": list(obj.location)}
+    """Set object origin without moving visible geometry or the scene cursor."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name:
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    if obj.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META", "ARMATURE", "LATTICE"}:
+        raise CommandError(
+            "InvalidObjectType",
+            f"set_origin does not support object type {obj.type} for '{obj.name}'; "
+            "use a mesh, curve, surface, font, metaball, armature, or lattice.",
+            400,
+        )
+    _raise_if_hidden(obj, "set_origin")
+    if obj.type == "MESH" and (obj.data is None or len(obj.data.vertices) == 0):
+        raise CommandError(
+            "EmptyMesh",
+            f"Mesh object '{obj.name}' has no geometry; set_origin requires non-empty geometry.",
+            400,
+        )
+    _raise_if_shared_data(obj, "change the origin of")
+    raw_mode = params.get("mode", "GEOMETRY")
+    if not isinstance(raw_mode, str):
+        raise CommandError("InvalidParams", "mode must be GEOMETRY, CENTER_OF_MASS, CURSOR, or WORLD_ORIGIN.", 400)
+    mode = raw_mode.upper()
+    if mode not in {"GEOMETRY", "CENTER_OF_MASS", "CURSOR", "WORLD_ORIGIN"}:
+        raise CommandError(
+            "InvalidParams",
+            f"mode must be GEOMETRY, CENTER_OF_MASS, CURSOR, or WORLD_ORIGIN; got '{raw_mode}'.",
+            400,
+        )
+    location: tuple[float, float, float] | None = None
+    if params.get("location") is not None:
+        if mode != "CURSOR":
+            raise CommandError(
+                "InvalidParams",
+                "location only applies to mode='CURSOR'; omit location for other modes.",
+                400,
+            )
+        location = _parse_vector3(params["location"], "location")
+    previous_selection = list(bpy.context.selected_objects)
+    previous_active = bpy.context.view_layer.objects.active
+    previous_cursor = bpy.context.scene.cursor.location.copy()
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.context.view_layer.update()
+        if mode == "WORLD_ORIGIN":
+            bpy.context.scene.cursor.location = (0.0, 0.0, 0.0)
+            result = bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
+        elif mode == "CURSOR":
+            if location is not None:
+                bpy.context.scene.cursor.location = location
+            result = bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
+        elif mode == "CENTER_OF_MASS":
+            result = bpy.ops.object.origin_set(type="ORIGIN_CENTER_OF_MASS")
+        else:
+            result = bpy.ops.object.origin_set(type="ORIGIN_GEOMETRY", center="BOUNDS")
+        if "FINISHED" not in result:
+            raise CommandError(
+                "SetOriginFailed",
+                f"Blender did not change origin of '{obj.name}' with mode {mode}.",
+                500,
+            )
+    except Exception as exc:  # noqa: BLE001 - preserve original error after cleanup
+        if isinstance(exc, CommandError):
+            raise
+        raise CommandError("SetOriginFailed", f"Blender set_origin failed: {exc}", 500) from exc
+    finally:
+        bpy.context.scene.cursor.location = previous_cursor
+        _restore_selection(previous_selection, previous_active)
+        bpy.context.view_layer.update()
+    return {
+        **_object_summary(obj),
+        "origin": list(obj.location),
+        "world_origin": list(obj.matrix_world.translation),
+        "bounds": _bounds_for(obj),
+        "mode": mode,
+    }
 
 
 def get_bounding_box(params: dict[str, Any]) -> dict[str, Any]:
-    """Return bounds for one or more objects."""
-    include_children = bool(params.get("include_children", True))
+    """Return global bounds for one or more objects."""
+    raw_objects = params.get("objects")
+    if not isinstance(raw_objects, list) or not raw_objects:
+        raise CommandError(
+            "InvalidParams",
+            "objects must be a non-empty list of object names.",
+            400,
+        )
+    if any(not isinstance(item, str) or not item for item in raw_objects):
+        raise CommandError("InvalidParams", "objects must contain non-empty strings.", 400)
+    include_children = params.get("include_children", True)
+    if not isinstance(include_children, bool):
+        raise CommandError("InvalidParams", "include_children must be a boolean.", 400)
+    resolved = [_object(name) for name in raw_objects]
     bpy.context.view_layer.update()
     names: list[str] = []
     seen: set[str] = set()
@@ -2903,8 +3475,8 @@ def get_bounding_box(params: dict[str, Any]) -> dict[str, Any]:
             for child in obj.children:
                 collect(child)
 
-    for name in params["objects"]:
-        collect(_object(name))
+    for obj in resolved:
+        collect(obj)
     bounds = [_bounds_for(_object(name)) for name in names]
     min_v = Vector(
         (
@@ -2932,171 +3504,431 @@ def get_bounding_box(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def snap_to_ground(params: dict[str, Any]) -> dict[str, Any]:
-    """Move objects down/up to a ground height."""
-    moved = []
-    ground_z = float(params.get("ground_z", 0.0))
-    for name in params["objects"]:
-        obj = _object(name)
-        delta = ground_z - (obj.location.z if params.get("use_origin") else _bounds_for(obj)["min"][2])
-        obj.location.z += delta
-        moved.append({"name": obj.name, "delta_z": delta, "location": list(obj.location)})
-    return {"moved": moved}
+    """Move objects so their global bounds or world origin sits on ground Z."""
+    raw_objects = params.get("objects")
+    if not isinstance(raw_objects, list) or not raw_objects:
+        raise CommandError("InvalidParams", "objects must be a non-empty list of names.", 400)
+    if any(not isinstance(name, str) or not name for name in raw_objects):
+        raise CommandError("InvalidParams", "objects must contain non-empty strings.", 400)
+    if len(set(raw_objects)) != len(raw_objects):
+        raise CommandError("InvalidParams", "objects must not contain duplicates.", 400)
+    ground_z = _require_number(params.get("ground_z", 0.0), "ground_z")
+    use_origin = params.get("use_origin", False)
+    if not isinstance(use_origin, bool):
+        raise CommandError("InvalidParams", "use_origin must be a boolean.", 400)
+    objects = [_object(name) for name in raw_objects]
+    bpy.context.view_layer.update()
+    plans: list[tuple[Any, float, Any]] = []
+    for obj in objects:
+        matrix = obj.matrix_world.copy()
+        current = matrix.translation.z if use_origin else _bounds_for(obj)["min"][2]
+        delta = ground_z - current
+        matrix.translation.z += delta
+        plans.append((obj, delta, matrix))
+    _apply_world_plans(plans)
+    moved = [
+        {
+            "name": obj.name,
+            "delta_z": delta,
+            "location": list(obj.location),
+            "world_location": list(obj.matrix_world.translation),
+        }
+        for obj, delta, _ in plans
+    ]
+    return {"moved": moved, "ground_z": ground_z, "use_origin": use_origin}
 
 
 def align_objects(params: dict[str, Any]) -> dict[str, Any]:
-    """Align objects by origin or bound component."""
-    axis_index = {"X": 0, "Y": 1, "Z": 2}[params.get("axis", "Z")]
-    mode = params.get("mode", "MIN")
-    objects = [_object(name) for name in params["objects"]]
+    """Align objects on a global axis using world bounds or origins."""
+    raw_objects = params.get("objects")
+    if not isinstance(raw_objects, list) or len(raw_objects) < 2:
+        raise CommandError("InvalidParams", "objects must contain at least two object names.", 400)
+    if any(not isinstance(name, str) or not name for name in raw_objects):
+        raise CommandError("InvalidParams", "objects must contain non-empty strings.", 400)
+    if len(set(raw_objects)) != len(raw_objects):
+        raise CommandError("InvalidParams", "objects must not contain duplicates.", 400)
+    raw_axis = params.get("axis", "Z")
+    if not isinstance(raw_axis, str) or raw_axis.upper() not in {"X", "Y", "Z"}:
+        raise CommandError("InvalidParams", "axis must be X, Y, or Z.", 400)
+    axis = raw_axis.upper()
+    axis_index = {"X": 0, "Y": 1, "Z": 2}[axis]
+    raw_mode = params.get("mode", "MIN")
+    if not isinstance(raw_mode, str) or raw_mode.upper() not in {"MIN", "CENTER", "MAX", "ORIGIN"}:
+        raise CommandError("InvalidParams", "mode must be MIN, CENTER, MAX, or ORIGIN.", 400)
+    mode = raw_mode.upper()
+    target_value: float | None = None
     if params.get("target") is not None:
-        target = float(params["target"])
-    else:
+        target_value = _require_number(params["target"], "target")
+    objects = [_object(name) for name in raw_objects]
+    bpy.context.view_layer.update()
+    if target_value is None:
         first_bounds = _bounds_for(objects[0])
-        target = objects[0].location[axis_index] if mode == "ORIGIN" else first_bounds[mode.lower()][axis_index]
-    changed = []
+        first_world = objects[0].matrix_world.translation[axis_index]
+        target_value = (
+            float(first_world)
+            if mode == "ORIGIN"
+            else float(first_bounds[mode.lower()][axis_index])
+        )
+    plans: list[tuple[Any, float, Any]] = []
     for obj in objects:
-        bounds = _bounds_for(obj)
-        current = obj.location[axis_index] if mode == "ORIGIN" else bounds[mode.lower()][axis_index]
-        obj.location[axis_index] += target - current
-        changed.append({"name": obj.name, "location": list(obj.location)})
-    return {"axis": params.get("axis", "Z"), "mode": mode, "target": target, "objects": changed}
+        matrix = obj.matrix_world.copy()
+        if mode == "ORIGIN":
+            current = float(matrix.translation[axis_index])
+        else:
+            bounds = _bounds_for(obj)
+            current = float(bounds[mode.lower()][axis_index])
+        delta = target_value - current
+        matrix.translation[axis_index] += delta
+        plans.append((obj, delta, matrix))
+    _apply_world_plans(plans)
+    changed = [
+        {
+            "name": obj.name,
+            "delta": delta,
+            "location": list(obj.location),
+            "world_location": list(obj.matrix_world.translation),
+        }
+        for obj, delta, _ in plans
+    ]
+    return {"axis": axis, "mode": mode, "target": target_value, "objects": changed}
 
 
 def distribute_objects(params: dict[str, Any]) -> dict[str, Any]:
-    """Distribute objects evenly on an axis with edge-to-edge spacing.
-
-    When *spacing* is provided the gap between each adjacent pair's bounding-box
-    edges equals *spacing* (not origin-to-origin distance), so objects of
-    different sizes never overlap.  When *start*/*end* are used instead, origins
-    are distributed evenly between those two world-space positions (original
-    centre-to-centre behaviour preserved for the range case).
-    """
-    axis_index = {"X": 0, "Y": 1, "Z": 2}[params.get("axis", "X")]
-    objects = [_object(name) for name in params["objects"]]
-    changed = []
-
+    """Distribute objects in global space by bbox gaps or world origins."""
+    raw_objects = params.get("objects")
+    if not isinstance(raw_objects, list) or len(raw_objects) < 2:
+        raise CommandError("InvalidParams", "objects must contain at least two object names.", 400)
+    if any(not isinstance(name, str) or not name for name in raw_objects):
+        raise CommandError("InvalidParams", "objects must contain non-empty strings.", 400)
+    if len(set(raw_objects)) != len(raw_objects):
+        raise CommandError("InvalidParams", "objects must not contain duplicates.", 400)
+    raw_axis = params.get("axis", "X")
+    if not isinstance(raw_axis, str) or raw_axis.upper() not in {"X", "Y", "Z"}:
+        raise CommandError("InvalidParams", "axis must be X, Y, or Z.", 400)
+    axis = raw_axis.upper()
+    axis_index = {"X": 0, "Y": 1, "Z": 2}[axis]
+    spacing_value: float | None = None
+    start_value: float | None = None
+    end_value: float | None = None
     if params.get("spacing") is not None:
-        gap = float(params["spacing"])
-        # Compute bounding-box extents for every object once (world space).
-        bounds_list = [_bounds_for(obj) for obj in objects]
-        half_extents = [b["dimensions"][axis_index] / 2.0 for b in bounds_list]
-
-        # The *start* param is the desired world-space minimum edge of the
-        # first object.  Default: keep the first object where it is.
+        spacing_value = _require_number(params["spacing"], "spacing", positive=True)
+        if params.get("end") is not None:
+            raise CommandError(
+                "InvalidParams",
+                "end cannot be combined with spacing; use start with spacing, or use "
+                "start and end without spacing.",
+                400,
+            )
         if params.get("start") is not None:
-            cursor = float(params["start"]) + half_extents[0]
-        else:
-            # Place first object's bbox-min at its current bbox-min position.
-            cursor = bounds_list[0]["min"][axis_index] + half_extents[0]
-
-        positions = []
-        for i, obj in enumerate(objects):
-            obj.location[axis_index] += cursor - bounds_list[i]["center"][axis_index]
-            positions.append(obj.location[axis_index])
-            changed.append({"name": obj.name, "location": list(obj.location)})
-            # Advance cursor to the right edge of this object plus the gap.
-            cursor += half_extents[i] + gap + half_extents[i + 1] if i + 1 < len(objects) else 0.0
+            start_value = _require_number(params["start"], "start")
     else:
-        start, end = float(params["start"]), float(params["end"])
-        step = (end - start) / max(1, len(objects) - 1)
-        positions = [start + index * step for index in range(len(objects))]
-        for obj, position in zip(objects, positions, strict=False):
-            obj.location[axis_index] = position
-            changed.append({"name": obj.name, "location": list(obj.location)})
-
-    return {"axis": params.get("axis", "X"), "positions": positions, "objects": changed}
+        if params.get("start") is None or params.get("end") is None:
+            raise CommandError(
+                "InvalidParams",
+                "Provide spacing, or both start and end world positions.",
+                400,
+            )
+        start_value = _require_number(params["start"], "start")
+        end_value = _require_number(params["end"], "end")
+    objects = [_object(name) for name in raw_objects]
+    bpy.context.view_layer.update()
+    plans: list[tuple[Any, float, Any]] = []
+    positions: list[float] = []
+    if spacing_value is not None:
+        bounds_list = [_bounds_for(obj) for obj in objects]
+        half_extents = [item["dimensions"][axis_index] / 2.0 for item in bounds_list]
+        if start_value is not None:
+            cursor = start_value + half_extents[0]
+        else:
+            cursor = bounds_list[0]["min"][axis_index] + half_extents[0]
+        for index, obj in enumerate(objects):
+            center = bounds_list[index]["center"][axis_index]
+            delta = cursor - center
+            matrix = obj.matrix_world.copy()
+            matrix.translation[axis_index] += delta
+            plans.append((obj, delta, matrix))
+            positions.append(cursor)
+            if index + 1 < len(objects):
+                cursor += half_extents[index] + spacing_value + half_extents[index + 1]
+    else:
+        assert start_value is not None and end_value is not None
+        step = (end_value - start_value) / max(1, len(objects) - 1)
+        positions = [start_value + index * step for index in range(len(objects))]
+        for obj, position in zip(objects, positions, strict=True):
+            matrix = obj.matrix_world.copy()
+            delta = position - float(matrix.translation[axis_index])
+            matrix.translation[axis_index] = position
+            plans.append((obj, delta, matrix))
+    _apply_world_plans(plans)
+    changed = [
+        {
+            "name": obj.name,
+            "delta": delta,
+            "location": list(obj.location),
+            "world_location": list(obj.matrix_world.translation),
+        }
+        for obj, delta, _ in plans
+    ]
+    return {
+        "axis": axis,
+        "positions": positions,
+        "objects": changed,
+        "metric": "bounds_gap" if spacing_value is not None else "origin_range",
+        "spacing": spacing_value,
+        "start": start_value,
+        "end": end_value,
+    }
 
 
 def duplicate_along_axis(params: dict[str, Any]) -> dict[str, Any]:
-    """Duplicate an object along a vector offset."""
-    source = _object(params["object_name"])
-    offset = Vector(_vec(params.get("offset"), (1.0, 0.0, 0.0)))
-    created = []
-    for index in range(1, int(params["count"]) + 1):
+    """Duplicate an object along a world-space offset vector."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name:
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    source = _object(object_name)
+    count = _require_integer(params.get("count"), "count", minimum=1)
+    if count > 1000:
+        raise CommandError("InvalidParams", "count must be at most 1000.", 400)
+    offset = _parse_vector3(params.get("offset"), "offset")
+    name_prefix = params.get("name_prefix")
+    if name_prefix is not None and (not isinstance(name_prefix, str) or not name_prefix.strip()):
+        raise CommandError("InvalidParams", "name_prefix must be non-empty when provided.", 400)
+    linked = params.get("linked", False)
+    if not isinstance(linked, bool):
+        raise CommandError("InvalidParams", "linked must be a boolean.", 400)
+    bpy.context.view_layer.update()
+    source_matrix = source.matrix_world.copy()
+    source_data = getattr(source, "data", None)
+    created: list[str] = []
+    for index in range(1, count + 1):
         copy = source.copy()
-        copy.data = source.data if params.get("linked", False) else source.data.copy()
-        copy.location = source.location + offset * index
-        copy.name = f"{params.get('name_prefix') or source.name}_{index:03d}"
-        bpy.context.collection.objects.link(copy)
+        if source_data is not None:
+            copy.data = source_data if linked else source_data.copy()
+        copy.name = f"{name_prefix or source.name}_{index:03d}"
+        source_collections = list(source.users_collection)
+        if source_collections:
+            for collection in source_collections:
+                collection.objects.link(copy)
+        else:
+            _link_object(copy)
+        matrix = source_matrix.copy()
+        matrix.translation = matrix.translation + Vector(offset) * index
+        copy.matrix_world = matrix
         created.append(copy.name)
-    return {"source": source.name, "created": created}
+    bpy.context.view_layer.update()
+    return {
+        "source": source.name,
+        "created": created,
+        "count": len(created),
+        "offset": list(offset),
+        "linked": linked,
+    }
 
 
 def create_component_group(params: dict[str, Any]) -> dict[str, Any]:
-    """Create an empty parent and optionally attach children."""
-    empty = bpy.data.objects.new(params["name"], None)
+    """Create an empty parent and attach children preserving world transforms."""
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    children = params.get("children", [])
+    if not isinstance(children, list) or any(
+        not isinstance(child, str) or not child for child in children
+    ):
+        raise CommandError("InvalidParams", "children must be a list of non-empty object names.", 400)
+    if len(set(children)) != len(children):
+        raise CommandError("InvalidParams", "children must not contain duplicates.", 400)
+    collection_name = params.get("collection")
+    if collection_name is not None and (
+        not isinstance(collection_name, str) or not collection_name.strip()
+    ):
+        raise CommandError("InvalidParams", "collection must be non-empty when provided.", 400)
+    metadata = params.get("metadata", {})
+    if not isinstance(metadata, dict):
+        raise CommandError("InvalidParams", "metadata must be an object/dict.", 400)
+    child_objects = [_object(child_name) for child_name in children]
+    bpy.context.view_layer.update()
+    empty = bpy.data.objects.new(name, None)
     empty.empty_display_type = "CUBE"
-    bpy.context.collection.objects.link(empty)
-    if params.get("collection"):
-        _link_to_collection(empty, params["collection"])
-    for child_name in params.get("children", []):
-        child = _object(child_name)
-        matrix = child.matrix_world.copy()
-        child.parent = empty
-        child.matrix_world = matrix
-    if params.get("metadata"):
-        _write_metadata(empty, params["metadata"])
-    return {"name": empty.name, "children": params.get("children", []), "metadata": _read_metadata(empty)}
+    empty.empty_display_size = 1.0
+    if collection_name is not None:
+        collection = _ensure_collection(collection_name)
+        collection.objects.link(empty)
+    else:
+        target_collection = bpy.context.collection or bpy.context.scene.collection
+        target_collection.objects.link(empty)
+    if metadata:
+        _write_metadata(empty, metadata)
+    for child in child_objects:
+        _parent_keep_world_transform(child, empty)
+    bpy.context.view_layer.update()
+    collections = [collection.name for collection in empty.users_collection]
+    return {
+        "name": empty.name,
+        "children": [child.name for child in child_objects],
+        "collection": collection_name or (collections[0] if collections else None),
+        "collections": collections,
+        "metadata": _read_metadata(empty),
+        "location": list(empty.location),
+    }
 
 
 def set_object_metadata(params: dict[str, Any]) -> dict[str, Any]:
-    """Attach metadata to objects."""
+    """Attach, merge, or replace metadata on objects atomically."""
+    raw_objects = params.get("objects")
+    if not isinstance(raw_objects, list) or not raw_objects:
+        raise CommandError("InvalidParams", "objects must be a non-empty list of names.", 400)
+    if any(not isinstance(name, str) or not name for name in raw_objects):
+        raise CommandError("InvalidParams", "objects must contain non-empty strings.", 400)
+    if len(set(raw_objects)) != len(raw_objects):
+        raise CommandError("InvalidParams", "objects must not contain duplicates.", 400)
+    metadata = params.get("metadata")
+    if not isinstance(metadata, dict) or not metadata:
+        raise CommandError("InvalidParams", "metadata must be a non-empty object/dict.", 400)
     namespace = params.get("namespace", "mcp")
+    if not isinstance(namespace, str) or not namespace.strip():
+        raise CommandError("InvalidParams", "namespace must be a non-empty string.", 400)
+    merge = params.get("merge", True)
+    if not isinstance(merge, bool):
+        raise CommandError("InvalidParams", "merge must be a boolean.", 400)
+    objects = [_object(name) for name in raw_objects]
     updated = []
-    for name in params["objects"]:
-        obj = _object(name)
-        metadata = _write_metadata(obj, params["metadata"], namespace, params.get("merge", True))
-        updated.append({"name": obj.name, "metadata": metadata})
-    return {"namespace": namespace, "objects": updated}
+    for obj in objects:
+        if not merge:
+            prefix = f"{namespace}:"
+            for key in list(obj.keys()):
+                if key.startswith(prefix):
+                    del obj[key]
+        current = _write_metadata(obj, metadata, namespace, merge)
+        updated.append({"name": obj.name, "metadata": current})
+    return {"namespace": namespace, "objects": updated, "merge": merge}
 
 
 def find_objects(params: dict[str, Any]) -> dict[str, Any]:
-    """Find objects by multiple filters."""
-    found = []
+    """Find objects using validated semantic and global spatial filters."""
+    name_contains = params.get("name_contains")
+    if name_contains is not None and (
+        not isinstance(name_contains, str) or not name_contains
+    ):
+        raise CommandError("InvalidParams", "name_contains must be non-empty when provided.", 400)
+    material_name = params.get("material_name")
+    if material_name is not None and (
+        not isinstance(material_name, str) or not material_name
+    ):
+        raise CommandError("InvalidParams", "material_name must be non-empty when provided.", 400)
+    object_type_raw = params.get("object_type")
+    object_type: str | None = None
+    if object_type_raw is not None:
+        if not isinstance(object_type_raw, str) or not object_type_raw:
+            raise CommandError("InvalidParams", "object_type must be non-empty when provided.", 400)
+        object_type = object_type_raw.upper()
+        valid_types = {
+            "MESH", "CURVE", "SURFACE", "META", "FONT", "LIGHT", "CAMERA",
+            "EMPTY", "ARMATURE", "LATTICE", "SPEAKER", "GREASEPENCIL", "CURVES",
+            "POINTCLOUD", "VOLUME",
+        }
+        if object_type not in valid_types:
+            raise CommandError(
+                "InvalidParams",
+                f"object_type '{object_type_raw}' is not a Blender object type; "
+                f"use one of {sorted(valid_types)}.",
+                400,
+            )
+    metadata_filter = params.get("metadata")
+    if metadata_filter is not None and (
+        not isinstance(metadata_filter, dict) or not metadata_filter
+    ):
+        raise CommandError("InvalidParams", "metadata must be a non-empty object/dict.", 400)
     bounds_filter = params.get("within_bounds")
-    min_bound = Vector(bounds_filter[0]) if bounds_filter else None
-    max_bound = Vector(bounds_filter[1]) if bounds_filter else None
+    min_bound: Vector | None = None
+    max_bound: Vector | None = None
+    if bounds_filter is not None:
+        if not isinstance(bounds_filter, list | tuple) or len(bounds_filter) != 2:
+            raise CommandError(
+                "InvalidParams",
+                "within_bounds must be [[min_x,min_y,min_z],[max_x,max_y,max_z]] in meters.",
+                400,
+            )
+        min_values = _parse_vector3(bounds_filter[0], "within_bounds[0]")
+        max_values = _parse_vector3(bounds_filter[1], "within_bounds[1]")
+        if any(min_values[i] > max_values[i] for i in range(3)):
+            raise CommandError(
+                "InvalidParams",
+                "within_bounds minimum values must be less than or equal to maximum values.",
+                400,
+            )
+        min_bound = Vector(min_values)
+        max_bound = Vector(max_values)
+    limit = _require_integer(params.get("limit", 100), "limit", minimum=1)
+    if limit > 1000:
+        raise CommandError("InvalidParams", "limit must be at most 1000.", 400)
+    bpy.context.view_layer.update()
+    found = []
     for obj in bpy.data.objects:
-        if params.get("name_contains") and params["name_contains"].lower() not in obj.name.lower():
+        if name_contains and name_contains.lower() not in obj.name.lower():
             continue
-        if params.get("object_type") and obj.type != params["object_type"]:
+        if object_type and obj.type != object_type:
             continue
-        if params.get("material_name"):
+        if material_name:
             materials = [slot.material.name for slot in obj.material_slots if slot.material]
-            if params["material_name"] not in materials:
+            if material_name not in materials:
                 continue
-        if params.get("metadata"):
+        if metadata_filter:
             metadata = _read_metadata(obj)
-            if any(metadata.get(key) != value for key, value in params["metadata"].items()):
+            if any(metadata.get(key) != value for key, value in metadata_filter.items()):
                 continue
-        if min_bound and max_bound:
-            center = Vector(_bounds_for(obj)["center"])
-            if any(center[index] < min_bound[index] or center[index] > max_bound[index] for index in range(3)):
+        if min_bound is not None and max_bound is not None:
+            center = _bounds_for(obj)["center"]
+            if any(
+                center[index] < min_bound[index] or center[index] > max_bound[index]
+                for index in range(3)
+            ):
                 continue
         found.append({**_object_summary(obj), "metadata": _read_metadata(obj)})
-        if len(found) >= params.get("limit", 100):
+        if len(found) >= limit:
             break
     return {"objects": found, "count": len(found)}
 
 
 def validate_model(params: dict[str, Any]) -> dict[str, Any]:
-    """Run basic quality checks for arbitrary models."""
-    names = params.get("objects") or [obj.name for obj in bpy.data.objects if obj.type == "MESH"]
-    objects = [_object(name) for name in names]
-    tolerance = float(params.get("tolerance", 0.001))
+    """Run basic quality checks for arbitrary models using global bounds."""
+    raw_objects = params.get("objects")
+    if raw_objects is not None:
+        if not isinstance(raw_objects, list) or not raw_objects:
+            raise CommandError(
+                "InvalidParams",
+                "objects must be a non-empty list of names when provided; omit it to check all meshes.",
+                400,
+            )
+        if any(not isinstance(name, str) or not name for name in raw_objects):
+            raise CommandError("InvalidParams", "objects must contain non-empty strings.", 400)
+        if len(set(raw_objects)) != len(raw_objects):
+            raise CommandError("InvalidParams", "objects must not contain duplicates.", 400)
+        objects = [_object(name) for name in raw_objects]
+    else:
+        objects = [obj for obj in bpy.data.objects if obj.type == "MESH"]
+    check_overlaps = params.get("check_overlaps", True)
+    check_floating = params.get("check_floating", True)
+    check_missing = params.get("check_missing_materials", True)
+    if not all(isinstance(flag, bool) for flag in (check_overlaps, check_floating, check_missing)):
+        raise CommandError("InvalidParams", "check_* parameters must be booleans.", 400)
+    ground_z = _require_number(params.get("ground_z", 0.0), "ground_z")
+    tolerance = _require_number(params.get("tolerance", 0.001), "tolerance", nonnegative=True)
+    bpy.context.view_layer.update()
     issues = []
     bounds = {obj.name: _bounds_for(obj) for obj in objects}
-    if params.get("check_floating", True):
-        ground_z = float(params.get("ground_z", 0.0))
+    if check_floating:
         for obj in objects:
             min_z = bounds[obj.name]["min"][2]
             if min_z > ground_z + tolerance:
                 issues.append({"type": "FloatingObject", "object": obj.name, "min_z": min_z, "ground_z": ground_z})
-    if params.get("check_missing_materials", True):
+    if check_missing:
         for obj in objects:
-            if obj.type == "MESH" and not obj.material_slots:
+            if obj.type == "MESH" and (
+                not obj.material_slots
+                or all(slot.material is None for slot in obj.material_slots)
+            ):
                 issues.append({"type": "MissingMaterial", "object": obj.name})
-    if params.get("check_overlaps", True):
+    if check_overlaps:
         for index, obj_a in enumerate(objects):
             a = bounds[obj_a.name]
             for obj_b in objects[index + 1 :]:
@@ -3110,22 +3942,50 @@ def validate_model(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def create_lowpoly_asset(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a complete lowpoly asset from a production-oriented preset."""
+    """Validate and create a complete lowpoly asset preset."""
     asset_type = params.get("asset_type", "cargo_ship")
-    if asset_type not in {"cargo_ship", "industrial_cargo_ship"}:
-        raise CommandError("UnsupportedAssetType", f"Asset type '{asset_type}' is not supported yet.", 400)
-    return _create_lowpoly_cargo_ship(params)
+    if not isinstance(asset_type, str) or asset_type not in {
+        "cargo_ship",
+        "industrial_cargo_ship",
+    }:
+        raise CommandError(
+            "UnsupportedAssetType",
+            f"Asset type '{asset_type}' is not supported; choose cargo_ship or "
+            "industrial_cargo_ship.",
+            400,
+        )
+    name = params.get("name", "CargoShip")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    collection = params.get("collection")
+    if collection is not None and (not isinstance(collection, str) or not collection.strip()):
+        raise CommandError("InvalidParams", "collection must be non-empty when provided.", 400)
+    scale = _require_number(params.get("scale", 1.0), "scale", positive=True, maximum=100.0)
+    container_rows = _require_integer(params.get("container_rows", 2), "container_rows", minimum=1)
+    if container_rows > 3:
+        raise CommandError("InvalidParams", "container_rows must be between 1 and 3.", 400)
+    container_tiers = _require_integer(params.get("container_tiers", 2), "container_tiers", minimum=1)
+    if container_tiers > 3:
+        raise CommandError("InvalidParams", "container_tiers must be between 1 and 3.", 400)
+    quality_target = params.get("quality_target", "clean")
+    if not isinstance(quality_target, str) or quality_target not in {"draft", "clean", "production"}:
+        raise CommandError("InvalidParams", "quality_target must be draft, clean, or production.", 400)
+    for flag_name in ("include_crane", "include_metadata", "replace_existing"):
+        if not isinstance(params.get(flag_name, True), bool):
+            raise CommandError("InvalidParams", f"{flag_name} must be a boolean.", 400)
+    return _create_lowpoly_cargo_ship(params, asset_type)
 
 
-def _create_lowpoly_cargo_ship(params: dict[str, Any]) -> dict[str, Any]:
-    asset_name = params.get("name", "CargoShip")
-    collection_name = params.get("collection", asset_name)
+def _create_lowpoly_cargo_ship(params: dict[str, Any], asset_type: str) -> dict[str, Any]:
+    asset_name = str(params.get("name", "CargoShip"))
+    collection_name = params.get("collection") or asset_name
     replace_existing = bool(params.get("replace_existing", True))
     scale = float(params.get("scale", 1.0))
     container_rows = int(params.get("container_rows", 2))
     container_tiers = int(params.get("container_tiers", 2))
     include_crane = bool(params.get("include_crane", True))
     include_metadata = bool(params.get("include_metadata", True))
+    quality_target = str(params.get("quality_target", "clean"))
 
     collection = _ensure_collection(collection_name)
     if replace_existing:
@@ -3188,13 +4048,19 @@ def _create_lowpoly_cargo_ship(params: dict[str, Any]) -> dict[str, Any]:
         arm.rotation_euler.z = 0.5
         created.append(arm)
 
+    if asset_type == "industrial_cargo_ship":
+        gantry_z = 2.675 + (container_tiers - 1) * 0.55
+        created.append(
+            asset_box("Industrial_Gantry", (1.4, 0.9, 0.45), (0.8, 0.0, gantry_z), "accent")
+        )
+
     material_cycle = ["red", "blue", "green", "yellow", "gray"]
     index = 1
-    x_positions = [0.8, -0.7, -2.2][: max(1, min(container_rows + 1, 3))]
+    x_positions = [0.8, -0.7, -2.2][:container_rows]
     y_positions = [0.62, 0.0, -0.62]
-    for tier in range(max(1, min(container_tiers, 3))):
+    for tier in range(container_tiers):
         for x_pos in x_positions:
-            for y_pos in y_positions[: max(1, min(container_rows + 1, 3))]:
+            for y_pos in y_positions:
                 material_key = material_cycle[(index - 1) % len(material_cycle)]
                 obj = asset_box(
                     f"Container_{index:02d}",
@@ -3209,11 +4075,14 @@ def _create_lowpoly_cargo_ship(params: dict[str, Any]) -> dict[str, Any]:
         _write_metadata(
             parent,
             {
-                "asset_type": "cargo_ship",
+                "asset_type": asset_type,
                 "style": "lowpoly",
                 "pipeline_stage": "generated_blockout",
-                "quality_target": params.get("quality_target", "clean"),
+                "quality_target": quality_target,
                 "component_count": len(created),
+                "container_rows": container_rows,
+                "container_tiers": container_tiers,
+                "scale": scale,
             },
         )
         for obj in created:
@@ -3236,8 +4105,10 @@ def _create_lowpoly_cargo_ship(params: dict[str, Any]) -> dict[str, Any]:
         }
     )
     return {
-        "name": asset_name,
-        "asset_type": "cargo_ship",
+        "name": parent.name,
+        "asset_type": asset_type,
+        "quality_target": quality_target,
+        "scale": scale,
         "style": "lowpoly",
         "collection": collection.name,
         "objects": [obj.name for obj in created],
@@ -5561,94 +6432,204 @@ def polish_topology(params: dict[str, Any]) -> dict[str, Any]:
 
 @_restore_mode_after_call
 def setup_subdivision_modeling(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    if obj.type != 'MESH':
-        raise CommandError("InvalidObjectType", f"Object '{obj.name}' is not a mesh.")
-        
-    bpy.context.view_layer.objects.active = obj
-    bpy.ops.object.select_all(action='DESELECT')
-    obj.select_set(True)
-    bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
-    
-    angle_limit = math.radians(params.get("angle_limit", 40.0))
-    bpy.ops.object.mode_set(mode='EDIT')
-    bm = bmesh.from_edit_mesh(obj.data)
-    
-    crease_layer = None
-    if hasattr(bm.edges.layers, "crease"):
-        crease_layer = bm.edges.layers.crease.verify()
-    else:
-        crease_layer = bm.edges.layers.float.get("crease_edge") or bm.edges.layers.float.new("crease_edge")
-        
-    for edge in bm.edges:
-        edge[crease_layer] = 0.0
-        
-    sharp_count = 0
-    for edge in bm.edges:
-        if edge.is_boundary:
-            edge[crease_layer] = 1.0
-            sharp_count += 1
-        elif len(edge.link_faces) == 2:
-            f1, f2 = edge.link_faces
-            angle = f1.normal.angle(f2.normal)
-            if angle >= angle_limit:
-                edge[crease_layer] = float(params.get("crease_weight", 1.0))
+    """Add an editable creased subdivision modifier without moving the object."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name:
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    if obj.type != "MESH":
+        raise CommandError(
+            "InvalidObjectType",
+            f"setup_subdivision_modeling requires a MESH object; '{obj.name}' is {obj.type}.",
+            400,
+        )
+    _raise_if_hidden(obj, "setup_subdivision_modeling")
+    if obj.data is None or len(obj.data.vertices) == 0:
+        raise CommandError(
+            "EmptyMesh",
+            f"Mesh object '{obj.name}' has no geometry for subdivision modeling.",
+            400,
+        )
+    _raise_if_shared_data(obj, "set up subdivision modeling on")
+    levels = _require_integer(params.get("levels", 2), "levels", minimum=0)
+    render_levels = _require_integer(params.get("render_levels", 3), "render_levels", minimum=0)
+    if levels > 6 or render_levels > 6:
+        raise CommandError("InvalidParams", "levels and render_levels must be between 0 and 6.", 400)
+    angle_limit_deg = _require_number(params.get("angle_limit", 40.0), "angle_limit", minimum=0.0, maximum=180.0)
+    crease_weight = _require_number(
+        params.get("crease_weight", 1.0), "crease_weight", minimum=0.0, maximum=1.0
+    )
+    angle_limit = math.radians(angle_limit_deg)
+    previous_selection = list(bpy.context.selected_objects)
+    previous_active = bpy.context.view_layer.objects.active
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.context.view_layer.update()
+        bpy.ops.object.mode_set(mode="EDIT")
+        bm = bmesh.from_edit_mesh(obj.data)
+        bm.normal_update()
+        if hasattr(bm.edges.layers, "crease"):
+            crease_layer = bm.edges.layers.crease.verify()
+        else:
+            crease_layer = bm.edges.layers.float.get("crease_edge") or bm.edges.layers.float.new(
+                "crease_edge"
+            )
+        for edge in bm.edges:
+            edge[crease_layer] = 0.0
+        sharp_count = 0
+        for edge in bm.edges:
+            if edge.is_boundary:
+                edge[crease_layer] = crease_weight
                 sharp_count += 1
-                
-    bmesh.update_edit_mesh(obj.data)
-    bpy.ops.object.mode_set(mode='OBJECT')
-    
-    mod_name = "MCP_Subdivision"
-    if mod_name in obj.modifiers:
-        obj.modifiers.remove(obj.modifiers[mod_name])
-    sub_mod = obj.modifiers.new(name=mod_name, type='SUBSURF')
-    sub_mod.levels = int(params.get("levels", 2))
-    sub_mod.render_levels = int(params.get("render_levels", 3))
-    sub_mod.boundary_smooth = 'ALL'
-    
+            elif len(edge.link_faces) == 2:
+                f1, f2 = edge.link_faces
+                if f1.normal.angle(f2.normal) >= angle_limit:
+                    edge[crease_layer] = crease_weight
+                    sharp_count += 1
+        bmesh.update_edit_mesh(obj.data)
+        bpy.ops.object.mode_set(mode="OBJECT")
+    except Exception as exc:  # noqa: BLE001 - keep clear failure and object mode
+        current = bpy.context.object
+        if current is not None and current.mode != "OBJECT" and current.name == obj.name:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        if isinstance(exc, CommandError):
+            raise
+        raise CommandError("SubdivisionSetupFailed", f"Subdivision setup failed: {exc}", 500) from exc
+    finally:
+        bpy.ops.object.mode_set(mode="OBJECT") if bpy.context.object is not None else None
+        _restore_selection(previous_selection, previous_active)
+    modifier_name = "MCP_Subdivision"
+    existing = obj.modifiers.get(modifier_name)
+    if existing is not None:
+        obj.modifiers.remove(existing)
+    sub_mod = obj.modifiers.new(name=modifier_name, type="SUBSURF")
+    sub_mod.levels = levels
+    sub_mod.render_levels = render_levels
+    sub_mod.boundary_smooth = "ALL"
+    bpy.context.view_layer.update()
     return {
         "object_name": obj.name,
         "sharp_edges_creased": sharp_count,
-        "subdivision_levels": sub_mod.levels
+        "subdivision_levels": levels,
+        "render_levels": render_levels,
+        "angle_limit": angle_limit_deg,
+        "crease_weight": crease_weight,
+        "modifier_name": sub_mod.name,
+        "applied": False,
+        "editable": True,
+        "vertices": len(obj.data.vertices),
+        "faces": len(obj.data.polygons),
     }
 
 
 def remesh_for_sculpting(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    if obj.type != 'MESH':
-        raise CommandError("InvalidObjectType", f"Object '{obj.name}' is not a mesh.")
-        
-    bpy.context.view_layer.objects.active = obj
-    bpy.ops.object.select_all(action='DESELECT')
-    obj.select_set(True)
-    bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
-    
-    remesh_type = params.get("remesh_type", "VOXEL").upper()
-    
-    if remesh_type == "VOXEL":
-        voxel_size = params.get("voxel_size", 0.05)
-        obj.data.remesh_voxel_size = voxel_size
-        obj.data.remesh_mode = 'VOXEL'
-        obj.data.use_remesh_fix_poles = True
-        
-        bpy.ops.object.voxel_remesh()
-        result_voxels = voxel_size
-    else:
-        target_faces = int(params.get("target_faces", 3000))
-        try:
-            bpy.ops.object.quadriflow_remesh(
-                target_faces=target_faces,
-                use_mesh_symmetry=params.get("use_symmetry", True),
-                preserve_sharp=params.get("preserve_sharp", True)
+    """Apply a destructive voxel or QuadriFlow remesh while keeping transforms."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name:
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    if obj.type != "MESH":
+        raise CommandError(
+            "InvalidObjectType",
+            f"remesh_for_sculpting requires a MESH object; '{obj.name}' is {obj.type}.",
+            400,
+        )
+    _raise_if_hidden(obj, "remesh_for_sculpting")
+    if obj.data is None or len(obj.data.vertices) == 0:
+        raise CommandError(
+            "EmptyMesh",
+            f"Mesh object '{obj.name}' has no geometry to remesh.",
+            400,
+        )
+    _raise_if_shared_data(obj, "remesh")
+    raw_type = params.get("remesh_type", "VOXEL")
+    if not isinstance(raw_type, str) or raw_type.upper() not in {"VOXEL", "QUADRIFLOW"}:
+        raise CommandError(
+            "InvalidParams",
+            "remesh_type must be VOXEL or QUADRIFLOW.",
+            400,
+        )
+    remesh_type = raw_type.upper()
+    voxel_size = _require_number(params.get("voxel_size", 0.05), "voxel_size", positive=True)
+    target_faces = _require_integer(params.get("target_faces", 3000), "target_faces", minimum=10)
+    if target_faces > 1000000:
+        raise CommandError("InvalidParams", "target_faces must be at most 1000000.", 400)
+    use_symmetry = params.get("use_symmetry", True)
+    preserve_sharp = params.get("preserve_sharp", True)
+    if not isinstance(use_symmetry, bool) or not isinstance(preserve_sharp, bool):
+        raise CommandError("InvalidParams", "use_symmetry and preserve_sharp must be booleans.", 400)
+    previous_selection = list(bpy.context.selected_objects)
+    previous_active = bpy.context.view_layer.objects.active
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.context.view_layer.update()
+        if remesh_type == "VOXEL":
+            obj.data.remesh_voxel_size = voxel_size
+            if hasattr(obj.data, "remesh_mode"):
+                obj.data.remesh_mode = "VOXEL"
+            if hasattr(obj.data, "use_remesh_fix_poles"):
+                obj.data.use_remesh_fix_poles = True
+            remesh_result = bpy.ops.object.voxel_remesh()
+            parameter_value = voxel_size
+        else:
+            operator = bpy.ops.object.quadriflow_remesh
+            props = operator.get_rna_type().properties.keys()
+            kwargs: dict[str, Any] = {
+                "target_faces": target_faces,
+                "use_mesh_symmetry": use_symmetry,
+            }
+            if "use_preserve_sharp" in props:
+                kwargs["use_preserve_sharp"] = preserve_sharp
+            elif "preserve_sharp" in props:
+                kwargs["preserve_sharp"] = preserve_sharp
+            try:
+                remesh_result = operator(**kwargs)
+            except Exception as exc:  # noqa: BLE001 - expose operator/version reason
+                raise CommandError(
+                    "QuadriflowFailed",
+                    f"Quadriflow remesh failed for '{obj.name}': {exc}. "
+                    "Try remesh_type='VOXEL' or another target_faces value.",
+                    400,
+                ) from exc
+            parameter_value = target_faces
+        if "FINISHED" not in remesh_result:
+            raise CommandError(
+                "RemeshFailed",
+                f"Blender did not remesh '{obj.name}' (result: {sorted(remesh_result)}). "
+                "Adjust remesh_type/size parameters and try again.",
+                400,
             )
-            result_voxels = target_faces
-        except Exception as e:
-            raise CommandError("QuadriflowFailed", f"Quadriflow remesh operator failed: {str(e)}")
-            
+    except Exception as exc:  # noqa: BLE001 - restore selection and report clear failure
+        if isinstance(exc, CommandError):
+            raise
+        raise CommandError("RemeshFailed", f"Remesh failed for '{obj.name}': {exc}", 400) from exc
+    finally:
+        _restore_selection(previous_selection, previous_active)
+        bpy.context.view_layer.update()
+    if len(obj.data.vertices) == 0:
+        raise CommandError(
+            "EmptyRemesh",
+            f"Remesh produced an empty mesh for '{obj.name}'; reduce voxel_size or adjust target_faces.",
+            400,
+        )
     return {
         "object_name": obj.name,
         "remesh_type": remesh_type,
-        "parameter_value": result_voxels
+        "parameter_value": parameter_value,
+        "voxel_size": voxel_size,
+        "target_faces": target_faces,
+        "use_symmetry": use_symmetry,
+        "preserve_sharp": preserve_sharp,
+        "applied": True,
+        "editable": False,
+        "destructive": True,
+        "vertices": len(obj.data.vertices),
+        "faces": len(obj.data.polygons),
+        "bounds": _bounds_for(obj),
     }
 
 

@@ -89,6 +89,16 @@ def test_lote3_field_descriptions_document_local_mesh_space() -> None:
     assert "index" in str(select_fields["indices"].description).lower()
 
 
+def test_select_mesh_elements_optional_element_type() -> None:
+    for mode in ("all", "none"):
+        params = SelectMeshElementsParams(name="Cube", mode=mode)
+        assert params.element_type is None
+    with pytest.raises(ValidationError):
+        SelectMeshElementsParams(name="Cube", mode="indices", indices=[0])
+    with pytest.raises(ValidationError):
+        SelectMeshElementsParams(name="Cube", mode="invert")
+
+
 def test_lote3_schema_defaults_and_validation() -> None:
     enter = EditModeParams()
     assert enter.name is None

@@ -39,6 +39,7 @@ NO_UNDO_TOOLS = frozenset(
         "list_objects",
         "measure_between_landmarks",
         "render_viewport_to_base64",
+        "validate_model",
     }
 )
 

@@ -235,9 +235,12 @@ class EditModeParams(ToolModel):
 class SelectMeshElementsParams(NameModel):
     """Select mesh elements by index or mode."""
 
-    element_type: Literal["vertex", "edge", "face", "VERT", "EDGE", "FACE"] = Field(
-        ...,
-        description="Mesh element kind to select: vertex, edge, or face.",
+    element_type: Literal["vertex", "edge", "face", "VERT", "EDGE", "FACE"] | None = Field(
+        None,
+        description=(
+            "Mesh element kind to select: vertex, edge, or face. Optional only for "
+            "mode 'all' or 'none'; required for 'indices' and 'invert'."
+        ),
     )
     mode: Literal["indices", "all", "none", "invert"] = Field(
         "indices",
@@ -253,7 +256,11 @@ class SelectMeshElementsParams(NameModel):
 
     @model_validator(mode="after")
     def validate_indices(self) -> "SelectMeshElementsParams":
-        """Require valid indices for index-selection mode."""
+        """Require valid indices and element_type where the mode needs them."""
+        if self.mode in {"indices", "invert"} and self.element_type is None:
+            raise ValueError(
+                "element_type is required when mode is 'indices' or 'invert'."
+            )
         if self.mode == "indices" and not self.indices:
             raise ValueError("indices are required when mode is indices.")
         if self.indices and any(index < 0 for index in self.indices):
