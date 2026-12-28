@@ -12633,6 +12633,1350 @@ def case_uv_export_uv_layout() -> None:
     )
 
 
+def readonly_property_name(
+    obj: Any, types: tuple[str, ...] = ("BOOLEAN", "INT", "FLOAT", "STRING")
+) -> str:
+    """Return a simple read-only RNA property identifier for negative tests."""
+    for prop in obj.bl_rna.properties:
+        if prop.identifier != "rna_type" and prop.is_readonly and prop.type in types:
+            if not getattr(prop, "is_array", False):
+                return prop.identifier
+    raise AssertionError(f"No simple read-only property on {type(obj).__name__}")
+
+
+def case_l8_a2_procedural_patterns() -> None:
+    """Each procedural pattern has recognizable node parameters and structure."""
+    fresh_scene()
+    signatures: dict[str, Any] = {}
+    for pattern in ("noise", "marble", "brushed_metal", "concrete", "plastic"):
+        assert_ok(
+            call(
+                "create_procedural_material",
+                {
+                    "name": f"A2_{pattern}",
+                    "base_color": "#808080",
+                    "secondary_color": "#202020",
+                    "pattern": pattern,
+                    "scale": 12.0,
+                    "strength": 0.5,
+                },
+            ),
+            f"A2 {pattern}",
+        )
+        material = bpy.data.materials[f"A2_{pattern}"]
+        nodes = material.node_tree.nodes
+        bsdf = principled_node(material)
+        mapping = next(n for n in nodes if n.bl_idname == "ShaderNodeMapping")
+        mscale = tuple(round(float(v), 3) for v in mapping.inputs["Scale"].default_value)
+        texture = next(
+            node
+            for node in nodes
+            if node.bl_idname
+            in {
+                "ShaderNodeTexNoise",
+                "ShaderNodeTexWave",
+                "ShaderNodeTexVoronoi",
+                "ShaderNodeLayerWeight",
+            }
+        )
+        details: dict[str, Any] = {"bl_idname": texture.bl_idname, "name": texture.name}
+        for socket_name in ("Detail", "Distortion", "Blend", "Scale"):
+            if socket_name in texture.inputs:
+                value = texture.inputs[socket_name].default_value
+                details[socket_name] = tuple(round(float(v), 3) for v in value) if hasattr(
+                    value, "__len__"
+                ) else round(float(value), 3)
+        for attr_name in ("wave_type", "bands_direction", "feature"):
+            if hasattr(texture, attr_name):
+                details[attr_name] = getattr(texture, attr_name)
+        metallic = round(float(bsdf.inputs["Metallic"].default_value), 3)
+        roughness = round(float(bsdf.inputs["Roughness"].default_value), 3)
+        signatures[pattern] = (
+            tuple(sorted(node.bl_idname for node in nodes)),
+            len(material.node_tree.links),
+            mscale,
+            tuple(sorted(details.items())),
+            metallic,
+            roughness,
+        )
+        if pattern == "noise":
+            if len(set(mscale)) != 1 or metallic != 0.0 or roughness != 0.65:
+                raise AssertionError(f"noise signature mismatch: {signatures[pattern]}")
+        elif pattern == "brushed_metal":
+            if not (mscale[1] > mscale[0] * 5.0) or metallic != 0.85 or roughness != 0.3:
+                raise AssertionError(f"brushed anisotropy missing: {signatures[pattern]}")
+        elif pattern == "marble":
+            if (
+                details["bl_idname"] != "ShaderNodeTexWave"
+                or details.get("bands_direction") != "DIAGONAL"
+            ):
+                raise AssertionError(f"marble wave missing: {details}")
+            if abs(details.get("Distortion", 0.0) - 4.0) > 1e-3 or roughness != 0.35:
+                raise AssertionError(f"marble distortion/roughness missing: {details}")
+        elif pattern == "concrete":
+            if (
+                details["bl_idname"] != "ShaderNodeTexVoronoi"
+                or details.get("feature") != "F1"
+            ):
+                raise AssertionError(f"concrete voronoi missing: {details}")
+            if roughness != 0.85:
+                raise AssertionError(f"concrete roughness missing: {roughness}")
+        elif pattern == "plastic":
+            if (
+                details["bl_idname"] != "ShaderNodeLayerWeight"
+                or abs(details.get("Blend", 0.0) - 0.35) > 1e-3
+            ):
+                raise AssertionError(f"plastic fresnel missing: {details}")
+            if roughness != 0.2:
+                raise AssertionError(f"plastic roughness missing: {roughness}")
+    if len(set(signatures.values())) != 5:
+        raise AssertionError(f"procedural signatures duplicated: {signatures}")
+
+
+def case_scene_get_scene_info() -> None:
+    """get_scene_info reports real state and is a read-only query."""
+    fresh_scene()
+    scene = bpy.context.scene
+    cube = create_primitive_object("InfoCube", "cube", (1.0, 1.0, 1.0))
+    assert_ok(call("create_camera", {"name": "InfoCam"}), "info camera")
+    scene.camera = bpy.data.objects["InfoCam"]
+    scene.frame_start = 1
+    scene.frame_end = 48
+    scene.frame_set(12)
+    scene.unit_settings.system = "IMPERIAL"
+    scene.unit_settings.scale_length = 0.25
+    scene.render.resolution_x = 640
+    scene.render.resolution_y = 360
+    scene.render.fps = 24
+    col = bpy.data.collections.new("InfoCol")
+    scene.collection.children.link(col)
+    col.objects.link(cube)
+    if cube.name not in [obj.name for obj in col.objects]:
+        raise AssertionError("info collection setup failed")
+    assert_ok(call("enter_edit_mode", {"name": "InfoCube"}), "enter edit info")
+    active_obj = bpy.context.view_layer.objects.active
+    active_before = active_obj.name if active_obj is not None else None
+    selected_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    result = assert_ok(
+        call("get_scene_info", {"include_collections": True, "include_render_settings": True}),
+        "get scene info",
+    )
+    if result.get("name") != scene.name or result.get("frame") != 12:
+        raise AssertionError(f"scene identity/frame mismatch: {result}")
+    if result.get("frame_start") != 1 or result.get("frame_end") != 48:
+        raise AssertionError(f"scene range mismatch: {result}")
+    if result.get("unit_system") != "IMPERIAL" or abs(result.get("unit_scale", 0) - 0.25) > 1e-4:
+        raise AssertionError(f"scene units missing: {result}")
+    if result.get("active_camera") != "InfoCam":
+        raise AssertionError(f"active camera mismatch: {result}")
+    collections = result.get("collections", [])
+    if not any(item.get("name") == "InfoCol" for item in collections):
+        raise AssertionError(f"collection missing from info: {collections}")
+    settings = result.get("render_settings", {})
+    if settings.get("resolution_x") != 640 or settings.get("fps") != 24:
+        raise AssertionError(f"render settings incomplete: {settings}")
+    if bpy.context.object.mode != "EDIT":
+        raise AssertionError("get_scene_info changed edit mode")
+    active_after_obj = bpy.context.view_layer.objects.active
+    active_after = active_after_obj.name if active_after_obj is not None else None
+    if active_before != active_after:
+        raise AssertionError("get_scene_info changed active object")
+    if selected_before != sorted(obj.name for obj in bpy.context.selected_objects):
+        raise AssertionError("get_scene_info changed selection")
+    if scene.frame_current != 12:
+        raise AssertionError("get_scene_info changed frame")
+    no_cols = assert_ok(call("get_scene_info", {"include_collections": False}), "info no cols")
+    if "collections" in no_cols:
+        raise AssertionError("include_collections=False still returned collections")
+    no_settings = assert_ok(
+        call("get_scene_info", {"include_render_settings": False}), "info no settings"
+    )
+    if "render_settings" in no_settings:
+        raise AssertionError("include_render_settings=False still returned settings")
+    assert_error(
+        call("get_scene_info", {"include_collections": "yes"}), "InvalidParams", "info bad bool"
+    )
+
+
+def case_scene_set_scene_property() -> None:
+    """set_scene_property supports nested paths and rejects unsafe/read-only/invalid sets."""
+    fresh_scene()
+    scene = bpy.context.scene
+    scene.render.fps = 24
+    result = assert_ok(
+        call("set_scene_property", {"property_path": "render.fps", "value": 30}),
+        "set nested fps",
+    )
+    if scene.render.fps != 30 or result.get("value") != 30:
+        raise AssertionError(f"nested render.fps not set: {result}")
+    if result.get("old_value") != 24:
+        raise AssertionError(f"old value missing: {result}")
+    assert_ok(
+        call("set_scene_property", {"property_path": "render.resolution_x", "value": 800}),
+        "set resolution",
+    )
+    if scene.render.resolution_x != 800:
+        raise AssertionError("resolution_x not set")
+    before_fps = scene.render.fps
+    for path, value in (
+        ("render.__class__", 1),
+        ("render.fps()", 1),
+        ("render.does_not_exist", 1),
+    ):
+        assert_error(
+            call("set_scene_property", {"property_path": path, "value": value}),
+            "InvalidParams",
+            f"set scene {path}",
+        )
+        if scene.render.fps != before_fps:
+            raise AssertionError(f"invalid path {path} changed scene")
+    readonly = readonly_property_name(scene.render)
+    current_readonly = getattr(scene.render, readonly)
+    assert_error(
+        call(
+            "set_scene_property",
+            {"property_path": f"render.{readonly}", "value": current_readonly},
+        ),
+        "InvalidParams",
+        "set scene readonly",
+    )
+    assert_error(
+        call("set_scene_property", {"property_path": "render.fps", "value": "fast"}),
+        "InvalidParams",
+        "set scene bad type",
+    )
+    if scene.render.fps != before_fps:
+        raise AssertionError("invalid type changed render.fps")
+    assert_error(
+        call("set_scene_property", {"property_path": "render.fps", "value": 0}),
+        "InvalidParams",
+        "set scene out of range",
+    )
+    if scene.render.fps != before_fps:
+        raise AssertionError("out-of-range fps changed scene")
+    edited = create_cube("Edited")
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "Edited"}), "enter edit scene prop")
+    assert_ok(
+        call("set_scene_property", {"property_path": "render.fps", "value": 25}),
+        "set fps edit",
+    )
+    if mesh_snapshot(bpy.data.objects["Edited"]) != edited_before:
+        raise AssertionError("set_scene_property changed edited mesh")
+
+
+def case_scene_set_unit_system() -> None:
+    """set_unit_system changes display units only and validates compatibility."""
+    fresh_scene()
+    cube = create_primitive_object("UnitCube", "cube", (2.0, 2.0, 2.0))
+    before_bounds = world_bounds(cube)
+    result = assert_ok(
+        call("set_unit_system", {"system": "IMPERIAL", "scale": 0.5, "length_unit": "FEET"}),
+        "set imperial units",
+    )
+    settings = bpy.context.scene.unit_settings
+    if settings.system != "IMPERIAL" or abs(settings.scale_length - 0.5) > 1e-6:
+        raise AssertionError("imperial unit system/scale not applied")
+    if settings.length_unit != "FEET" or result.get("length_unit") != "FEET":
+        raise AssertionError(f"length_unit mismatch: {result}")
+    if world_bounds(bpy.data.objects["UnitCube"]) != before_bounds:
+        raise AssertionError("set_unit_system changed object dimensions")
+    assert_ok(
+        call("set_unit_system", {"system": "METRIC", "scale": 1.0, "length_unit": "MILLIMETERS"}),
+        "set metric mm",
+    )
+    if settings.system != "METRIC" or settings.length_unit != "MILLIMETERS":
+        raise AssertionError("metric mm not applied")
+    before = (settings.system, settings.scale_length, settings.length_unit)
+    for system, scale, length_unit in (
+        ("METRIC", 1.0, "FEET"),
+        ("IMPERIAL", 1.0, "METERS"),
+        ("NONE", 1.0, "METERS"),
+        ("METRIC", 1.0, "PARSEC"),
+    ):
+        assert_error(
+            call(
+                "set_unit_system",
+                {"system": system, "scale": scale, "length_unit": length_unit},
+            ),
+            "InvalidParams",
+            f"incompatible unit {system}/{length_unit}",
+        )
+        if (settings.system, settings.scale_length, settings.length_unit) != before:
+            raise AssertionError("invalid unit changed settings partially")
+    assert_error(call("set_unit_system", {"system": "CUSTOM"}), "InvalidParams", "bad unit system")
+    assert_error(
+        call("set_unit_system", {"system": "METRIC", "scale": 0}),
+        "InvalidParams",
+        "zero unit scale",
+    )
+
+
+def case_scene_frames_and_preview() -> None:
+    """set_frame and set_frame_range validate ranges/negatives and support preview range."""
+    fresh_scene()
+    scene = bpy.context.scene
+    result = assert_ok(call("set_frame", {"current": 12, "start": 1, "end": 20}), "set frame")
+    if (scene.frame_current, scene.frame_start, scene.frame_end) != (12, 1, 20):
+        raise AssertionError(f"set_frame mismatch: {result}")
+    if result.get("current") != 12 or result.get("start") != 1 or result.get("end") != 20:
+        raise AssertionError(f"set_frame response mismatch: {result}")
+    assert_error(call("set_frame", {"start": 30}), "InvalidParams", "frame start beyond end")
+    assert_error(call("set_frame", {"current": -1}), "InvalidParams", "frame negative")
+    if (scene.frame_current, scene.frame_start, scene.frame_end) != (12, 1, 20):
+        raise AssertionError("invalid set_frame changed scene")
+    assert_ok(call("set_frame", {"current": 0, "start": 0, "end": 0}), "set zero frames")
+    if (scene.frame_current, scene.frame_start, scene.frame_end) != (0, 0, 0):
+        raise AssertionError("zero frames not applied")
+    result = assert_ok(
+        call(
+            "set_frame_range",
+            {"start": 5, "end": 50, "preview_start": 10, "preview_end": 20},
+        ),
+        "set frame range",
+    )
+    if (scene.frame_start, scene.frame_end) != (5, 50):
+        raise AssertionError("frame range not applied")
+    if (scene.frame_preview_start, scene.frame_preview_end) != (10, 20):
+        raise AssertionError("preview range not applied")
+    if result.get("preview_start") != 10 or result.get("preview_end") != 20:
+        raise AssertionError(f"frame range response mismatch: {result}")
+    before = (
+        scene.frame_start,
+        scene.frame_end,
+        scene.frame_preview_start,
+        scene.frame_preview_end,
+    )
+    for params, label in (
+        ({"start": 60, "end": 10}, "frame start > end"),
+        ({"start": -1, "end": 10}, "frame negative start"),
+        ({"start": 1, "end": 10, "preview_start": 8, "preview_end": 2}, "preview inverted"),
+        ({"start": 1, "end": 10, "preview_start": 30}, "preview start beyond current preview end"),
+        ({"start": 1, "end": 10, "preview_end": 5}, "preview end below current preview start"),
+    ):
+        assert_error(call("set_frame_range", params), "InvalidParams", label)
+        if (
+            scene.frame_start,
+            scene.frame_end,
+            scene.frame_preview_start,
+            scene.frame_preview_end,
+        ) != before:
+            raise AssertionError(f"invalid {label} changed frame settings")
+    edited = create_cube("EditedFrames")
+    snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "EditedFrames"}), "enter edit frames")
+    assert_ok(call("set_frame", {"current": 3}), "set frame in edit")
+    if mesh_snapshot(bpy.data.objects["EditedFrames"]) != snapshot:
+        raise AssertionError("set_frame changed edited mesh")
+
+
+def case_scene_clear_scene() -> None:
+    """clear_scene respects keep_types, hidden/other-scene objects, collections and validation."""
+    fresh_scene()
+    scene = bpy.context.scene
+    mesh = create_primitive_object("ClearMesh", "cube", (1.0, 1.0, 1.0))
+    assert_ok(call("create_camera", {"name": "ClearCam"}), "clear scene camera")
+    hidden = create_primitive_object("ClearHidden", "cube", (1.0, 1.0, 1.0))
+    hidden.hide_viewport = True
+    hidden_render = create_primitive_object("ClearHiddenRender", "cube", (1.0, 1.0, 1.0))
+    hidden_render.hide_render = True
+    other_scene = bpy.data.scenes.new("OtherClearScene")
+    other_mesh = bpy.data.meshes.new("OtherSceneMesh")
+    other_obj = bpy.data.objects.new("OtherSceneObj", other_mesh)
+    other_scene.collection.objects.link(other_obj)
+    empty_col = bpy.data.collections.new("ClearEmptyCol")
+    scene.collection.children.link(empty_col)
+    used_col = bpy.data.collections.new("ClearUsedCol")
+    scene.collection.children.link(used_col)
+    used_col.objects.link(mesh)
+    keep_col = bpy.data.collections.new("ClearKeepCol")
+    scene.collection.children.link(keep_col)
+    keep_col.objects.link(hidden)
+    before_objects = set(bpy.data.objects.keys())
+    before_collections = set(bpy.data.collections.keys())
+    assert_error(
+        call("clear_scene", {"keep_types": ["MESH", "UNKNOWN_TYPE"]}),
+        "InvalidParams",
+        "clear unknown keep type",
+    )
+    if (
+        set(bpy.data.objects.keys()) != before_objects
+        or set(bpy.data.collections.keys()) != before_collections
+    ):
+        raise AssertionError("clear_scene unknown keep_types deleted data")
+    result = assert_ok(
+        call("clear_scene", {"keep_types": ["CAMERA"], "include_collections": True}),
+        "clear scene",
+    )
+    if "ClearMesh" in bpy.data.objects:
+        raise AssertionError("clear_scene did not delete mesh")
+    for name in ("ClearCam", "ClearHidden", "ClearHiddenRender", "OtherSceneObj"):
+        if name not in bpy.data.objects:
+            raise AssertionError(f"clear_scene deleted protected object {name}")
+    if "ClearEmptyCol" in bpy.data.collections or "ClearUsedCol" in bpy.data.collections:
+        raise AssertionError("clear_scene include_collections kept emptied collections")
+    if "ClearKeepCol" not in bpy.data.collections:
+        raise AssertionError("clear_scene removed collection with kept object")
+    if result.get("deleted_count") != 1 or result.get("deleted_objects") != ["ClearMesh"]:
+        raise AssertionError(f"clear_scene deleted response mismatch: {result}")
+    kept = set(result.get("kept_objects", []))
+    for name in ("ClearCam", "ClearHidden", "ClearHiddenRender", "OtherSceneObj"):
+        if name not in kept:
+            raise AssertionError(f"clear_scene kept list misses {name}: {result}")
+    fresh_scene()
+    create_primitive_object("KeepEmptyMesh", "cube", (1.0, 1.0, 1.0))
+    col = bpy.data.collections.new("NoRemoveCol")
+    bpy.context.scene.collection.children.link(col)
+    assert_ok(
+        call("clear_scene", {"keep_types": [], "include_collections": False}),
+        "clear scene keep collections",
+    )
+    if "NoRemoveCol" not in bpy.data.collections:
+        raise AssertionError("include_collections=False removed collection")
+    fresh_scene()
+    create_primitive_object("UndoA", "cube", (1.0, 1.0, 1.0))
+    create_primitive_object("UndoB", "cube", (1.0, 1.0, 1.0))
+    assert_ok(call("clear_scene", {"keep_types": []}), "clear for undo")
+    if "UndoA" in bpy.data.objects or "UndoB" in bpy.data.objects:
+        raise AssertionError("clear_scene undo setup failed")
+    bpy.ops.ed.undo()
+    bpy.context.view_layer.update()
+    if "UndoA" not in bpy.data.objects or "UndoB" not in bpy.data.objects:
+        raise AssertionError("one undo step did not restore cleared objects")
+
+
+def case_scene_list_collections_recursive() -> None:
+    """list_collections honors recursive/include_objects and preserves query context."""
+    fresh_scene()
+    scene = bpy.context.scene
+    parent = bpy.data.collections.new("ColParent")
+    child = bpy.data.collections.new("ColChild")
+    grand = bpy.data.collections.new("ColGrand")
+    scene.collection.children.link(parent)
+    parent.children.link(child)
+    child.children.link(grand)
+    obj = bpy.data.objects.new("ChildObj", bpy.data.meshes.new("ChildMesh"))
+    child.objects.link(obj)
+    other_scene = bpy.data.scenes.new("ColOtherScene")
+    other_col = bpy.data.collections.new("OtherSceneCol")
+    other_scene.collection.children.link(other_col)
+    result = assert_ok(
+        call("list_collections", {"include_objects": True, "recursive": False}),
+        "list nonrecursive",
+    )
+    names = [item.get("name") for item in result]
+    if names != ["ColParent"]:
+        raise AssertionError(f"recursive=False names mismatch: {names}")
+    result_all = assert_ok(
+        call("list_collections", {"include_objects": True, "recursive": True}),
+        "list recursive",
+    )
+    by_name = {item["name"]: item for item in result_all}
+    for name in ("ColParent", "ColChild", "ColGrand"):
+        if name not in by_name:
+            raise AssertionError(f"recursive=True missing {name}: {by_name}")
+    if "ChildObj" not in by_name["ColChild"].get("objects", []):
+        raise AssertionError(f"child objects missing: {by_name['ColChild']}")
+    if "OtherSceneCol" in by_name:
+        raise AssertionError("list_collections included other scene collection")
+    no_obj = assert_ok(
+        call("list_collections", {"include_objects": False, "recursive": True}),
+        "list no objects",
+    )
+    if any("objects" in item for item in no_obj):
+        raise AssertionError("include_objects=False still returned objects")
+    create_cube("ColEdited")
+    scene.frame_set(7)
+    assert_ok(call("enter_edit_mode", {"name": "ColEdited"}), "enter edit collections")
+    active_before = bpy.context.view_layer.objects.active.name
+    selected_before = sorted(o.name for o in bpy.context.selected_objects)
+    assert_ok(call("list_collections", {}), "list query context")
+    if bpy.context.object.mode != "EDIT":
+        raise AssertionError("list_collections changed edit mode")
+    if bpy.context.view_layer.objects.active.name != active_before:
+        raise AssertionError("list_collections changed active object")
+    if sorted(o.name for o in bpy.context.selected_objects) != selected_before:
+        raise AssertionError("list_collections changed selection")
+    if bpy.context.scene.frame_current != 7:
+        raise AssertionError("list_collections changed frame")
+    assert_error(
+        call("list_collections", {"recursive": "yes"}), "InvalidParams", "list bad recursive"
+    )
+
+
+def case_scene_create_collection() -> None:
+    """create_collection validates duplicate names and missing parents without leftovers."""
+    fresh_scene()
+    scene = bpy.context.scene
+    result = assert_ok(call("create_collection", {"name": "Props"}), "create collection")
+    if result.get("name") != "Props" or "Props" not in bpy.data.collections:
+        raise AssertionError(f"collection not created: {result}")
+    if bpy.data.collections["Props"] not in list(scene.collection.children):
+        raise AssertionError("root collection not linked to scene")
+    assert_error(
+        call("create_collection", {"name": "Props"}), "CollectionExists", "duplicate collection"
+    )
+    if len([c for c in bpy.data.collections if c.name.startswith("Props")]) != 1:
+        raise AssertionError("duplicate collection accumulated")
+    child_result = assert_ok(
+        call("create_collection", {"name": "PropsChild", "parent": "Props"}),
+        "create child collection",
+    )
+    parent_children = bpy.data.collections["Props"].children
+    if child_result.get("parent") != "Props" or "PropsChild" not in parent_children:
+        raise AssertionError(f"child collection not linked: {child_result}")
+    assert_error(
+        call("create_collection", {"name": "OrphanChild", "parent": "MissingParent"}),
+        "ParentCollectionNotFound",
+        "missing collection parent",
+    )
+    if "OrphanChild" in bpy.data.collections:
+        raise AssertionError("missing parent left orphan collection")
+    assert_error(call("create_collection", {"name": ""}), "InvalidParams", "empty collection name")
+    edited = create_cube("ColCreateEdited")
+    snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "ColCreateEdited"}), "enter edit create collection")
+    assert_ok(call("create_collection", {"name": "DuringEdit"}), "create collection in edit")
+    if mesh_snapshot(bpy.data.objects["ColCreateEdited"]) != snapshot:
+        raise AssertionError("create_collection changed edited mesh")
+
+
+def case_scene_move_to_collection() -> None:
+    """move_to_collection validates all names atomically and handles multi-collection links."""
+    fresh_scene()
+    first = create_primitive_object("MoveA", "cube", (1.0, 1.0, 1.0))
+    second = create_primitive_object("MoveB", "cube", (1.0, 1.0, 1.0))
+    third = create_primitive_object("MoveC", "cube", (1.0, 1.0, 1.0))
+    col1 = bpy.data.collections.new("MoveCol1")
+    col2 = bpy.data.collections.new("MoveCol2")
+    bpy.context.scene.collection.children.link(col1)
+    bpy.context.scene.collection.children.link(col2)
+    col1.objects.link(first)
+    col1.objects.link(second)
+    col1.objects.link(third)
+    result = assert_ok(
+        call(
+            "move_to_collection",
+            {
+                "object_names": ["MoveA", "MoveB"],
+                "collection_name": "MoveCol2",
+                "unlink_from_others": True,
+                "create_if_missing": False,
+            },
+        ),
+        "move unlink true",
+    )
+    if result.get("collection_name") != "MoveCol2":
+        raise AssertionError(f"move response mismatch: {result}")
+    for obj in (first, second):
+        users = [c.name for c in obj.users_collection]
+        if users != ["MoveCol2"]:
+            raise AssertionError(f"unlink true users mismatch for {obj.name}: {users}")
+    assert_ok(
+        call(
+            "move_to_collection",
+            {
+                "object_names": ["MoveC"],
+                "collection_name": "MoveCol2",
+                "unlink_from_others": False,
+                "create_if_missing": False,
+            },
+        ),
+        "move unlink false",
+    )
+    users_c = [c.name for c in third.users_collection]
+    if "MoveCol1" not in users_c or "MoveCol2" not in users_c:
+        raise AssertionError(f"unlink false did not keep both collections: {users_c}")
+    assert_ok(
+        call(
+            "move_to_collection",
+            {
+                "object_names": ["MoveA"],
+                "collection_name": "MoveNewCol",
+                "unlink_from_others": False,
+                "create_if_missing": True,
+            },
+        ),
+        "move create target",
+    )
+    first_users = [c.name for c in first.users_collection]
+    if "MoveNewCol" not in bpy.data.collections or "MoveNewCol" not in first_users:
+        raise AssertionError("create_if_missing did not create/link target")
+    users_before = [c.name for c in first.users_collection]
+    assert_error(
+        call(
+            "move_to_collection",
+            {
+                "object_names": ["MoveA", "MissingMove"],
+                "collection_name": "ShouldNotExist",
+                "create_if_missing": True,
+            },
+        ),
+        "ObjectNotFound",
+        "move missing object",
+    )
+    if (
+        "ShouldNotExist" in bpy.data.collections
+        or [c.name for c in first.users_collection] != users_before
+    ):
+        raise AssertionError("move_to_collection was not atomic")
+    assert_error(
+        call(
+            "move_to_collection",
+            {
+                "object_names": ["MoveA"],
+                "collection_name": "MissingCol",
+                "create_if_missing": False,
+            },
+        ),
+        "CollectionNotFound",
+        "move missing collection",
+    )
+    assert_error(
+        call("move_to_collection", {"object_names": [], "collection_name": "MoveCol2"}),
+        "InvalidParams",
+        "move empty objects",
+    )
+    edited = create_cube("MoveEdited")
+    snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "MoveEdited"}), "enter edit move")
+    assert_ok(
+        call(
+            "move_to_collection",
+            {
+                "object_names": ["MoveC"],
+                "collection_name": "MoveCol2",
+                "unlink_from_others": False,
+            },
+        ),
+        "move during edit",
+    )
+    if mesh_snapshot(bpy.data.objects["MoveEdited"]) != snapshot:
+        raise AssertionError("move_to_collection changed edited mesh")
+
+
+def case_scene_set_world_color() -> None:
+    """set_world_color supports color/HDRI, warns user nodes and leaves world intact on errors."""
+    fresh_scene()
+    scene = bpy.context.scene
+    world = bpy.data.worlds.new("WorldL8")
+    scene.world = world
+    world.use_nodes = True
+    world.node_tree.nodes.new("ShaderNodeValue").name = "WorldUser"
+    image_count = len(bpy.data.images)
+    result = assert_ok(
+        call("set_world_color", {"color": "#808080", "strength": 0.5}),
+        "set world color",
+    )
+    background = next(n for n in world.node_tree.nodes if n.bl_idname == "ShaderNodeBackground")
+    if not near(background.inputs["Color"].default_value[:3], hex_rgb_linear("#808080"), 1e-3):
+        raise AssertionError("world color sRGB->linear mismatch")
+    if abs(background.inputs["Strength"].default_value - 0.5) > 1e-4:
+        raise AssertionError("world strength mismatch")
+    assert_removed_node_warning(result, "WorldUser", "world color")
+    if world.node_tree.nodes.get("WorldUser") is not None:
+        raise AssertionError("world user node was not removed")
+    repeat = assert_ok(
+        call("set_world_color", {"color": "#808080", "strength": 0.5}), "repeat world color"
+    )
+    if repeat.get("warnings"):
+        raise AssertionError(f"repeated world build warned: {repeat}")
+    before_nodes = [node.name for node in world.node_tree.nodes]
+    background = next(n for n in world.node_tree.nodes if n.bl_idname == "ShaderNodeBackground")
+    before_color = list(background.inputs["Color"].default_value)
+    before_strength = background.inputs["Strength"].default_value
+    missing_path = str(TEMP_DIR / "missing_world_hdri.exr")
+    assert_error(
+        call("set_world_color", {"hdri_path": missing_path, "strength": 0.8}),
+        "HDRILoadFailed",
+        "missing world hdri",
+    )
+    if [node.name for node in world.node_tree.nodes] != before_nodes:
+        raise AssertionError("missing HDRI changed world nodes")
+    current_bg = next(n for n in world.node_tree.nodes if n.bl_idname == "ShaderNodeBackground")
+    if list(current_bg.inputs["Color"].default_value) != before_color:
+        raise AssertionError("missing HDRI changed world color")
+    if abs(current_bg.inputs["Strength"].default_value - before_strength) > 1e-6:
+        raise AssertionError("missing HDRI changed world strength")
+    if len(bpy.data.images) != image_count:
+        raise AssertionError("missing HDRI left image datablock")
+    png = write_png("world_hdri.png")
+    assert_ok(
+        call("set_world_color", {"hdri_path": png, "strength": 0.8}),
+        "set world hdri",
+    )
+    env = next(n for n in world.node_tree.nodes if n.bl_idname == "ShaderNodeTexEnvironment")
+    if env.image is None or not env.image.filepath:
+        raise AssertionError("HDRI image not loaded")
+    bg = next(n for n in world.node_tree.nodes if n.bl_idname == "ShaderNodeBackground")
+    if abs(bg.inputs["Strength"].default_value - 0.8) > 1e-4:
+        raise AssertionError("HDRI strength not applied")
+    count_after_hdri = len(bpy.data.images)
+    repeat_hdri = assert_ok(
+        call("set_world_color", {"hdri_path": png, "strength": 0.8}),
+        "repeat world hdri",
+    )
+    if repeat_hdri.get("warnings") or len(bpy.data.images) != count_after_hdri:
+        raise AssertionError("repeated HDRI accumulated images or warnings")
+    assert_error(
+        call("set_world_color", {"color": "not-a-color"}), "InvalidColor", "world bad color"
+    )
+    assert_error(
+        call("set_world_color", {"color": "#ffffff", "strength": -1}),
+        "InvalidParams",
+        "world bad strength",
+    )
+    edited = create_cube("WorldEdited")
+    snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "WorldEdited"}), "enter edit world")
+    assert_ok(call("set_world_color", {"color": "#ffffff", "strength": 1.0}), "world during edit")
+    if mesh_snapshot(bpy.data.objects["WorldEdited"]) != snapshot:
+        raise AssertionError("set_world_color changed edited mesh")
+
+
+def case_cam_create_camera() -> None:
+    """create_camera supports PERSP/ORTHO/PANO, updates by name and validates inputs."""
+    fresh_scene()
+    object_count = len(bpy.data.objects)
+    camera_data_count = len(bpy.data.cameras)
+    result = assert_ok(
+        call(
+            "create_camera",
+            {
+                "name": "CamP",
+                "camera_type": "PERSP",
+                "location": [1.0, 2.0, 3.0],
+                "rotation": [0.1, 0.2, 0.3],
+                "focal_length": 85.0,
+            },
+        ),
+        "create persp camera l8",
+    )
+    camera = bpy.data.objects["CamP"]
+    if camera.type != "CAMERA" or camera.data.type != "PERSP":
+        raise AssertionError("perspective camera type mismatch")
+    if abs(camera.data.lens - 85.0) > 1e-4:
+        raise AssertionError("perspective focal_length not applied")
+    if not near(camera.location, (1.0, 2.0, 3.0)) or not near(
+        camera.rotation_euler, (0.1, 0.2, 0.3)
+    ):
+        raise AssertionError("perspective transform not applied")
+    if result.get("camera_type") != "PERSP":
+        raise AssertionError(f"camera response type missing: {result}")
+    assert_ok(
+        call(
+            "create_camera",
+            {
+                "name": "CamP",
+                "camera_type": "PERSP",
+                "location": [4.0, 5.0, 6.0],
+                "rotation": [0.0, 0.0, 0.0],
+                "focal_length": 50.0,
+            },
+        ),
+        "update existing camera",
+    )
+    if len(bpy.data.objects) != object_count + 1 or len(bpy.data.cameras) != camera_data_count + 1:
+        raise AssertionError("repeated create_camera accumulated cameras")
+    if "CamP.001" in bpy.data.objects or abs(camera.data.lens - 50.0) > 1e-4:
+        raise AssertionError("existing camera was not updated in place")
+    assert_ok(
+        call("create_camera", {"name": "CamO", "camera_type": "ORTHO", "ortho_scale": 12.0}),
+        "create ortho camera l8",
+    )
+    ortho = bpy.data.objects["CamO"]
+    if ortho.data.type != "ORTHO" or abs(ortho.data.ortho_scale - 12.0) > 1e-4:
+        raise AssertionError("orthographic camera type/scale not applied")
+    assert_ok(
+        call("create_camera", {"name": "CamPan", "camera_type": "PANO"}), "create pano camera"
+    )
+    if bpy.data.objects["CamPan"].data.type != "PANO":
+        raise AssertionError("panorama camera type not applied")
+    assert_ok(call("create_camera", {"name": "CamDefault"}), "create default camera")
+    default = bpy.data.objects["CamDefault"]
+    if default.data.type != "PERSP":
+        raise AssertionError("default camera type mismatch")
+    if not near(default.location, (0.0, -5.0, 3.0)):
+        raise AssertionError(f"default camera location mismatch: {list(default.location)}")
+    if not near(default.rotation_euler, (1.109319, 0.0, 0.0), 1e-4):
+        raise AssertionError(f"default camera rotation mismatch: {list(default.rotation_euler)}")
+    before_count = len(bpy.data.objects)
+    for params, expected, label in (
+        ({"name": "BadType", "camera_type": "FISHEYE"}, "InvalidParams", "bad camera type"),
+        ({"name": "BadFocal", "focal_length": 0.0}, "InvalidParams", "zero focal"),
+        ({"name": "BadOrtho", "ortho_scale": -1.0}, "InvalidParams", "negative ortho"),
+        ({"name": "BadLoc", "location": [1.0, 2.0]}, "InvalidParams", "bad camera location"),
+    ):
+        assert_error(call("create_camera", params), expected, label)
+        if len(bpy.data.objects) != before_count:
+            raise AssertionError(f"{label} created a camera")
+    create_primitive_object("CamConflict", "cube", (1.0, 1.0, 1.0))
+    assert_error(
+        call("create_camera", {"name": "CamConflict"}),
+        "InvalidObjectType",
+        "camera name conflict",
+    )
+    if "CamConflict.001" in bpy.data.objects or len(bpy.data.objects) != before_count + 1:
+        raise AssertionError("camera name conflict left a camera")
+    edited = create_cube("CamEdited")
+    snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "CamEdited"}), "enter edit camera")
+    assert_ok(call("create_camera", {"name": "CamInEdit"}), "camera during edit")
+    if mesh_snapshot(bpy.data.objects["CamEdited"]) != snapshot:
+        raise AssertionError("create_camera changed edited mesh")
+
+
+def case_cam_set_active_camera() -> None:
+    """set_active_camera accepts only cameras and reports active/previous state."""
+    fresh_scene()
+    assert_ok(call("create_camera", {"name": "ActiveA"}), "camera A")
+    assert_ok(call("create_camera", {"name": "ActiveB"}), "camera B")
+    cube = create_cube("ActiveCube")
+    result = assert_ok(call("set_active_camera", {"name": "ActiveA"}), "set active A")
+    if (
+        bpy.context.scene.camera != bpy.data.objects["ActiveA"]
+        or result.get("active_camera") != "ActiveA"
+    ):
+        raise AssertionError(f"active camera A mismatch: {result}")
+    result_b = assert_ok(call("set_active_camera", {"name": "ActiveB"}), "set active B")
+    if bpy.context.scene.camera != bpy.data.objects["ActiveB"]:
+        raise AssertionError("active camera B mismatch")
+    if result_b.get("previous_camera") != "ActiveA":
+        raise AssertionError(f"previous camera missing: {result_b}")
+    assert_error(
+        call("set_active_camera", {"name": "MissingCam"}), "ObjectNotFound", "active missing"
+    )
+    assert_error(
+        call("set_active_camera", {"name": "ActiveCube"}),
+        "InvalidObjectType",
+        "active noncamera",
+    )
+    if bpy.context.scene.camera != bpy.data.objects["ActiveB"]:
+        raise AssertionError("invalid set_active_camera changed scene camera")
+    assert_error(call("set_active_camera", {"name": ""}), "InvalidParams", "active empty name")
+    snapshot = mesh_snapshot(cube)
+    edited = create_cube("ActiveEdited")
+    edited_snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "ActiveEdited"}), "enter edit active")
+    assert_ok(call("set_active_camera", {"name": "ActiveA"}), "active during edit")
+    if mesh_snapshot(bpy.data.objects["ActiveEdited"]) != edited_snapshot:
+        raise AssertionError("set_active_camera changed edited mesh")
+    if mesh_snapshot(cube) != snapshot:
+        raise AssertionError("set_active_camera changed scene mesh")
+
+
+def case_cam_set_camera_property() -> None:
+    """set_camera_property validates paths/types/ranges and resolves DOF object pointers."""
+    fresh_scene()
+    assert_ok(call("create_camera", {"name": "PropCam"}), "property camera")
+    target = create_primitive_object("FocusTarget", "cube", (1.0, 1.0, 1.0))
+    camera = bpy.data.objects["PropCam"]
+    result = assert_ok(
+        call("set_camera_property", {"name": "PropCam", "property_name": "lens", "value": 35.0}),
+        "set lens",
+    )
+    if abs(camera.data.lens - 35.0) > 1e-4 or result.get("value") != 35.0:
+        raise AssertionError(f"lens not set: {result}")
+    if abs(result.get("old_value", 0.0) - 50.0) > 1e-3:
+        raise AssertionError(f"lens old_value mismatch: {result}")
+    assert_ok(
+        call(
+            "set_camera_property",
+            {"name": "PropCam", "property_name": "type", "value": "ORTHO"},
+        ),
+        "set ortho type",
+    )
+    assert_ok(
+        call(
+            "set_camera_property",
+            {"name": "PropCam", "property_name": "ortho_scale", "value": 8.0},
+        ),
+        "set ortho scale",
+    )
+    if camera.data.type != "ORTHO" or abs(camera.data.ortho_scale - 8.0) > 1e-4:
+        raise AssertionError("camera type/ortho_scale not set")
+    assert_ok(
+        call(
+            "set_camera_property",
+            {"name": "PropCam", "property_name": "type", "value": "PANO"},
+        ),
+        "set pano type",
+    )
+    assert_ok(
+        call(
+            "set_camera_property",
+            {"name": "PropCam", "property_name": "type", "value": "PERSP"},
+        ),
+        "set persp type",
+    )
+    assert_ok(
+        call(
+            "set_camera_property",
+            {"name": "PropCam", "property_name": "dof.use_dof", "value": True},
+        ),
+        "set dof enabled",
+    )
+    if not camera.data.dof.use_dof:
+        raise AssertionError("nested dof.use_dof not set")
+    assert_ok(
+        call(
+            "set_camera_property",
+            {"name": "PropCam", "property_name": "dof.focus_object", "value": "FocusTarget"},
+        ),
+        "set focus object",
+    )
+    if camera.data.dof.focus_object != target:
+        raise AssertionError("dof.focus_object pointer not resolved")
+    assert_ok(
+        call(
+            "set_camera_property",
+            {"name": "PropCam", "property_name": "dof.aperture_fstop", "value": 2.8},
+        ),
+        "set aperture",
+    )
+    if abs(camera.data.dof.aperture_fstop - 2.8) > 1e-4:
+        raise AssertionError("dof aperture not set")
+    assert_ok(
+        call(
+            "set_camera_property",
+            {"name": "PropCam", "property_name": "dof.focus_object", "value": None},
+        ),
+        "clear focus object",
+    )
+    if camera.data.dof.focus_object is not None:
+        raise AssertionError("dof.focus_object was not cleared")
+    before_lens = camera.data.lens
+    for property_name, value, label in (
+        ("no_such_prop", 1, "camera missing property"),
+        ("dof.__class__", 1, "camera dunder path"),
+        ("lens", 0, "camera lens zero"),
+        ("lens", "wide", "camera lens type"),
+    ):
+        assert_error(
+            call(
+                "set_camera_property",
+                {"name": "PropCam", "property_name": property_name, "value": value},
+            ),
+            "InvalidParams",
+            label,
+        )
+    readonly = readonly_property_name(camera.data)
+    assert_error(
+        call(
+            "set_camera_property",
+            {"name": "PropCam", "property_name": readonly, "value": getattr(camera.data, readonly)},
+        ),
+        "InvalidParams",
+        "camera readonly property",
+    )
+    if abs(camera.data.lens - before_lens) > 1e-6:
+        raise AssertionError("invalid camera property changed lens")
+    assert_error(
+        call(
+            "set_camera_property",
+            {"name": "PropCam", "property_name": "dof.focus_object", "value": "MissingFocus"},
+        ),
+        "InvalidParams",
+        "camera focus missing object",
+    )
+    assert_error(
+        call("set_camera_property", {"name": "MissingCam", "property_name": "lens", "value": 35}),
+        "ObjectNotFound",
+        "camera prop missing camera",
+    )
+    create_cube("PropCube")
+    assert_error(
+        call("set_camera_property", {"name": "PropCube", "property_name": "lens", "value": 35}),
+        "InvalidObjectType",
+        "camera prop noncamera",
+    )
+    edited = create_cube("PropEdited")
+    snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "PropEdited"}), "enter edit camera prop")
+    assert_ok(
+        call("set_camera_property", {"name": "PropCam", "property_name": "lens", "value": 40.0}),
+        "lens in edit",
+    )
+    if mesh_snapshot(bpy.data.objects["PropEdited"]) != snapshot:
+        raise AssertionError("set_camera_property changed edited mesh")
+
+
+def case_cam_point_camera_at_parented() -> None:
+    """point_camera_at aims in world space with parented camera/target and rejects same point."""
+    fresh_scene()
+    parent = create_primitive_object("CamParent", "cube", (1.0, 1.0, 1.0))
+    parent.location = (1.0, 2.0, 3.0)
+    parent.rotation_euler = (0.3, -0.5, 0.7)
+    parent.scale = (2.0, 2.0, 2.0)
+    assert_ok(call("create_camera", {"name": "AimCam"}), "aim camera")
+    camera = bpy.data.objects["AimCam"]
+    camera.parent = parent
+    camera.location = (0.5, 0.7, 0.2)
+    camera.rotation_euler = (0.1, 0.2, 0.3)
+    bpy.context.view_layer.update()
+    before_world = camera.matrix_world.translation.copy()
+    target_parent = create_primitive_object("TargetParent", "cube", (1.0, 1.0, 1.0))
+    target_parent.location = (3.0, 1.0, 2.0)
+    target_parent.rotation_euler = (0.2, 0.4, -0.3)
+    target = create_primitive_object("AimTarget", "cube", (1.0, 1.0, 1.0))
+    target.parent = target_parent
+    target.location = (0.5, 1.0, 0.2)
+    bpy.context.view_layer.update()
+    target_world = target.matrix_world.translation.copy()
+    result = assert_ok(
+        call(
+            "point_camera_at",
+            {
+                "name": "AimCam",
+                "target_object": "AimTarget",
+                "track_axis": "TRACK_NEGATIVE_Z",
+                "up_axis": "UP_Y",
+            },
+        ),
+        "point parented camera",
+    )
+    bpy.context.view_layer.update()
+    if (camera.matrix_world.translation - before_world).length > 1e-4:
+        raise AssertionError("point_camera_at moved camera world position")
+    direction = (target_world - camera.matrix_world.translation).normalized()
+    camera_forward = (camera.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+    if (camera_forward - direction).length > 1e-3:
+        raise AssertionError(f"world camera direction mismatch: {camera_forward} vs {direction}")
+    if result.get("direction") is None:
+        raise AssertionError(f"point_camera_at response lacks direction: {result}")
+    assert_ok(
+        call(
+            "point_camera_at",
+            {
+                "name": "AimCam",
+                "target_location": list(target_world),
+                "track_axis": "TRACK_NEGATIVE_Z",
+                "up_axis": "UP_Y",
+            },
+        ),
+        "point repeated",
+    )
+    same_loc = list(camera.matrix_world.translation)
+    matrix_before = [list(row) for row in camera.matrix_world]
+    assert_error(
+        call("point_camera_at", {"name": "AimCam", "target_location": same_loc}),
+        "InvalidParams",
+        "point same position",
+    )
+    matrix_after = [list(row) for row in camera.matrix_world]
+    if any(
+        abs(a - b) > 1e-5
+        for ra, rb in zip(matrix_before, matrix_after, strict=True)
+        for a, b in zip(ra, rb, strict=True)
+    ):
+        raise AssertionError("same-position point changed camera")
+    for params, expected, label in (
+        (
+            {"name": "AimCam", "target_location": [0, 10, 0], "track_axis": "BAD_AXIS"},
+            "InvalidParams",
+            "point bad track",
+        ),
+        (
+            {"name": "AimCam", "target_location": [0, 10, 0], "up_axis": "UP_W"},
+            "InvalidParams",
+            "point bad up",
+        ),
+        (
+            {"name": "AimCam", "target_object": "MissingAimTarget"},
+            "ObjectNotFound",
+            "point missing target",
+        ),
+        (
+            {"name": "AimCam", "target_object": "AimTarget", "target_location": [0, 0, 1]},
+            "InvalidParams",
+            "point both targets",
+        ),
+        ({"name": "AimCam"}, "InvalidParams", "point no target"),
+    ):
+        assert_error(call("point_camera_at", params), expected, label)
+    create_cube("PointCube")
+    assert_error(
+        call("point_camera_at", {"name": "PointCube", "target_location": [0, 1, 0]}),
+        "InvalidObjectType",
+        "point noncamera",
+    )
+    edited = create_cube("PointEdited")
+    snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "PointEdited"}), "enter edit point")
+    assert_ok(
+        call("point_camera_at", {"name": "AimCam", "target_location": [5, 6, 7]}),
+        "point in edit",
+    )
+    if mesh_snapshot(bpy.data.objects["PointEdited"]) != snapshot:
+        raise AssertionError("point_camera_at changed edited mesh")
+
+
+def case_cam_camera_from_view_background() -> None:
+    """camera_from_view reports No3DView in background without creating cameras."""
+    fresh_scene()
+    before_objects = set(bpy.data.objects.keys())
+    before_cameras = set(bpy.data.cameras.keys())
+    error = assert_error(
+        call("camera_from_view", {"name": "MissingViewCam"}),
+        "No3DView",
+        "camera from view missing",
+    )
+    message = str(error.get("message", "")).lower()
+    if "background" not in message or "viewport" not in message:
+        raise AssertionError(f"camera_from_view error unclear: {message}")
+    if (
+        set(bpy.data.objects.keys()) != before_objects
+        or set(bpy.data.cameras.keys()) != before_cameras
+    ):
+        raise AssertionError("camera_from_view created camera data/object in background")
+    assert_ok(call("create_camera", {"name": "ExistingViewCam"}), "existing view camera")
+    camera = bpy.data.objects["ExistingViewCam"]
+    before_matrix = [list(row) for row in camera.matrix_world]
+    assert_error(
+        call("camera_from_view", {"name": "ExistingViewCam"}),
+        "No3DView",
+        "camera from view existing",
+    )
+    if any(
+        abs(a - b) > 1e-6
+        for ra, rb in zip(before_matrix, [list(row) for row in camera.matrix_world], strict=True)
+        for a, b in zip(ra, rb, strict=True)
+    ):
+        raise AssertionError("camera_from_view changed existing camera in background")
+
+
+def case_cam_add_camera_constraint_types() -> None:
+    """add_camera_constraint supports each type, reuses repeats and validates options."""
+    fresh_scene()
+    assert_ok(call("create_camera", {"name": "ConstraintCam"}), "constraint camera")
+    target1 = create_primitive_object("ConstraintTarget", "cube", (1.0, 1.0, 1.0))
+    target2 = create_primitive_object("ConstraintTarget2", "cube", (1.0, 1.0, 1.0))
+    curve = bpy.data.curves.new("ConstraintPath", "CURVE")
+    path_obj = bpy.data.objects.new("ConstraintPath", curve)
+    bpy.context.scene.collection.objects.link(path_obj)
+    camera = bpy.data.objects["ConstraintCam"]
+    result = assert_ok(
+        call(
+            "add_camera_constraint",
+            {
+                "name": "ConstraintCam",
+                "constraint_type": "TRACK_TO",
+                "target_name": "ConstraintTarget",
+                "influence": 0.7,
+                "options": {"track_axis": "TRACK_NEGATIVE_Z", "up_axis": "UP_Y"},
+            },
+        ),
+        "constraint track to",
+    )
+    if len(camera.constraints) != 1:
+        raise AssertionError("track_to constraint not created exactly once")
+    con = camera.constraints[0]
+    if con.type != "TRACK_TO" or con.target != target1 or abs(con.influence - 0.7) > 1e-4:
+        raise AssertionError("track_to constraint settings mismatch")
+    if con.track_axis != "TRACK_NEGATIVE_Z" or con.up_axis != "UP_Y":
+        raise AssertionError("track_to options not applied")
+    if (
+        result.get("constraint_type") != "TRACK_TO"
+        or result.get("target_name") != "ConstraintTarget"
+    ):
+        raise AssertionError(f"constraint response mismatch: {result}")
+    repeat = assert_ok(
+        call(
+            "add_camera_constraint",
+            {
+                "name": "ConstraintCam",
+                "constraint_type": "TRACK_TO",
+                "target_name": "ConstraintTarget",
+                "influence": 0.4,
+                "options": {"track_axis": "TRACK_X"},
+            },
+        ),
+        "constraint track to repeat",
+    )
+    if (
+        len(camera.constraints) != 1
+        or abs(con.influence - 0.4) > 1e-4
+        or con.track_axis != "TRACK_X"
+    ):
+        raise AssertionError("repeated track_to accumulated or failed to update")
+    if repeat.get("reused") is not True:
+        raise AssertionError(f"repeat constraint not reported reused: {repeat}")
+    assert_ok(
+        call(
+            "add_camera_constraint",
+            {
+                "name": "ConstraintCam",
+                "constraint_type": "FOLLOW_PATH",
+                "target_name": "ConstraintPath",
+                "influence": 1.0,
+                "options": {
+                    "use_curve_follow": True,
+                    "forward_axis": "FORWARD_Y",
+                    "up_axis": "UP_Z",
+                },
+            },
+        ),
+        "constraint follow path",
+    )
+    follow = next(c for c in camera.constraints if c.type == "FOLLOW_PATH")
+    if follow.target != path_obj or follow.use_curve_follow is not True:
+        raise AssertionError("follow path constraint mismatch")
+    if follow.forward_axis != "FORWARD_Y" or follow.up_axis != "UP_Z":
+        raise AssertionError("follow path options mismatch")
+    assert_ok(
+        call(
+            "add_camera_constraint",
+            {
+                "name": "ConstraintCam",
+                "constraint_type": "COPY_ROTATION",
+                "target_name": "ConstraintTarget2",
+                "influence": 0.5,
+                "options": {
+                    "use_x": True,
+                    "use_y": False,
+                    "use_z": True,
+                    "invert_x": True,
+                    "mix_mode": "REPLACE",
+                },
+            },
+        ),
+        "constraint copy rotation",
+    )
+    copyrot = next(c for c in camera.constraints if c.type == "COPY_ROTATION")
+    if copyrot.target != target2 or copyrot.use_y is not False or copyrot.invert_x is not True:
+        raise AssertionError("copy rotation constraint mismatch")
+    if len(camera.constraints) != 3:
+        raise AssertionError(f"constraint count mismatch: {len(camera.constraints)}")
+    assert_ok(
+        call(
+            "add_camera_constraint",
+            {
+                "name": "ConstraintCam",
+                "constraint_type": "COPY_ROTATION",
+                "target_name": "ConstraintTarget2",
+            },
+        ),
+        "constraint copy rotation repeat",
+    )
+    if len(camera.constraints) != 3:
+        raise AssertionError("repeated copy rotation accumulated constraints")
+    before_count = len(camera.constraints)
+    before_axis = con.track_axis
+    error_cases = (
+        (
+            {
+                "name": "ConstraintCam",
+                "constraint_type": "TRACK_TO",
+                "target_name": "MissingConstraintTarget",
+            },
+            "ObjectNotFound",
+            "constraint missing target",
+        ),
+        (
+            {
+                "name": "MissingConstraintCam",
+                "constraint_type": "TRACK_TO",
+                "target_name": "ConstraintTarget",
+            },
+            "ObjectNotFound",
+            "constraint missing camera",
+        ),
+        (
+            {
+                "name": "ConstraintTarget",
+                "constraint_type": "TRACK_TO",
+                "target_name": "ConstraintTarget2",
+            },
+            "InvalidObjectType",
+            "constraint noncamera",
+        ),
+        (
+            {
+                "name": "ConstraintCam",
+                "constraint_type": "TRACK_TO",
+                "target_name": "ConstraintTarget",
+                "influence": 1.5,
+            },
+            "InvalidParams",
+            "constraint influence high",
+        ),
+        (
+            {
+                "name": "ConstraintCam",
+                "constraint_type": "TRACK_TO",
+                "target_name": "ConstraintTarget",
+                "influence": -0.1,
+            },
+            "InvalidParams",
+            "constraint influence low",
+        ),
+        (
+            {
+                "name": "ConstraintCam",
+                "constraint_type": "BAD_TYPE",
+                "target_name": "ConstraintTarget",
+            },
+            "InvalidParams",
+            "constraint bad type",
+        ),
+        (
+            {
+                "name": "ConstraintCam",
+                "constraint_type": "TRACK_TO",
+                "target_name": "ConstraintTarget",
+                "options": {"not_an_option": 1},
+            },
+            "InvalidParams",
+            "constraint bad option",
+        ),
+        (
+            {
+                "name": "ConstraintCam",
+                "constraint_type": "TRACK_TO",
+                "target_name": "ConstraintTarget",
+                "options": {"track_axis": "WRONG_AXIS"},
+            },
+            "InvalidParams",
+            "constraint bad option value",
+        ),
+        (
+            {
+                "name": "ConstraintCam",
+                "constraint_type": "TRACK_TO",
+                "target_name": "ConstraintTarget",
+                "options": "bad",
+            },
+            "InvalidParams",
+            "constraint options not dict",
+        ),
+    )
+    for params, expected, label in error_cases:
+        error = assert_error(call("add_camera_constraint", params), expected, label)
+        if label in ("constraint bad option", "constraint bad option value"):
+            message = str(error.get("message", "")).lower()
+            if "track_axis" not in message and "option" not in message:
+                raise AssertionError(f"constraint option error unclear: {error}")
+        if len(camera.constraints) != before_count or con.track_axis != before_axis:
+            raise AssertionError(f"{label} mutated constraints")
+    edited = create_cube("ConstraintEdited")
+    snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "ConstraintEdited"}), "enter edit constraint")
+    assert_ok(
+        call(
+            "add_camera_constraint",
+            {
+                "name": "ConstraintCam",
+                "constraint_type": "TRACK_TO",
+                "target_name": "ConstraintTarget",
+                "influence": 0.9,
+            },
+        ),
+        "constraint during edit",
+    )
+    if mesh_snapshot(bpy.data.objects["ConstraintEdited"]) != snapshot:
+        raise AssertionError("add_camera_constraint changed edited mesh")
+
+
 CASES: list[tuple[str, Callable[[], None]]] = [
     ("A_mode_restore_and_keep_edit", case_mode_restore_and_keep_edit),
     ("A_mode_other_object_editing", case_mode_other_object_editing),
@@ -12789,6 +14133,22 @@ CASES: list[tuple[str, Callable[[], None]]] = [
     ("UV_scale_uvs", case_uv_scale_uvs),
     ("UV_select_uv_island", case_uv_select_uv_island),
     ("UV_export_uv_layout", case_uv_export_uv_layout),
+    ("L8_A2_procedural_patterns", case_l8_a2_procedural_patterns),
+    ("SC_get_scene_info", case_scene_get_scene_info),
+    ("SC_set_scene_property", case_scene_set_scene_property),
+    ("SC_set_unit_system", case_scene_set_unit_system),
+    ("SC_frames_and_preview", case_scene_frames_and_preview),
+    ("SC_clear_scene", case_scene_clear_scene),
+    ("SC_list_collections_recursive", case_scene_list_collections_recursive),
+    ("SC_create_collection", case_scene_create_collection),
+    ("SC_move_to_collection", case_scene_move_to_collection),
+    ("SC_set_world_color", case_scene_set_world_color),
+    ("CAM_create_camera", case_cam_create_camera),
+    ("CAM_set_active_camera", case_cam_set_active_camera),
+    ("CAM_set_camera_property", case_cam_set_camera_property),
+    ("CAM_point_camera_at_parented", case_cam_point_camera_at_parented),
+    ("CAM_camera_from_view_background", case_cam_camera_from_view_background),
+    ("CAM_add_camera_constraint_types", case_cam_add_camera_constraint_types),
 ]
 
 

@@ -30,7 +30,11 @@ class GetSceneInfoParams(StrictModel):
 class SetScenePropertyParams(StrictModel):
     """Input model for ``set_scene_property``."""
 
-    property_path: str = Field(..., min_length=1, description="Top-level scene property or dotted path.")
+    property_path: str = Field(
+        ...,
+        min_length=1,
+        description="Nested dotted scene property path, e.g. render.fps or render.resolution_x.",
+    )
     value: JsonValue = Field(..., description="JSON-serializable property value.")
 
 
@@ -38,7 +42,7 @@ class SetUnitSystemParams(StrictModel):
     """Input model for ``set_unit_system``."""
 
     system: Literal["METRIC", "IMPERIAL", "NONE"] = Field(..., description="Blender unit system.")
-    scale: float = Field(1.0, gt=0.0, description="Unit scale multiplier.")
+    scale: float = Field(1.0, gt=0.0, description="Display-only unit scale multiplier.")
     length_unit: str | None = Field(None, description="Optional Blender length unit.")
 
 
@@ -78,15 +82,26 @@ class SetFrameRangeParams(StrictModel):
 class ClearSceneParams(StrictModel):
     """Input model for ``clear_scene``."""
 
-    keep_types: list[str] = Field(default_factory=list, description="Object types to keep, such as CAMERA or LIGHT.")
-    include_collections: bool = Field(False, description="Remove empty collections as well.")
+    keep_types: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Object types to keep such as CAMERA or LIGHT; hidden objects and objects used by "
+            "other scenes are also kept automatically. Undoable in one step."
+        ),
+    )
+    include_collections: bool = Field(
+        False,
+        description="When true remove empty collections after deleting objects (undoable).",
+    )
 
 
 class ListCollectionsParams(StrictModel):
     """Input model for ``list_collections``."""
 
     include_objects: bool = Field(True, description="Include object names in each collection.")
-    recursive: bool = Field(True, description="Traverse nested collections.")
+    recursive: bool = Field(
+        True, description="recursive=true traverses nested child collections; false uses roots."
+    )
 
 
 class CreateCollectionParams(StrictModel):
@@ -190,16 +205,88 @@ async def set_world_color(bridge: Any, params: Mapping[str, Any] | None = None) 
 
 
 TOOLS: dict[str, ToolDefinition] = {
-    "get_scene_info": ToolDefinition("get_scene_info", "Inspect scene settings.", GetSceneInfoParams, get_scene_info),
-    "set_scene_property": ToolDefinition("set_scene_property", "Set a scene property.", SetScenePropertyParams, set_scene_property),
-    "set_unit_system": ToolDefinition("set_unit_system", "Configure scene units.", SetUnitSystemParams, set_unit_system),
-    "set_frame": ToolDefinition("set_frame", "Set current/start/end frame.", SetFrameParams, set_frame),
-    "set_frame_range": ToolDefinition("set_frame_range", "Set animation frame range.", SetFrameRangeParams, set_frame_range),
-    "clear_scene": ToolDefinition("clear_scene", "Clear scene objects.", ClearSceneParams, clear_scene),
-    "list_collections": ToolDefinition("list_collections", "List collections.", ListCollectionsParams, list_collections),
-    "create_collection": ToolDefinition("create_collection", "Create a collection.", CreateCollectionParams, create_collection),
-    "move_to_collection": ToolDefinition("move_to_collection", "Move objects to a collection.", MoveToCollectionParams, move_to_collection),
-    "set_world_color": ToolDefinition("set_world_color", "Set world color or HDRI.", SetWorldColorParams, set_world_color),
+    "get_scene_info": ToolDefinition(
+        "get_scene_info",
+        "Read-only inspect current scene units, frame range/current frame, active render camera, "
+        "render settings, and collection hierarchy. Never changes mode, selection, active object, "
+        "or frame; units are display units and axes are X/Y/Z.",
+        GetSceneInfoParams,
+        get_scene_info,
+    ),
+    "set_scene_property": ToolDefinition(
+        "set_scene_property",
+        "Set a nested dotted scene property such as render.fps or render.resolution_x with "
+        "RNA type/range/enum validation. Rejects private '__' paths, calls, read-only and unknown "
+        "properties without partial changes; units/axes follow the target property.",
+        SetScenePropertyParams,
+        set_scene_property,
+    ),
+    "set_unit_system": ToolDefinition(
+        "set_unit_system",
+        "Configure scene display units (METRIC meters/millimeters, IMPERIAL feet/inches, NONE) via "
+        "system, display scale, and compatible length_unit. Changes display units only, not "
+        "object dimensions; incompatible length_unit errors clearly without changes.",
+        SetUnitSystemParams,
+        set_unit_system,
+    ),
+    "set_frame": ToolDefinition(
+        "set_frame",
+        "Set current frame and/or scene start/end frame range as non-negative integer frames. "
+        "Rejects start greater than end or negative values with clear errors and no changes; "
+        "does not modify geometry or object transforms.",
+        SetFrameParams,
+        set_frame,
+    ),
+    "set_frame_range": ToolDefinition(
+        "set_frame_range",
+        "Set scene animation start/end and optional preview_start/preview_end frame range; enables "
+        "use_preview_range when preview bounds are supplied. Rejects end < start, negative frames, "
+        "or inverted preview bounds atomically.",
+        SetFrameRangeParams,
+        set_frame_range,
+    ),
+    "clear_scene": ToolDefinition(
+        "clear_scene",
+        "Dangerously delete current-scene objects (undoable in one undo step) while preserving "
+        "keep_types, hidden objects, and objects used by other scenes; optionally removes empty "
+        "collections. Unknown keep_types error before deleting anything; reports deleted and kept "
+        "object counts/names. Uses scene X/Y/Z axes.",
+        ClearSceneParams,
+        clear_scene,
+    ),
+    "list_collections": ToolDefinition(
+        "list_collections",
+        "Read-only list collections in the current scene with optional object names; recursive "
+        "true traverses nested children, false lists scene-level roots. Preserves edit mode, "
+        "selection, active object, and frame; excludes other-scene collections.",
+        ListCollectionsParams,
+        list_collections,
+    ),
+    "create_collection": ToolDefinition(
+        "create_collection",
+        "Create a uniquely named collection linked to the scene or an existing parent collection. "
+        "Duplicate names and missing parents error clearly without orphan collections; scene "
+        "X/Y/Z axes and display units apply.",
+        CreateCollectionParams,
+        create_collection,
+    ),
+    "move_to_collection": ToolDefinition(
+        "move_to_collection",
+        "Atomically validate all object names then link/move them to target collection. "
+        "unlink_from_others=true leaves objects only in target; false keeps multiple collection "
+        "links; objects never remain without a collection. Can create a missing target.",
+        MoveToCollectionParams,
+        move_to_collection,
+    ),
+    "set_world_color": ToolDefinition(
+        "set_world_color",
+        "Set world background color (sRGB hex converted to linear RGB, or linear RGB/RGBA 0..1) "
+        "and/or HDRI image path with strength multiplier. Missing/invalid HDRI leaves world and "
+        "nodes unchanged and creates no orphan data; rebuilding warns about removed user node "
+        "names in warnings.",
+        SetWorldColorParams,
+        set_world_color,
+    ),
 }
 
 

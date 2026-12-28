@@ -3139,166 +3139,1054 @@ def get_material_info(params: dict[str, Any]) -> dict[str, Any]:
     return info
 
 
+_SCENE_UNIT_LENGTHS = {
+    "METRIC": {"ADAPTIVE", "METERS", "CENTIMETERS", "MILLIMETERS", "MICROMETERS", "KILOMETERS"},
+    "IMPERIAL": {"ADAPTIVE", "INCHES", "FEET", "MILES", "THOU"},
+    "NONE": {"ADAPTIVE"},
+}
+
+_CONSTRAINT_CLASSES = {
+    "TRACK_TO": "TrackToConstraint",
+    "FOLLOW_PATH": "FollowPathConstraint",
+    "COPY_ROTATION": "CopyRotationConstraint",
+}
+
+
+def _enum_identifiers(prop: Any) -> list[str]:
+    """Return RNA enum identifiers when the property exposes them."""
+    try:
+        return [item.identifier for item in prop.enum_items]
+    except Exception:
+        return []
+
+
+def _rna_limits(prop: Any) -> tuple[Any, Any]:
+    """Return effective finite RNA numeric limits for a property."""
+    mins = [
+        value
+        for value in (getattr(prop, "hard_min", None), getattr(prop, "soft_min", None))
+        if isinstance(value, int | float) and value > -1e20
+    ]
+    maxs = [
+        value
+        for value in (getattr(prop, "hard_max", None), getattr(prop, "soft_max", None))
+        if isinstance(value, int | float) and value < 1e20
+    ]
+    return (max(mins) if mins else None, min(maxs) if maxs else None)
+
+
+def _pointer_targets_for_prop(prop: Any) -> tuple[set[str], Any, str]:
+    """Map an RNA pointer fixed type to its bpy.data collection."""
+    fixed = getattr(prop, "fixed_type", None)
+    names: set[str] = set()
+    for attr in ("identifier", "name", "__name__"):
+        value = getattr(fixed, attr, None)
+        if isinstance(value, str) and value:
+            names.add(value)
+    if fixed is not None:
+        names.add(type(fixed).__name__)
+    targets = [
+        ({"Object"}, bpy.data.objects, "Object"),
+        ({"Collection"}, bpy.data.collections, "Collection"),
+        ({"Texture"}, bpy.data.textures, "Texture"),
+        ({"NodeTree"}, bpy.data.node_groups, "NodeTree"),
+        ({"Material"}, bpy.data.materials, "Material"),
+        ({"Image"}, bpy.data.images, "Image"),
+        ({"Mesh"}, bpy.data.meshes, "Mesh"),
+        ({"Curve"}, bpy.data.curves, "Curve"),
+        ({"Scene"}, bpy.data.scenes, "Scene"),
+        ({"World"}, bpy.data.worlds, "World"),
+        ({"Camera"}, bpy.data.cameras, "Camera"),
+        ({"Light"}, bpy.data.lights, "Light"),
+        ({"Armature"}, bpy.data.armatures, "Armature"),
+        ({"Lattice"}, bpy.data.lattices, "Lattice"),
+        ({"Action"}, bpy.data.actions, "Action"),
+        ({"Text"}, bpy.data.texts, "Text"),
+    ]
+    for type_names, collection, kind in targets:
+        if names & type_names:
+            return type_names, collection, kind
+    raise CommandError(
+        "InvalidParams",
+        f"Unsupported pointer property target type {sorted(names)}.",
+        400,
+    )
+
+
+def _validate_rna_value(prop: Any, value: Any, context: str, property_name: str) -> Any:
+    """Validate and convert a JSON value for an RNA property."""
+    prop_type = getattr(prop, "type", "")
+    is_array = bool(getattr(prop, "is_array", False))
+    array_len = int(getattr(prop, "array_length", 0) or 0)
+    options = _enum_identifiers(prop) if prop_type == "ENUM" else []
+
+    def fail(expected: str, extra: str = "") -> CommandError:
+        suffix = f" {extra}" if extra else ""
+        return CommandError(
+            "InvalidParams",
+            f"{context}: invalid value {value!r} for '{property_name}' "
+            f"(expected {expected}).{suffix}",
+            400,
+        )
+
+    def convert_scalar(raw: Any) -> Any:
+        if prop_type == "BOOLEAN":
+            if not isinstance(raw, bool):
+                raise fail("boolean")
+            return raw
+        if prop_type == "INT":
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise fail("integer")
+            minimum, maximum = _rna_limits(prop)
+            if minimum is not None and raw < minimum:
+                raise fail(f"integer >= {minimum}")
+            if maximum is not None and raw > maximum:
+                raise fail(f"integer <= {maximum}")
+            return raw
+        if prop_type == "FLOAT":
+            if isinstance(raw, bool) or not isinstance(raw, int | float):
+                raise fail("number")
+            number = float(raw)
+            if not math.isfinite(number):
+                raise fail("finite number")
+            minimum, maximum = _rna_limits(prop)
+            if minimum is not None and number < minimum:
+                raise fail(f"number >= {minimum}")
+            if maximum is not None and number > maximum:
+                raise fail(f"number <= {maximum}")
+            return number
+        if prop_type == "STRING":
+            if not isinstance(raw, str):
+                raise fail("string")
+            return raw
+        if prop_type == "ENUM":
+            if not isinstance(raw, str):
+                raise fail("enum string", f"Valid options: {options}.")
+            if options and raw not in options:
+                raise fail("one of the valid enum options", f"Valid options: {options}.")
+            return raw
+        if prop_type == "POINTER":
+            if raw is None:
+                return None
+            if not isinstance(raw, str) or not raw.strip():
+                raise fail("data-block name string or null")
+            _, collection, kind = _pointer_targets_for_prop(prop)
+            candidate = collection.get(raw)
+            if candidate is None:
+                raise CommandError(
+                    "InvalidParams",
+                    f"{context}: {kind} '{raw}' for '{property_name}' does not exist.",
+                    400,
+                )
+            return candidate
+        raise CommandError(
+            "InvalidParams",
+            f"{context}: unsupported property type '{prop_type}' for '{property_name}'.",
+            400,
+        )
+
+    if is_array:
+        if not isinstance(value, list | tuple):
+            raise fail(f"array of length {array_len}")
+        if len(value) != array_len:
+            raise fail(f"array of length {array_len} (got {len(value)})")
+        return [convert_scalar(item) for item in value]
+    return convert_scalar(value)
+
+
+def _set_nested_struct_property(
+    root: Any, label: str, path: Any, value: Any
+) -> tuple[dict[str, Any], Any]:
+    """Validate and set a nested RNA property path atomically."""
+    if not isinstance(path, str) or not path.strip():
+        raise CommandError("InvalidParams", f"{label}: property path must be non-empty.", 400)
+    if "__" in path or any(char in path for char in "()[]{}"):
+        raise CommandError(
+            "InvalidParams",
+            f"{label}: property path '{path}' cannot contain private names or calls.",
+            400,
+        )
+    parts = path.split(".")
+    if any(not part or not part.isidentifier() or part.startswith("_") for part in parts):
+        raise CommandError(
+            "InvalidParams", f"{label}: invalid property path '{path}'.", 400
+        )
+    target = root
+    for part in parts[:-1]:
+        if not hasattr(target, part):
+            raise CommandError(
+                "InvalidParams",
+                f"{label}: property path '{path}' does not exist (missing '{part}').",
+                400,
+            )
+        next_target = getattr(target, part)
+        if callable(next_target):
+            raise CommandError(
+                "InvalidParams", f"{label}: calls are not allowed in property path '{path}'.", 400
+            )
+        target = next_target
+    prop_name = parts[-1]
+    rna = getattr(target, "bl_rna", None)
+    props = getattr(rna, "properties", None) if rna is not None else None
+    prop = props.get(prop_name) if props is not None else None
+    if prop is None:
+        valid = sorted(
+            p.identifier for p in props if p.identifier != "rna_type" and not p.is_readonly
+        ) if props is not None else []
+        raise CommandError(
+            "InvalidParams",
+            f"{label}: property '{path}' does not exist. Valid writable properties include: "
+            f"{valid[:30]}.",
+            400,
+        )
+    if getattr(prop, "is_readonly", False):
+        raise CommandError(
+            "InvalidParams", f"{label}: property '{path}' is read-only.", 400
+        )
+    old_raw = getattr(target, prop_name)
+    converted = _validate_rna_value(prop, value, label, path)
+    if label == "Camera":
+        if prop_name in {"lens", "sensor_width", "sensor_height", "ortho_scale"}:
+            if float(converted) <= 0.0:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Camera: '{path}' must be > 0; got {converted}.",
+                    400,
+                )
+        if prop_name == "clip_start" and float(converted) < 0.0:
+            raise CommandError("InvalidParams", f"Camera: '{path}' must be >= 0.", 400)
+        if prop_name == "clip_end" and float(converted) <= 0.0:
+            raise CommandError("InvalidParams", f"Camera: '{path}' must be > 0.", 400)
+        if path.endswith("aperture_fstop") and float(converted) <= 0.0:
+            raise CommandError("InvalidParams", f"Camera: '{path}' must be > 0.", 400)
+        if path.endswith("focus_distance") and float(converted) < 0.0:
+            raise CommandError("InvalidParams", f"Camera: '{path}' must be >= 0.", 400)
+    if label == "Scene" and path == "render.fps" and int(converted) <= 0:
+        raise CommandError("InvalidParams", "Scene: 'render.fps' must be > 0.", 400)
+    old_restore = (
+        list(old_raw)
+        if hasattr(old_raw, "__iter__") and not isinstance(old_raw, str | bytes)
+        else old_raw
+    )
+    try:
+        setattr(target, prop_name, converted)
+    except Exception as exc:
+        try:
+            setattr(target, prop_name, old_restore)
+        except Exception:
+            pass
+        raise CommandError(
+            "InvalidParams",
+            f"{label}: could not set property '{path}': {exc}",
+            400,
+        ) from exc
+    new_raw = getattr(target, prop_name)
+    return {
+        "property": path,
+        "old_value": _modifier_property_json(old_raw),
+        "value": _modifier_property_json(new_raw),
+    }, new_raw
+
+
+def _camera_object(name: Any) -> Any:
+    """Resolve an existing camera object with clear errors."""
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    obj = _object(name)
+    if obj.type != "CAMERA":
+        raise CommandError(
+            "InvalidObjectType", f"Object '{obj.name}' is not a CAMERA.", 400
+        )
+    return obj
+
+
+def _scene_collections_flat(scene: Any, recursive: bool) -> list[tuple[Any, Any, int]]:
+    """Return scene collections in pre-order as (collection, parent, depth)."""
+    result: list[tuple[Any, Any, int]] = []
+    seen: set[str] = set()
+
+    def walk(collections: Any, parent: Any, depth: int) -> None:
+        for col in collections:
+            if col.name in seen:
+                continue
+            seen.add(col.name)
+            result.append((col, parent, depth))
+            if recursive:
+                walk(col.children, col, depth + 1)
+
+    walk(scene.collection.children, None, 0)
+    return result
+
+
+def _object_hidden_for_clear(obj: Any) -> bool:
+    """Return whether an object is hidden from viewport/render/view-layer."""
+    if obj.hide_viewport or obj.hide_render:
+        return True
+    try:
+        return bool(obj.hide_get())
+    except Exception:
+        return False
+
+
+def _scene_get_info_tool(params: dict[str, Any]) -> dict[str, Any]:
+    include_collections = params.get("include_collections", True)
+    include_render = params.get("include_render_settings", True)
+    if not isinstance(include_collections, bool) or not isinstance(include_render, bool):
+        raise CommandError("InvalidParams", "include_* parameters must be booleans.", 400)
+    scene = bpy.context.scene
+    settings = scene.unit_settings
+    info: dict[str, Any] = {
+        "name": scene.name,
+        "frame": scene.frame_current,
+        "frame_start": scene.frame_start,
+        "frame_end": scene.frame_end,
+        "frame_preview_start": getattr(scene, "frame_preview_start", None),
+        "frame_preview_end": getattr(scene, "frame_preview_end", None),
+        "render_engine": scene.render.engine,
+        "active_camera": scene.camera.name if scene.camera else None,
+        "unit_system": settings.system,
+        "unit_scale": settings.scale_length,
+        "length_unit": getattr(settings, "length_unit", None),
+    }
+    if include_collections:
+        info["collections"] = [
+            {
+                "name": col.name,
+                "objects": len(col.objects),
+                "parent": parent.name if parent else None,
+                "depth": depth,
+            }
+            for col, parent, depth in _scene_collections_flat(scene, True)
+        ]
+    if include_render:
+        info["render_settings"] = {
+            "resolution_x": scene.render.resolution_x,
+            "resolution_y": scene.render.resolution_y,
+            "resolution_percentage": scene.render.resolution_percentage,
+            "fps": scene.render.fps,
+            "filepath": scene.render.filepath,
+            "file_format": scene.render.image_settings.file_format,
+            "engine": scene.render.engine,
+            "film_transparent": scene.render.film_transparent,
+        }
+    return info
+
+
+def _scene_set_unit_tool(params: dict[str, Any]) -> dict[str, Any]:
+    system_raw = params.get("system")
+    if not isinstance(system_raw, str) or system_raw.upper() not in _SCENE_UNIT_LENGTHS:
+        raise CommandError(
+            "InvalidParams", "system must be METRIC, IMPERIAL, or NONE.", 400
+        )
+    system = system_raw.upper()
+    scale = _require_number(params.get("scale", 1.0), "scale", positive=True)
+    length_raw = params.get("length_unit")
+    if length_raw is not None:
+        if not isinstance(length_raw, str) or not length_raw.strip():
+            raise CommandError("InvalidParams", "length_unit must be non-empty.", 400)
+        length_unit = length_raw.upper()
+        allowed = _SCENE_UNIT_LENGTHS[system]
+        if length_unit not in allowed:
+            raise CommandError(
+                "InvalidParams",
+                f"length_unit '{length_unit}' is incompatible with system '{system}'; "
+                f"valid options: {sorted(allowed)}.",
+                400,
+            )
+    else:
+        length_unit = None
+    settings = bpy.context.scene.unit_settings
+    settings.system = system
+    settings.scale_length = scale
+    if length_unit is not None:
+        settings.length_unit = length_unit
+    return {
+        "system": settings.system,
+        "scale": settings.scale_length,
+        "length_unit": getattr(settings, "length_unit", None),
+    }
+
+
+def _frame_value(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise CommandError("InvalidParams", f"{label} must be an integer.", 400)
+    if value < 0:
+        raise CommandError("InvalidParams", f"{label} must be non-negative.", 400)
+    return value
+
+
+def _scene_set_frame_tool(params: dict[str, Any]) -> dict[str, Any]:
+    scene = bpy.context.scene
+    provided = [key for key in ("current", "start", "end") if params.get(key) is not None]
+    if not provided:
+        raise CommandError(
+            "InvalidParams", "Provide at least one of current, start, or end.", 400
+        )
+    current = (
+        _frame_value(params.get("current"), "current")
+        if params.get("current") is not None
+        else scene.frame_current
+    )
+    start = (
+        _frame_value(params.get("start"), "start")
+        if params.get("start") is not None
+        else scene.frame_start
+    )
+    end = (
+        _frame_value(params.get("end"), "end")
+        if params.get("end") is not None
+        else scene.frame_end
+    )
+    if end < start:
+        raise CommandError(
+            "InvalidParams",
+            f"end ({end}) must be greater than or equal to start ({start}).",
+            400,
+        )
+    if "start" in params or "end" in params:
+        scene.frame_start = start
+        scene.frame_end = end
+    if "current" in params:
+        scene.frame_set(current)
+    return {"current": scene.frame_current, "start": scene.frame_start, "end": scene.frame_end}
+
+
+def _scene_set_frame_range_tool(params: dict[str, Any]) -> dict[str, Any]:
+    scene = bpy.context.scene
+    start = _frame_value(params.get("start"), "start")
+    end = _frame_value(params.get("end"), "end")
+    if end < start:
+        raise CommandError(
+            "InvalidParams",
+            f"end ({end}) must be greater than or equal to start ({start}).",
+            400,
+        )
+    preview_start = (
+        _frame_value(params.get("preview_start"), "preview_start")
+        if params.get("preview_start") is not None
+        else getattr(scene, "frame_preview_start", 0)
+    )
+    preview_end = (
+        _frame_value(params.get("preview_end"), "preview_end")
+        if params.get("preview_end") is not None
+        else getattr(scene, "frame_preview_end", 0)
+    )
+    if preview_end < preview_start:
+        raise CommandError(
+            "InvalidParams",
+            f"preview_end ({preview_end}) must be >= preview_start ({preview_start}).",
+            400,
+        )
+    scene.frame_start = start
+    scene.frame_end = end
+    if params.get("preview_start") is not None or params.get("preview_end") is not None:
+        scene.use_preview_range = True
+    if params.get("preview_end") is not None:
+        scene.frame_preview_end = preview_end
+    if params.get("preview_start") is not None:
+        scene.frame_preview_start = preview_start
+    return {
+        "start": scene.frame_start,
+        "end": scene.frame_end,
+        "preview_start": getattr(scene, "frame_preview_start", None),
+        "preview_end": getattr(scene, "frame_preview_end", None),
+        "use_preview_range": getattr(scene, "use_preview_range", None),
+    }
+
+
+def _scene_clear_tool(params: dict[str, Any]) -> dict[str, Any]:
+    scene = bpy.context.scene
+    keep_raw = params.get("keep_types", [])
+    include_collections = params.get("include_collections", False)
+    if not isinstance(keep_raw, list | tuple):
+        raise CommandError("InvalidParams", "keep_types must be a list of object types.", 400)
+    if not isinstance(include_collections, bool):
+        raise CommandError("InvalidParams", "include_collections must be boolean.", 400)
+    valid_types = set(bpy.types.Object.bl_rna.properties["type"].enum_items.keys())
+    keep_types: set[str] = set()
+    for raw in keep_raw:
+        if not isinstance(raw, str) or not raw.strip():
+            raise CommandError("InvalidParams", "keep_types entries must be non-empty strings.", 400)
+        normalized = raw.upper()
+        if normalized not in valid_types:
+            raise CommandError(
+                "InvalidParams",
+                f"Unknown object type '{raw}' in keep_types; valid types: {sorted(valid_types)}.",
+                400,
+            )
+        keep_types.add(normalized)
+    other_scenes = [other for other in bpy.data.scenes if other != scene]
+    other_scene_names = {obj.name for other in other_scenes for obj in other.objects}
+    deleted_objects: list[str] = []
+    for obj in list(scene.objects):
+        if obj.type in keep_types:
+            continue
+        if _object_hidden_for_clear(obj):
+            continue
+        if obj.name in other_scene_names:
+            continue
+        data = obj.data
+        name = obj.name
+        bpy.data.objects.remove(obj, do_unlink=True)
+        deleted_objects.append(name)
+        if data is not None and getattr(data, "users", 1) == 0:
+            with contextlib.suppress(Exception):
+                if isinstance(data, bpy.types.Mesh):
+                    bpy.data.meshes.remove(data)
+                elif isinstance(data, bpy.types.Camera):
+                    bpy.data.cameras.remove(data)
+                elif isinstance(data, bpy.types.Light):
+                    bpy.data.lights.remove(data)
+                elif isinstance(data, bpy.types.Curve):
+                    bpy.data.curves.remove(data)
+    collections_removed: list[str] = []
+    if include_collections:
+        hierarchy = _scene_collections_flat(scene, True)
+        for col, _, _ in sorted(hierarchy, key=lambda item: item[2], reverse=True):
+            if len(col.objects) != 0 or len(col.children) != 0:
+                continue
+            if any(col in other.collection.children_recursive for other in other_scenes):
+                continue
+            name = col.name
+            bpy.data.collections.remove(col)
+            collections_removed.append(name)
+    kept_objects = sorted(bpy.data.objects.keys())
+    return {
+        "deleted_count": len(deleted_objects),
+        "deleted_objects": sorted(deleted_objects),
+        "kept_count": len(kept_objects),
+        "kept_objects": kept_objects,
+        "objects": len(bpy.data.objects),
+        "collections": len(bpy.data.collections),
+        "collections_removed": sorted(collections_removed),
+    }
+
+
+def _scene_list_collections_tool(params: dict[str, Any]) -> list[dict[str, Any]]:
+    include_objects = params.get("include_objects", True)
+    recursive = params.get("recursive", True)
+    if not isinstance(include_objects, bool) or not isinstance(recursive, bool):
+        raise CommandError("InvalidParams", "include_objects and recursive must be boolean.", 400)
+    result: list[dict[str, Any]] = []
+    for col, parent, depth in _scene_collections_flat(bpy.context.scene, recursive):
+        entry: dict[str, Any] = {
+            "name": col.name,
+            "parent": parent.name if parent else None,
+            "children": [child.name for child in col.children],
+            "depth": depth,
+        }
+        if include_objects:
+            entry["objects"] = [obj.name for obj in col.objects]
+        result.append(entry)
+    return result
+
+
+def _scene_create_collection_tool(params: dict[str, Any]) -> dict[str, Any]:
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    parent_name = params.get("parent")
+    if parent_name is not None and (not isinstance(parent_name, str) or not parent_name.strip()):
+        raise CommandError("InvalidParams", "parent must be non-empty when provided.", 400)
+    if bpy.data.collections.get(name) is not None:
+        raise CommandError("CollectionExists", f"Collection '{name}' already exists.", 409)
+    parent = None
+    if parent_name is not None:
+        parent = bpy.data.collections.get(parent_name)
+        if parent is None:
+            raise CommandError(
+                "ParentCollectionNotFound",
+                f"Parent collection '{parent_name}' does not exist.",
+                404,
+            )
+    collection = bpy.data.collections.new(name)
+    if parent is not None:
+        parent.children.link(collection)
+    else:
+        bpy.context.scene.collection.children.link(collection)
+    return {"name": collection.name, "parent": parent.name if parent else None}
+
+
+def _scene_move_collection_tool(params: dict[str, Any]) -> dict[str, Any]:
+    raw_names = params.get("object_names")
+    if not isinstance(raw_names, list | tuple) or not raw_names:
+        raise CommandError("InvalidParams", "object_names must be a non-empty list.", 400)
+    collection_name = params.get("collection_name")
+    if not isinstance(collection_name, str) or not collection_name.strip():
+        raise CommandError("InvalidParams", "collection_name must be non-empty.", 400)
+    unlink = params.get("unlink_from_others", True)
+    create_missing = params.get("create_if_missing", True)
+    if not isinstance(unlink, bool) or not isinstance(create_missing, bool):
+        raise CommandError("InvalidParams", "unlink/create flags must be boolean.", 400)
+    names: list[str] = []
+    for raw in raw_names:
+        if not isinstance(raw, str) or not raw.strip():
+            raise CommandError("InvalidParams", "object_names entries must be strings.", 400)
+        names.append(raw)
+    objects = [_object(name) for name in names]
+    collection = bpy.data.collections.get(collection_name)
+    if collection is None and not create_missing:
+        raise CommandError(
+            "CollectionNotFound", f"Collection '{collection_name}' does not exist.", 404
+        )
+    created = False
+    if collection is None:
+        collection = bpy.data.collections.new(collection_name)
+        bpy.context.scene.collection.children.link(collection)
+        created = True
+    for obj in objects:
+        if obj.name not in collection.objects:
+            collection.objects.link(obj)
+        if unlink:
+            for other in list(obj.users_collection):
+                if other != collection:
+                    other.objects.unlink(obj)
+    return {
+        "collection_name": collection.name,
+        "object_names": [obj.name for obj in objects],
+        "unlinked_from_others": unlink,
+        "created_collection": created,
+    }
+
+
+def _scene_set_world_tool(params: dict[str, Any]) -> dict[str, Any]:
+    color_raw = params.get("color")
+    hdri_path = params.get("hdri_path")
+    if color_raw is None and hdri_path is None:
+        raise CommandError("InvalidParams", "Provide color or hdri_path.", 400)
+    rgba = None
+    if color_raw is not None:
+        rgba, _ = _parse_color(color_raw)
+    if hdri_path is not None and (not isinstance(hdri_path, str) or not hdri_path.strip()):
+        raise CommandError("InvalidParams", "hdri_path must be non-empty.", 400)
+    strength = _require_number(params.get("strength", 1.0), "strength", minimum=0.0)
+    image = None
+    if hdri_path is not None:
+        absolute = bpy.path.abspath(hdri_path)
+        if not os.path.isfile(absolute):
+            raise CommandError(
+                "HDRILoadFailed",
+                f"HDRI file '{hdri_path}' does not exist or cannot be read.",
+                404,
+            )
+        try:
+            image = bpy.data.images.load(absolute, check_existing=True)
+        except Exception as exc:
+            raise CommandError(
+                "HDRILoadFailed", f"Failed to load HDRI file '{hdri_path}': {exc}", 400
+            ) from exc
+    scene = bpy.context.scene
+    world = scene.world
+    if world is None:
+        world = bpy.data.worlds.new("World")
+        scene.world = world
+    tool_key = "mcp_tool_nodes_set_world_color"
+    user_nodes = _material_user_nodes(world, tool_key)
+    warnings = _user_node_warning_messages(user_nodes)
+    world.use_nodes = True
+    nodes = world.node_tree.nodes
+    links = world.node_tree.links
+    nodes.clear()
+    output = nodes.new("ShaderNodeOutputWorld")
+    output.name = "World Output"
+    background = nodes.new("ShaderNodeBackground")
+    background.name = "Background"
+    background.inputs["Strength"].default_value = strength
+    links.new(background.outputs["Background"], output.inputs["Surface"])
+    if image is not None:
+        env = nodes.new("ShaderNodeTexEnvironment")
+        env.name = "Environment Texture"
+        env.image = image
+        if rgba is not None:
+            mix = nodes.new("ShaderNodeMixRGB")
+            mix.name = "World Color Multiply"
+            mix.blend_type = "MULTIPLY"
+            mix.inputs["Fac"].default_value = 1.0
+            links.new(env.outputs["Color"], mix.inputs["Color1"])
+            mix.inputs["Color2"].default_value = rgba
+            links.new(mix.outputs["Color"], background.inputs["Color"])
+        else:
+            links.new(env.outputs["Color"], background.inputs["Color"])
+    else:
+        background.inputs["Color"].default_value = rgba
+    _store_tool_nodes(world, tool_key)
+    response: dict[str, Any] = {
+        "world": world.name,
+        "strength": background.inputs["Strength"].default_value,
+        "hdri_path": hdri_path,
+        "image": image.name if image is not None else None,
+        "color": list(rgba) if rgba is not None else None,
+        "warnings": warnings,
+        "removed_user_nodes": user_nodes,
+        "nodes": [node.name for node in nodes],
+    }
+    return response
+
+
+def _create_camera_tool(params: dict[str, Any]) -> dict[str, Any]:
+    name_raw = params.get("name")
+    if name_raw is not None and (not isinstance(name_raw, str) or not name_raw.strip()):
+        raise CommandError("InvalidParams", "name must be non-empty when provided.", 400)
+    type_raw = params.get("camera_type") or params.get("type") or "PERSP"
+    if not isinstance(type_raw, str):
+        raise CommandError("InvalidParams", "camera_type must be a string.", 400)
+    camera_type = type_raw.upper()
+    if camera_type not in {"PERSP", "ORTHO", "PANO"}:
+        raise CommandError(
+            "InvalidParams",
+            f"camera_type must be PERSP, ORTHO, or PANO; got '{type_raw}'.",
+            400,
+        )
+    location = _parse_vector3(params.get("location", (0.0, -5.0, 3.0)), "location")
+    rotation = _parse_vector3(params.get("rotation", (1.109319, 0.0, 0.0)), "rotation")
+    focal_raw = params.get("focal_length")
+    ortho_raw = params.get("ortho_scale")
+    focal = (
+        _require_number(focal_raw, "focal_length", positive=True)
+        if focal_raw is not None
+        else None
+    )
+    ortho = (
+        _require_number(ortho_raw, "ortho_scale", positive=True)
+        if ortho_raw is not None
+        else None
+    )
+    existing = bpy.data.objects.get(name_raw) if name_raw is not None else None
+    if existing is not None:
+        if existing.type != "CAMERA":
+            raise CommandError(
+                "InvalidObjectType",
+                f"Object '{name_raw}' exists and is not a CAMERA.",
+                409,
+            )
+        camera = existing
+        reused = True
+    else:
+        object_name = name_raw or "Camera"
+        if name_raw is None:
+            existing_default = bpy.data.objects.get(object_name)
+            if existing_default is not None and existing_default.type == "CAMERA":
+                camera = existing_default
+                reused = True
+            else:
+                object_name = "Camera"
+                index = 1
+                while bpy.data.objects.get(object_name) is not None:
+                    object_name = f"Camera.{index:03d}"
+                    index += 1
+                reused = False
+                data = bpy.data.cameras.new(object_name)
+                camera = bpy.data.objects.new(object_name, data)
+                bpy.context.scene.collection.objects.link(camera)
+        else:
+            data = bpy.data.cameras.new(name_raw)
+            camera = bpy.data.objects.new(name_raw, data)
+            bpy.context.scene.collection.objects.link(camera)
+            reused = False
+    camera.data.type = camera_type
+    if focal is not None:
+        camera.data.lens = focal
+    if ortho is not None:
+        camera.data.ortho_scale = ortho
+    camera.location = location
+    camera.rotation_mode = "XYZ"
+    camera.rotation_euler = rotation
+    result = _object_summary(camera)
+    result.update(
+        {
+            "camera_type": camera.data.type,
+            "focal_length": camera.data.lens,
+            "ortho_scale": camera.data.ortho_scale,
+            "reused": reused,
+        }
+    )
+    return result
+
+
+def _camera_set_active_tool(params: dict[str, Any]) -> dict[str, Any]:
+    name = params.get("camera_name") or params.get("name")
+    camera = _camera_object(name)
+    scene = bpy.context.scene
+    previous = scene.camera.name if scene.camera else None
+    scene.camera = camera
+    return {
+        "active_camera": camera.name,
+        "previous_camera": previous,
+        "changed": previous != camera.name,
+    }
+
+
+def _camera_set_property_tool(params: dict[str, Any]) -> dict[str, Any]:
+    camera = _camera_object(params.get("name"))
+    property_name = params.get("property_name") or params.get("property")
+    if not isinstance(property_name, str) or not property_name.strip():
+        raise CommandError("InvalidParams", "property_name must be non-empty.", 400)
+    if "value" not in params:
+        raise CommandError("InvalidParams", "value is required.", 400)
+    info, _ = _set_nested_struct_property(
+        camera.data, "Camera", property_name, params.get("value")
+    )
+    return {
+        "name": camera.name,
+        "property_name": property_name,
+        "property": property_name,
+        "old_value": info["old_value"],
+        "value": info["value"],
+    }
+
+
+def _camera_point_at_tool(params: dict[str, Any]) -> dict[str, Any]:
+    camera = _camera_object(params.get("name"))
+    target_object = params.get("target_object")
+    target_location = params.get("target_location")
+    if (target_object is None) == (target_location is None):
+        raise CommandError(
+            "InvalidParams", "Provide exactly one of target_object or target_location.", 400
+        )
+    track_map = {
+        "TRACK_NEGATIVE_Z": "-Z",
+        "TRACK_Z": "Z",
+        "TRACK_X": "X",
+        "TRACK_Y": "Y",
+        "TRACK_NEGATIVE_X": "-X",
+        "TRACK_NEGATIVE_Y": "-Y",
+    }
+    up_map = {"UP_X": "X", "UP_Y": "Y", "UP_Z": "Z"}
+    track_key = str(params.get("track_axis", "TRACK_NEGATIVE_Z")).upper()
+    up_key = str(params.get("up_axis", "UP_Y")).upper()
+    if track_key not in track_map:
+        raise CommandError(
+            "InvalidParams",
+            f"Unsupported track_axis '{track_key}'; valid options: {sorted(track_map)}.",
+            400,
+        )
+    if up_key not in up_map:
+        raise CommandError(
+            "InvalidParams",
+            f"Unsupported up_axis '{up_key}'; valid options: {sorted(up_map)}.",
+            400,
+        )
+    if target_object is not None:
+        target = _object(target_object)
+        bpy.context.view_layer.update()
+        target_world = target.matrix_world.translation.copy()
+    else:
+        target_world = Vector(_parse_vector3(target_location, "target_location"))
+    bpy.context.view_layer.update()
+    camera_world = camera.matrix_world.copy()
+    camera_world_pos = camera_world.translation.copy()
+    direction = target_world - camera_world_pos
+    if direction.length <= 1e-8:
+        raise CommandError(
+            "InvalidParams",
+            "Target is at the same position as the camera; cannot aim camera.",
+            400,
+        )
+    from mathutils import Matrix
+
+    direction_normalized = direction.normalized()
+    rotation = direction_normalized.to_track_quat(track_map[track_key], up_map[up_key])
+    desired_world = Matrix.Translation(camera_world_pos) @ rotation.to_matrix().to_4x4()
+    camera.matrix_world = desired_world
+    bpy.context.view_layer.update()
+    actual_forward = (
+        camera.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))
+    ).normalized()
+    return {
+        "name": camera.name,
+        "target_location": list(target_world),
+        "direction": list(direction_normalized),
+        "track_axis": track_key,
+        "up_axis": up_key,
+        "world_position": list(camera.matrix_world.translation),
+        "actual_forward": list(actual_forward),
+    }
+
+
+def _camera_from_view_tool(params: dict[str, Any]) -> dict[str, Any]:
+    if bpy.app.background:
+        raise CommandError(
+            "No3DView",
+            "camera_from_view requires an interactive 3D viewport; it is not available "
+            "in --background mode. Use create_camera and point_camera_at instead.",
+            400,
+        )
+    camera = _camera_object(params.get("name"))
+    screen = getattr(bpy.context, "screen", None)
+    if screen is None:
+        raise CommandError(
+            "No3DView", "No active 3D viewport found to copy a camera view from.", 400
+        )
+    for area in screen.areas:
+        if area.type != "VIEW_3D":
+            continue
+        for space in area.spaces:
+            if space.type != "VIEW_3D":
+                continue
+            view_matrix = space.region_3d.view_matrix
+            world = view_matrix.inverted()
+            camera.location = world.to_translation()
+            camera.rotation_euler = world.to_euler()
+            return {
+                "name": camera.name,
+                "status": "matched_viewport",
+                "location": list(camera.location),
+                "rotation": list(camera.rotation_euler),
+            }
+    raise CommandError(
+        "No3DView", "No 3D viewport found to copy the camera view from.", 400
+    )
+
+
+def _constraint_valid_options(constraint_class: Any) -> list[str]:
+    return sorted(
+        prop.identifier
+        for prop in constraint_class.bl_rna.properties
+        if prop.identifier != "rna_type"
+        and not prop.is_readonly
+        and prop.identifier not in {"target", "influence"}
+    )
+
+
+def _camera_add_constraint_tool(params: dict[str, Any]) -> dict[str, Any]:
+    camera = _camera_object(params.get("name"))
+    ctype_raw = params.get("constraint_type")
+    if not isinstance(ctype_raw, str) or ctype_raw.upper() not in _CONSTRAINT_CLASSES:
+        raise CommandError(
+            "InvalidParams",
+            f"constraint_type must be one of {sorted(_CONSTRAINT_CLASSES)}.",
+            400,
+        )
+    ctype = ctype_raw.upper()
+    target_name = params.get("target_name")
+    if not isinstance(target_name, str) or not target_name.strip():
+        raise CommandError("InvalidParams", "target_name must be non-empty.", 400)
+    target = _object(target_name)
+    influence = _require_number(
+        params.get("influence", 1.0), "influence", minimum=0.0, maximum=1.0
+    )
+    options = params.get("options", {})
+    if not isinstance(options, dict):
+        raise CommandError("InvalidParams", "options must be an object/dict.", 400)
+    constraint_class = getattr(bpy.types, _CONSTRAINT_CLASSES[ctype])
+    props = constraint_class.bl_rna.properties
+    valid_options = _constraint_valid_options(constraint_class)
+    converted_options: dict[str, Any] = {}
+    for key, value in options.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or not key.isidentifier()
+            or key.startswith("_")
+            or "__" in key
+        ):
+            raise CommandError(
+                "InvalidParams",
+                f"Invalid constraint option name {key!r}; valid options: {valid_options}.",
+                400,
+            )
+        if key in {"target", "influence"}:
+            raise CommandError(
+                "InvalidParams",
+                f"Option '{key}' is reserved; use target_name/influence parameters.",
+                400,
+            )
+        prop = props.get(key)
+        if prop is None or prop.is_readonly:
+            raise CommandError(
+                "InvalidParams",
+                f"Invalid constraint option '{key}'; valid options: {valid_options}.",
+                400,
+            )
+        converted_options[key] = _validate_rna_value(
+            prop, value, f"Constraint {ctype}", key
+        )
+    existing = next(
+        (
+            constraint
+            for constraint in camera.constraints
+            if constraint.type == ctype and getattr(constraint, "target", None) == target
+        ),
+        None,
+    )
+    created = existing is None
+    constraint = existing or camera.constraints.new(ctype)
+    old_target = getattr(constraint, "target", None) if not created else None
+    old_influence = constraint.influence if not created else None
+    old_options = (
+        {key: getattr(constraint, key) for key in converted_options}
+        if not created
+        else {}
+    )
+    try:
+        constraint.target = target
+        constraint.influence = influence
+        for key, value in converted_options.items():
+            setattr(constraint, key, value)
+    except Exception as exc:
+        if created:
+            with contextlib.suppress(Exception):
+                camera.constraints.remove(constraint)
+        else:
+            with contextlib.suppress(Exception):
+                constraint.target = old_target
+                constraint.influence = old_influence
+                for key, value in old_options.items():
+                    setattr(constraint, key, value)
+        raise CommandError(
+            "InvalidParams",
+            f"Could not configure {ctype} constraint on '{camera.name}': {exc}",
+            400,
+        ) from exc
+    return {
+        "name": camera.name,
+        "constraint_name": constraint.name,
+        "constraint_type": ctype,
+        "target_name": target.name,
+        "influence": constraint.influence,
+        "options": {
+            key: _modifier_property_json(getattr(constraint, key))
+            for key in converted_options
+        },
+        "reused": not created,
+        "constraint_count": len(camera.constraints),
+    }
+
+
 def passthrough_scene(tool: str, params: dict[str, Any]) -> Any:
     """Handle scene, camera, light, modifier, animation, render, UV, geometry, and IO tools."""
     scene = bpy.context.scene
     if tool == "get_scene_info":
-        info = {
-            "name": scene.name,
-            "frame": scene.frame_current,
-            "frame_start": scene.frame_start,
-            "frame_end": scene.frame_end,
-            "render_engine": scene.render.engine,
-            "active_camera": scene.camera.name if scene.camera else None
-        }
-        if params.get("include_collections", True):
-            info["collections"] = [{"name": col.name, "objects": len(col.objects)} for col in bpy.data.collections]
-        if params.get("include_render_settings", True):
-            info["render_settings"] = {
-                "resolution_x": scene.render.resolution_x,
-                "resolution_y": scene.render.resolution_y,
-                "resolution_percentage": scene.render.resolution_percentage,
-                "filepath": scene.render.filepath,
-                "file_format": scene.render.image_settings.file_format,
-                "engine": scene.render.engine
-            }
-        return info
+        return _scene_get_info_tool(params)
     if tool == "set_scene_property":
+        if "value" not in params:
+            raise CommandError("InvalidParams", "value is required.", 400)
         path = params.get("property_path") or params.get("property")
-        if not path:
-            raise CommandError("InvalidParameters", "Property path is required.")
-        parts = path.split('.')
-        target = scene
-        for part in parts[:-1]:
-            target = getattr(target, part)
-        setattr(target, parts[-1], params["value"])
-        return {"property": path, "value": getattr(target, parts[-1])}
+        info, _ = _set_nested_struct_property(scene, "Scene", path, params.get("value"))
+        info["property_path"] = info["property"]
+        return info
     if tool == "set_unit_system":
-        scene.unit_settings.system = params["system"].upper()
-        scene.unit_settings.scale_length = params.get("scale", 1.0)
-        if params.get("length_unit"):
-            scene.unit_settings.length_unit = params["length_unit"].upper()
-        return {
-            "system": scene.unit_settings.system,
-            "scale": scene.unit_settings.scale_length,
-            "length_unit": getattr(scene.unit_settings, "length_unit", None)
-        }
+        return _scene_set_unit_tool(params)
     if tool == "set_frame":
-        if params.get("current") is not None:
-            scene.frame_set(params["current"])
-        if params.get("start") is not None:
-            scene.frame_start = params["start"]
-        if params.get("end") is not None:
-            scene.frame_end = params["end"]
-        return {"current": scene.frame_current, "start": scene.frame_start, "end": scene.frame_end}
+        return _scene_set_frame_tool(params)
     if tool == "set_frame_range":
-        scene.frame_start = params["start"]
-        scene.frame_end = params["end"]
-        if params.get("preview_start") is not None:
-            scene.frame_preview_start = params["preview_start"]
-        if params.get("preview_end") is not None:
-            scene.frame_preview_end = params["preview_end"]
-        return {
-            "start": scene.frame_start,
-            "end": scene.frame_end,
-            "preview_start": getattr(scene, "frame_preview_start", None),
-            "preview_end": getattr(scene, "frame_preview_end", None)
-        }
+        return _scene_set_frame_range_tool(params)
     if tool == "clear_scene":
-        keep = set(params.get("keep_types", []))
-        for obj in list(bpy.data.objects):
-            if obj.type not in keep:
-                bpy.data.objects.remove(obj, do_unlink=True)
-        if params.get("include_collections", False):
-            for col in list(bpy.data.collections):
-                if not col.objects:
-                    bpy.data.collections.remove(col)
-        return {"objects": len(bpy.data.objects), "collections": len(bpy.data.collections)}
+        return _scene_clear_tool(params)
     if tool == "list_collections":
-        result = []
-        include_objs = params.get("include_objects", True)
-        for col in bpy.data.collections:
-            cinfo = {"name": col.name}
-            if include_objs:
-                cinfo["objects"] = [obj.name for obj in col.objects]
-            result.append(cinfo)
-        return result
+        return _scene_list_collections_tool(params)
     if tool == "create_collection":
-        collection = bpy.data.collections.new(params["name"])
-        parent_name = params.get("parent")
-        if parent_name:
-            parent_col = bpy.data.collections.get(parent_name)
-            if parent_col:
-                parent_col.children.link(collection)
-            else:
-                raise CommandError("ParentCollectionNotFound", f"Parent collection '{parent_name}' does not exist.")
-        else:
-            scene.collection.children.link(collection)
-        return {"name": collection.name, "parent": parent_name}
+        return _scene_create_collection_tool(params)
     if tool == "move_to_collection":
-        collection = bpy.data.collections.get(params["collection_name"])
-        if not collection and params.get("create_if_missing", True):
-            collection = bpy.data.collections.new(params["collection_name"])
-            scene.collection.children.link(collection)
-        if not collection:
-            raise CommandError("CollectionNotFound", f"Collection '{params['collection_name']}' does not exist.")
-        for name in params["object_names"]:
-            obj = _object(name)
-            if obj.name not in collection.objects:
-                collection.objects.link(obj)
-            if params.get("unlink_from_others", True):
-                for c in list(obj.users_collection):
-                    if c != collection:
-                        c.objects.unlink(obj)
-        return {"collection_name": collection.name, "object_names": params["object_names"]}
+        return _scene_move_collection_tool(params)
     if tool == "set_world_color":
-        scene.world = scene.world or bpy.data.worlds.new("World")
-        scene.world.use_nodes = True
-        nodes = scene.world.node_tree.nodes
-        links = scene.world.node_tree.links
-        
-        if params.get("hdri_path"):
-            nodes.clear()
-            output = nodes.new("ShaderNodeOutputWorld")
-            bg = nodes.new("ShaderNodeBackground")
-            bg.inputs["Strength"].default_value = params.get("strength", 1.0)
-            
-            env = nodes.new("ShaderNodeTexEnvironment")
-            try:
-                env.image = bpy.data.images.load(params["hdri_path"])
-            except Exception as e:
-                raise CommandError("HDRILoadFailed", f"Failed to load HDRI file: {str(e)}")
-                
-            links.new(env.outputs["Color"], bg.inputs["Color"])
-            links.new(bg.outputs["Background"], output.inputs["Surface"])
-            return {"world": scene.world.name, "hdri_path": params["hdri_path"], "strength": params.get("strength", 1.0)}
-        else:
-            nodes.clear()
-            output = nodes.new("ShaderNodeOutputWorld")
-            bg = nodes.new("ShaderNodeBackground")
-            bg.inputs["Strength"].default_value = params.get("strength", 1.0)
-            if params.get("color"):
-                bg.inputs["Color"].default_value = _color(params["color"])
-            links.new(bg.outputs["Background"], output.inputs["Surface"])
-            return {"world": scene.world.name, "color": params.get("color"), "strength": params.get("strength", 1.0)}
+        return _scene_set_world_tool(params)
     raise CommandError("UnsupportedTool", f"Tool '{tool}' needs a specialized handler.", 501)
 
 
 
 def create_camera(params: dict[str, Any]) -> dict[str, Any]:
-    camera_type = str(params.get("camera_type") or params.get("type") or "PERSP").upper()
-    bpy.ops.object.camera_add(
-        location=_vec(params.get("location"), (0, -5, 3)),
-        rotation=_vec(params.get("rotation"), (math.radians(60), 0, 0)),
-    )
-    camera = bpy.context.object
-    camera.name = params.get("name") or camera.name
-    camera.data.type = camera_type
-    if params.get("focal_length") is not None:
-        camera.data.lens = float(params["focal_length"])
-    if params.get("ortho_scale") is not None:
-        camera.data.ortho_scale = float(params["ortho_scale"])
-    return _object_summary(camera)
+    return _create_camera_tool(params)
 
 
 def create_light(params: dict[str, Any]) -> dict[str, Any]:
@@ -4121,72 +5009,15 @@ def _apply_modifier_tool(params: dict[str, Any]) -> dict[str, Any]:
 
 def _generic_object_tool(tool: str, params: dict[str, Any]) -> Any:
     if tool == "set_active_camera" or tool == "set_render_camera":
-        scene = bpy.context.scene
-        name = params.get("camera_name") or params.get("name")
-        if not name:
-            raise CommandError("InvalidParameters", "Camera name is required.")
-        scene.camera = _object(name)
-        return {"active_camera": scene.camera.name}
+        return _camera_set_active_tool(params)
     if tool == "set_camera_property":
-        camera = _object(params["name"])
-        property_name = params.get("property_name") or params.get("property")
-        if not property_name:
-            raise CommandError("InvalidParameters", "Property name is required.", 400)
-        setattr(camera.data, property_name, params["value"])
-        return {
-            "name": camera.name,
-            "property": property_name,
-            "value": getattr(camera.data, property_name),
-        }
+        return _camera_set_property_tool(params)
     if tool == "point_camera_at":
-        camera = _object(params["name"])
-        bpy.context.view_layer.update()
-        if params.get("target_object"):
-            target = _object(params["target_object"]).matrix_world.translation.copy()
-        else:
-            target = Vector(params["target_location"])
-        direction = target - camera.location
-        track_map = {
-            "TRACK_NEGATIVE_Z": "-Z",
-            "TRACK_Z": "Z",
-            "TRACK_X": "X",
-            "TRACK_Y": "Y",
-            "TRACK_NEGATIVE_X": "-X",
-            "TRACK_NEGATIVE_Y": "-Y",
-        }
-        up_map = {"UP_X": "X", "UP_Y": "Y", "UP_Z": "Z"}
-        track_key = str(params.get("track_axis", "TRACK_NEGATIVE_Z")).upper()
-        up_key = str(params.get("up_axis", "UP_Y")).upper()
-        if track_key not in track_map:
-            raise CommandError("InvalidParams", f"Unsupported track_axis '{track_key}'.", 400)
-        if up_key not in up_map:
-            raise CommandError("InvalidParams", f"Unsupported up_axis '{up_key}'.", 400)
-        camera.rotation_euler = direction.to_track_quat(
-            track_map[track_key], up_map[up_key]
-        ).to_euler()
-        return _object_summary(camera)
+        return _camera_point_at_tool(params)
     if tool == "camera_from_view":
-        camera = _object(params["name"])
-        for area in bpy.context.screen.areas:
-            if area.type == 'VIEW_3D':
-                for space in area.spaces:
-                    if space.type == 'VIEW_3D':
-                        rv3d = space.region_3d
-                        camera.location = rv3d.view_matrix.inverted().to_translation()
-                        camera.rotation_euler = rv3d.view_matrix.inverted().to_euler()
-                        return {"name": camera.name, "status": "matched_viewport"}
-        raise CommandError("No3DView", "No 3D viewport found to copy view from.")
+        return _camera_from_view_tool(params)
     if tool == "add_camera_constraint":
-        camera = _object(params["name"])
-        constraint_type = params["constraint_type"]
-        target = _object(params["target_name"])
-        constraint = camera.constraints.new(constraint_type)
-        constraint.target = target
-        constraint.influence = params.get("influence", 1.0)
-        for k, v in params.get("options", {}).items():
-            if hasattr(constraint, k):
-                setattr(constraint, k, v)
-        return {"name": camera.name, "constraint_name": constraint.name, "constraint_type": constraint.type}
+        return _camera_add_constraint_tool(params)
     if tool == "list_lights":
         return [_object_summary(obj) for obj in bpy.data.objects if obj.type == "LIGHT"]
     if tool == "delete_light":
@@ -6390,273 +7221,20 @@ def add_support_loops(params: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _legacy_create_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a PBR material with optional texture nodes."""
-    material = bpy.data.materials.new(params["name"])
-    material.use_nodes = True
-    material.diffuse_color = _hex_or_rgba(params.get("base_color", "#ffffff"))
-    bsdf = material.node_tree.nodes.get("Principled BSDF")
-    if bsdf:
-        values = {
-            "Base Color": material.diffuse_color,
-            "Metallic": params.get("metallic", 0.0),
-            "Roughness": params.get("roughness", 0.5),
-            "Alpha": params.get("alpha", 1.0),
-            "Specular IOR Level": params.get("specular", 0.5),
-            "Specular": params.get("specular", 0.5),
-        }
-        for socket, value in values.items():
-            if socket in bsdf.inputs:
-                bsdf.inputs[socket].default_value = value
-    normal_strength = float(params.get("normal_strength", 1.0))
-    for channel, path in params.get("texture_paths", {}).items():
-        key = str(channel).strip().lower().replace(" ", "_").replace("-", "_")
-        try:
-            image = bpy.data.images.load(str(path), check_existing=True)
-        except Exception:
-            continue
-        tex = material.node_tree.nodes.new("ShaderNodeTexImage")
-        tex.name = f"{channel}_Texture"
-        tex.image = image
-        if key in {"normal", "normal_map", "normalmap"}:
-            image.colorspace_settings.name = "Non-Color"
-            normal_node = material.node_tree.nodes.new("ShaderNodeNormalMap")
-            normal_node.name = f"{channel}_NormalMap"
-            normal_node.inputs["Strength"].default_value = normal_strength
-            material.node_tree.links.new(tex.outputs["Color"], normal_node.inputs["Color"])
-            if bsdf and "Normal" in bsdf.inputs:
-                material.node_tree.links.new(
-                    normal_node.outputs["Normal"], bsdf.inputs["Normal"]
-                )
-        elif key in {"roughness", "roughness_map"}:
-            image.colorspace_settings.name = "Non-Color"
-            if bsdf and "Roughness" in bsdf.inputs:
-                material.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Roughness"])
-        elif key in {"metallic", "metallic_map", "metalness"}:
-            image.colorspace_settings.name = "Non-Color"
-            if bsdf and "Metallic" in bsdf.inputs:
-                material.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Metallic"])
-        elif key in {
-            "base_color",
-            "basecolor",
-            "albedo",
-            "diffuse",
-            "diffuse_map",
-            "color",
-        }:
-            if bsdf and "Base Color" in bsdf.inputs:
-                material.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
-    return {"name": material.name, "base_color": list(material.diffuse_color), "use_nodes": material.use_nodes}
 
 
-def _legacy_create_toon_material(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a toon material using shader-to-RGB style nodes when available."""
-    material = bpy.data.materials.new(params["name"])
-    material.diffuse_color = _hex_or_rgba(params["base_color"])
-    material.use_nodes = True
-    nodes = material.node_tree.nodes
-    bsdf = nodes.get("Principled BSDF")
-    if bsdf:
-        bsdf.inputs["Base Color"].default_value = material.diffuse_color
-        if "Roughness" in bsdf.inputs:
-            bsdf.inputs["Roughness"].default_value = params.get("roughness", 0.55)
-    material["mcp:material_style"] = "toon"
-    material["mcp:toon_levels"] = params.get("levels", 3)
-    if params.get("shadow_color"):
-        material["mcp:shadow_color"] = json.dumps(_hex_or_rgba(params["shadow_color"]))
-    return {"name": material.name, "style": "toon", "levels": params.get("levels", 3)}
 
 
-def _legacy_create_procedural_material(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a procedural noise-based material."""
-    base_color = _hex_or_rgba(params["base_color"])
-    secondary_raw = params.get("secondary_color")
-    if secondary_raw is None:
-        secondary_color = (
-            base_color[0] * 0.25,
-            base_color[1] * 0.25,
-            base_color[2] * 0.25,
-            1.0,
-        )
-    else:
-        secondary_color = _hex_or_rgba(secondary_raw)
-    material = bpy.data.materials.new(params["name"])
-    material.diffuse_color = base_color
-    material.use_nodes = True
-    nodes = material.node_tree.nodes
-    bsdf = nodes.get("Principled BSDF")
-    noise = nodes.new("ShaderNodeTexNoise")
-    noise.inputs["Scale"].default_value = params.get("scale", 18.0)
-    noise.inputs["Detail"].default_value = 8
-    color_ramp = nodes.new("ShaderNodeValToRGB")
-    color_ramp.color_ramp.elements[0].position = 0.25
-    color_ramp.color_ramp.elements[0].color = secondary_color
-    color_ramp.color_ramp.elements[1].color = base_color
-    material.node_tree.links.new(noise.outputs["Fac"], color_ramp.inputs["Fac"])
-    if bsdf:
-        material.node_tree.links.new(color_ramp.outputs["Color"], bsdf.inputs["Base Color"])
-        if "Roughness" in bsdf.inputs:
-            bsdf.inputs["Roughness"].default_value = 0.65
-    material["mcp:procedural_pattern"] = params.get("pattern", "noise")
-    return {"name": material.name, "pattern": params.get("pattern", "noise")}
 
 
-def _legacy_add_edge_wear(params: dict[str, Any]) -> dict[str, Any]:
-    """Store edge-wear settings and add a real edge-wear shader node setup."""
-    material = _material(params["material_name"])
-    amount = params.get("amount", 0.2)
-    color_val = params.get("color", "#d8d0b8")
-
-    material["mcp:edge_wear_amount"] = amount
-    material["mcp:edge_wear_color"] = json.dumps(_hex_or_rgba(color_val))
-
-    material.use_nodes = True
-    nt = material.node_tree
-    nodes = nt.nodes
-    links = nt.links
-
-    bsdf = nodes.get("Principled BSDF")
-    if not bsdf:
-        raise CommandError("ShaderNodeError", "Principled BSDF node not found in material.")
-
-    # Remove existing wear nodes to avoid accumulation
-    for node_name in ["MCP_Geometry", "MCP_ColorRamp", "MCP_Mix"]:
-        if node_name in nodes:
-            nodes.remove(nodes[node_name])
-
-    # Intercept existing link to Base Color
-    base_color_input = bsdf.inputs.get("Base Color")
-    existing_link = None
-    if base_color_input:
-        for link in nt.links:
-            if link.to_socket == base_color_input:
-                existing_link = link
-                break
-
-    # Create new nodes
-    geom = nodes.new("ShaderNodeNewGeometry")
-    geom.name = "MCP_Geometry"
-    geom.label = "Edge Wear Geometry"
-    geom.location = (-600, 300)
-
-    ramp = nodes.new("ShaderNodeValToRGB")
-    ramp.name = "MCP_ColorRamp"
-    ramp.label = "Edge Wear Contrast"
-    ramp.location = (-400, 300)
-
-    # Configure ColorRamp elements
-    ramp.color_ramp.elements[0].position = 0.5
-    ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
-
-    pos_1 = max(0.501, min(0.9, 0.5 + (1.0 - amount) * 0.1))
-    ramp.color_ramp.elements[1].position = pos_1
-    ramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
-
-    mix = nodes.new("ShaderNodeMix")
-    mix.name = "MCP_Mix"
-    mix.label = "Edge Wear Mix"
-    mix.data_type = 'RGBA'
-    mix.location = (-150, 300)
-
-    mix.inputs["B"].default_value = _hex_or_rgba(color_val)
-
-    if existing_link:
-        source_socket = existing_link.from_socket
-        links.remove(existing_link)
-        links.new(source_socket, mix.inputs["A"])
-    else:
-        if base_color_input:
-            mix.inputs["A"].default_value = list(base_color_input.default_value)
-
-    # Connect nodes
-    links.new(geom.outputs["Pointiness"], ramp.inputs["Fac"])
-    links.new(ramp.outputs["Color"], mix.inputs["Factor"])
-    if base_color_input:
-        links.new(mix.outputs["Result"], base_color_input)
-
-    return {"material_name": material.name, "edge_wear_amount": amount, "edge_wear_color": color_val}
 
 
-def _legacy_assign_material_by_name(params: dict[str, Any]) -> dict[str, Any]:
-    """Assign one material to multiple objects."""
-    material = _material(params["material_name"])
-    updated = []
-    for name in params["objects"]:
-        obj = _object(name)
-        if hasattr(obj.data, "materials"):
-            obj.data.materials.clear()
-            obj.data.materials.append(material)
-            updated.append(obj.name)
-    return {"material_name": material.name, "objects": updated}
 
 
-def _legacy_create_decal(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a simple decal plane or text object."""
-    material = bpy.data.materials.new(f"{params['name']}_Material")
-    material.diffuse_color = _hex_or_rgba(params.get("color", "#ffffff"))
-    if params.get("image_path"):
-        material.use_nodes = True
-        image = bpy.data.images.load(params["image_path"])
-        tex = material.node_tree.nodes.new("ShaderNodeTexImage")
-        tex.image = image
-        bsdf = material.node_tree.nodes.get("Principled BSDF")
-        if bsdf:
-            material.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
-    if params.get("text"):
-        curve = bpy.data.curves.new(params["name"], "FONT")
-        curve.body = params["text"]
-        curve.align_x = "CENTER"
-        curve.align_y = "CENTER"
-        obj = bpy.data.objects.new(params["name"], curve)
-        bpy.context.collection.objects.link(obj)
-        obj.location = params.get("location", (0, 0, 0))
-        obj.scale = (params.get("size", (1.0, 0.35))[0], params.get("size", (1.0, 0.35))[1], 1)
-    else:
-        bpy.ops.mesh.primitive_plane_add(size=1, location=params.get("location", (0, 0, 0)))
-        obj = bpy.context.object
-        obj.name = params["name"]
-        size = params.get("size", (1.0, 0.35))
-        obj.dimensions = (size[0], size[1], 0)
-        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
-    obj.data.materials.append(material)
-    if params.get("target_object"):
-        _parent_keep_world_transform(obj, _object(params["target_object"]))
-    obj["mcp:role"] = "decal"
-    return _object_summary(obj)
 
 
-def _legacy_add_outline_modifier(params: dict[str, Any]) -> dict[str, Any]:
-    """Add an outline material and solidify modifier."""
-    outline_material = bpy.data.materials.get("MCP_Outline_Material") or bpy.data.materials.new("MCP_Outline_Material")
-    outline_material.diffuse_color = _hex_or_rgba(params.get("edge_color", "#000000"))
-    updated = []
-    for name in params["objects"]:
-        obj = _object(name)
-        if hasattr(obj.data, "materials") and outline_material.name not in [slot.material.name for slot in obj.material_slots if slot.material]:
-            obj.data.materials.append(outline_material)
-        modifier = obj.modifiers.new("MCP_Toon_Outline", "SOLIDIFY")
-        modifier.thickness = params.get("thickness", 0.025)
-        modifier.use_flip_normals = True
-        updated.append({"name": obj.name, "modifier": modifier.name})
-    return {"objects": updated, "material": outline_material.name}
 
 
-def _legacy_apply_material_variation(params: dict[str, Any]) -> dict[str, Any]:
-    """Duplicate a source material and assign variations."""
-    source = _material(params["source_material"])
-    updated = []
-    for index, name in enumerate(params["objects"], 1):
-        obj = _object(name)
-        material = source.copy()
-        material.name = f"{params.get('variation_prefix', 'Var')}_{index:03d}_{source.name}"
-        if material.diffuse_color:
-            color = list(material.diffuse_color)
-            color[0] = min(1.0, max(0.0, color[0] + params.get("hue_shift", 0.0)))
-            material.diffuse_color = color
-        obj.data.materials.clear()
-        obj.data.materials.append(material)
-        updated.append({"object": obj.name, "material": material.name})
-    return {"objects": updated}
 
 
 def _begin_material_rebuild(
@@ -7985,211 +8563,14 @@ def set_color_management(params: dict[str, Any]) -> dict[str, Any]:
     return {"view_transform": vs.view_transform, "exposure": vs.exposure, "gamma": vs.gamma}
 
 
-@_restore_mode_after_call
-def _legacy_unwrap_uv(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    bpy.context.view_layer.objects.active = obj
-    bpy.ops.object.mode_set(mode="OBJECT")
-    if params.get("uv_map"):
-        uv_map = obj.data.uv_layers.get(params["uv_map"]) or obj.data.uv_layers.new(name=params["uv_map"])
-        obj.data.uv_layers.active = uv_map
-    bpy.ops.object.mode_set(mode="EDIT")
-    if not params.get("selected_only", False):
-        bpy.ops.mesh.select_all(action="SELECT")
-    
-    method = params.get("method", "SMART").upper()
-    if method == "SMART":
-        bpy.ops.uv.smart_project(
-            angle_limit=math.radians(params.get("angle_limit", 66.0)),
-            island_margin=params.get("island_margin", 0.03),
-            area_weight=params.get("area_weight", 0.0),
-            correct_aspect=params.get("correct_aspect", True)
-        )
-    elif method == "CUBE":
-        bpy.ops.uv.cube_project(cube_size=1.0)
-    elif method == "CYLINDER":
-        bpy.ops.uv.cylinder_project()
-    elif method == "SPHERE":
-        bpy.ops.uv.sphere_project()
-    else:
-        bpy.ops.uv.unwrap(method=method, margin=params.get("island_margin", 0.03))
-        
-    bpy.ops.object.mode_set(mode="OBJECT")
-    return {"object_name": obj.name, "uv_map": obj.data.uv_layers.active.name, "method": method}
 
 
-@_restore_mode_after_call
-def _legacy_pack_uvs(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    bpy.context.view_layer.objects.active = obj
-    if params.get("uv_map"):
-        uv_map = obj.data.uv_layers.get(params["uv_map"])
-        if uv_map:
-            obj.data.uv_layers.active = uv_map
-    bpy.ops.object.mode_set(mode="EDIT")
-    bpy.ops.mesh.select_all(action="SELECT")
-    try:
-        bpy.ops.uv.pack_islands(
-            margin=params.get("margin", 0.03),
-            rotate=params.get("rotate", True),
-            scale_to_fit=params.get("scale", True)
-        )
-    except Exception:
-        bpy.ops.uv.pack_islands(margin=params.get("margin", 0.03))
-    bpy.ops.object.mode_set(mode="OBJECT")
-    return {"object_name": obj.name, "packed": True}
 
 
-@_restore_mode_after_call
-def _legacy_scale_uvs(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    bpy.context.view_layer.objects.active = obj
-    if params.get("uv_map"):
-        uv_map = obj.data.uv_layers.get(params["uv_map"])
-        if uv_map:
-            obj.data.uv_layers.active = uv_map
-    bpy.ops.object.mode_set(mode="OBJECT")
-    scale = params["scale"]
-    pivot = params.get("pivot", (0.5, 0.5))
-    uv_layer = obj.data.uv_layers.active.data
-    for loop in obj.data.loops:
-        uv = uv_layer[loop.index].uv
-        uv[0] = pivot[0] + (uv[0] - pivot[0]) * scale[0]
-        uv[1] = pivot[1] + (uv[1] - pivot[1]) * scale[1]
-    obj.data.update()
-    return {"object_name": obj.name, "scaled": True, "scale": scale}
 
 
-@_restore_mode_after_call
-def _legacy_select_uv_island(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    uv_map_name = params.get("uv_map")
-    if uv_map_name:
-        uv_data = obj.data.uv_layers.get(str(uv_map_name))
-        if uv_data is None:
-            raise CommandError("UVMapNotFound", f"UV map '{uv_map_name}' does not exist.", 404)
-        obj.data.uv_layers.active = uv_data
-    active_uv_name = obj.data.uv_layers.active.name if obj.data.uv_layers.active else None
-    bpy.context.view_layer.objects.active = obj
-    bpy.ops.object.mode_set(mode="EDIT")
-    try:
-        bm = bmesh.from_edit_mesh(obj.data)
-        bm.faces.ensure_lookup_table()
-        layer_name = str(uv_map_name) if uv_map_name else active_uv_name
-        uv_layer = bm.loops.layers.uv.get(layer_name) if layer_name else None
-        if uv_layer is None:
-            raise CommandError("UVMapNotFound", "No UV map is available on the mesh.", 404)
-        face_count = len(bm.faces)
-        parents = list(range(face_count))
-
-        def find(index: int) -> int:
-            while parents[index] != index:
-                parents[index] = parents[parents[index]]
-                index = parents[index]
-            return index
-
-        def union(first: int, second: int) -> None:
-            root_a = find(first)
-            root_b = find(second)
-            if root_a != root_b:
-                parents[root_b] = root_a
-
-        edge_owner: dict[Any, int] = {}
-        for face in bm.faces:
-            for loop in face.loops:
-                next_loop = loop.link_loop_next
-                uv_a = loop[uv_layer].uv
-                uv_b = next_loop[uv_layer].uv
-                point_a = (loop.vert.index, round(uv_a.x, 6), round(uv_a.y, 6))
-                point_b = (
-                    next_loop.vert.index,
-                    round(uv_b.x, 6),
-                    round(uv_b.y, 6),
-                )
-                key = (point_a, point_b) if point_a <= point_b else (point_b, point_a)
-                if key in edge_owner:
-                    union(face.index, edge_owner[key])
-                else:
-                    edge_owner[key] = face.index
-        groups: dict[int, list[int]] = {}
-        for face in bm.faces:
-            groups.setdefault(find(face.index), []).append(face.index)
-        islands = sorted(
-            (sorted(indices) for indices in groups.values()), key=lambda item: item[0]
-        )
-        face_index = params.get("face_index")
-        island_index = params.get("island_index")
-        if island_index is not None:
-            if not 0 <= island_index < len(islands):
-                raise CommandError(
-                    "InvalidParams",
-                    f"UV island index {island_index} is out of range (0-{len(islands) - 1}).",
-                    400,
-                )
-            target_faces = islands[island_index]
-        elif face_index is not None:
-            if not 0 <= face_index < face_count:
-                raise CommandError(
-                    "InvalidParams",
-                    f"Face index {face_index} is out of range (0-{face_count - 1}).",
-                    400,
-                )
-            target_faces = next(
-                indices for indices in islands if face_index in indices
-            )
-        else:
-            raise CommandError(
-                "InvalidParams", "Provide face_index or island_index.", 400
-            )
-        if not params.get("extend", False):
-            for vert in bm.verts:
-                vert.select = False
-            for edge in bm.edges:
-                edge.select = False
-            for face in bm.faces:
-                face.select = False
-        for index in target_faces:
-            face = bm.faces[index]
-            face.select = True
-            for vertex in face.verts:
-                vertex.select = True
-            for edge in face.edges:
-                edge.select = True
-        bmesh.update_edit_mesh(obj.data)
-    finally:
-        current = bpy.context.object
-        if current is not None and current.mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
-    return {
-        "object_name": obj.name,
-        "selected": True,
-        "uv_map": obj.data.uv_layers.active.name if obj.data.uv_layers.active else layer_name,
-        "face_index": face_index,
-        "island_index": island_index,
-        "selected_faces": target_faces,
-        "islands": len(islands),
-    }
 
 
-@_restore_mode_after_call
-def _legacy_export_uv_layout(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    bpy.context.view_layer.objects.active = obj
-    bpy.ops.object.mode_set(mode="EDIT")
-    try:
-        bpy.ops.mesh.select_all(action="SELECT")
-        bpy.ops.uv.export_layout(
-            filepath=params["output_path"],
-            size=params.get("size", (2048, 2048)),
-            opacity=params.get("opacity", 0.25),
-            mode=params.get("mode", "PNG").upper(),
-            modified=params.get("modified", False),
-        )
-    finally:
-        current = bpy.context.object
-        if current is not None and current.mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
-    return {"object_name": obj.name, "filepath": params["output_path"]}
 
 
 def _uv_require_mesh(

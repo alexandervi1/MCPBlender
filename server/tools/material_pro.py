@@ -267,9 +267,12 @@ _SPECS: list[tuple[str, str, type[BaseModel]]] = [
     (
         "create_procedural_material",
         "Create or update a procedural material whose pattern (noise, marble, brushed_metal, "
-        "concrete, plastic) builds a distinct node tree using Mapping scale (unitless meters per "
-        "unit), a pattern texture, ColorRamp between secondary_color and base_color, and a Bump "
-        "node whose strength is set by strength; sRGB hex converts to linear RGB. Use "
+        "concrete, plastic) builds a distinct tree: noise is isotropic Noise Texture detail 8 "
+        "roughness 0.65; marble is diagonal Wave BANDS distortion 4; brushed_metal is "
+        "anisotropic stretched Noise mapping (metallic 0.85, roughness 0.3); concrete is Voronoi "
+        "F1 roughness 0.85; plastic is Layer Weight Fresnel blend 0.35 roughness 0.2. scale sets "
+        "Mapping feature size (meters per unit), strength sets Bump strength, base_color and "
+        "secondary_color drive ColorRamp (sRGB hex converts to linear RGB). Use "
         "create_pbr_material for image-map PBR materials instead.",
         ProceduralMaterialParams,
     ),
