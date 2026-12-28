@@ -15599,6 +15599,2086 @@ def case_l9f7_export_camera_only_allowed() -> None:
         raise AssertionError(" | ".join(failures))
 
 
+def l10_make_armature(
+    name: str,
+    bones: list[
+        tuple[str, tuple[float, float, float], tuple[float, float, float], str | None]
+    ],
+) -> Any:
+    """Create a simple armature directly for isolated animation tests."""
+    arm_data = bpy.data.armatures.new(f"{name}_Data")
+    arm_obj = bpy.data.objects.new(name, arm_data)
+    bpy.context.scene.collection.objects.link(arm_obj)
+    previous_selected = list(bpy.context.selected_objects)
+    previous_active = bpy.context.view_layer.objects.active
+    bpy.ops.object.select_all(action="DESELECT")
+    arm_obj.select_set(True)
+    bpy.context.view_layer.objects.active = arm_obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    edit_bones: dict[str, Any] = {}
+    for bone_name, head, tail, parent_name in bones:
+        edit_bone = arm_data.edit_bones.new(bone_name)
+        edit_bone.head = head
+        edit_bone.tail = tail
+        if parent_name is not None:
+            edit_bone.parent = edit_bones[parent_name]
+        edit_bones[bone_name] = edit_bone
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for obj in list(bpy.context.selected_objects):
+        obj.select_set(False)
+    for obj in previous_selected:
+        obj.select_set(True)
+    bpy.context.view_layer.objects.active = previous_active
+    return arm_obj
+
+
+def l10_eval_vertices(obj: Any) -> list[tuple[float, float, float]]:
+    """Return evaluated world-space mesh vertices."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    try:
+        matrix = evaluated.matrix_world.copy()
+        return [tuple(matrix @ vertex.co) for vertex in mesh.vertices]
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def l10_max_vertex_delta(
+    left: list[tuple[float, float, float]], right: list[tuple[float, float, float]]
+) -> float:
+    """Return the largest per-axis difference between vertex positions."""
+    return max(
+        abs(a - b)
+        for lv, rv in zip(left, right, strict=True)
+        for a, b in zip(lv, rv, strict=True)
+    )
+
+
+def l10_fcurves(obj: Any, data_path: str, index: int | None = None) -> list[Any]:
+    """Return matching fcurves for an object using test-visible helpers."""
+    result = []
+    for fc in handlers._get_fcurves(obj):
+        if fc.data_path != data_path:
+            continue
+        if index is not None and fc.array_index != index:
+            continue
+        result.append(fc)
+    return result
+
+
+def l10_make_poly_path(name: str, duration: int) -> Any:
+    """Create a straight curve path from x=0 to x=10 with path_duration."""
+    curve_data = bpy.data.curves.new(f"{name}_Data", "CURVE")
+    curve_data.dimensions = "3D"
+    curve_data.use_path = True
+    curve_data.path_duration = duration
+    spline = curve_data.splines.new("POLY")
+    spline.points.add(1)
+    spline.points[0].co = (0.0, 0.0, 0.0, 1.0)
+    spline.points[1].co = (10.0, 0.0, 0.0, 1.0)
+    curve_obj = bpy.data.objects.new(name, curve_data)
+    bpy.context.scene.collection.objects.link(curve_obj)
+    return curve_obj
+
+
+def case_l10_insert_keyframe_values() -> None:
+    """insert_keyframe applies values for one/all channels, custom/bone paths and errors."""
+    fresh_scene()
+    cube = create_cube("InsertCube")
+    scene = bpy.context.scene
+    scene.frame_set(4)
+    old_active = bpy.context.view_layer.objects.active
+    old_selected = list(bpy.context.selected_objects)
+    assert_ok(
+        call("insert_keyframe", {
+            "object_name": "InsertCube", "data_path": "location", "frame": 1,
+            "index": 0, "value": 2.5,
+        }),
+        "insert single channel",
+    )
+    scene.frame_set(1)
+    if abs(cube.location.x - 2.5) > 1e-4:
+        raise AssertionError(f"single index value not applied: {cube.location.x}")
+    assert_ok(
+        call("insert_keyframe", {
+            "object_name": "InsertCube", "data_path": "location", "frame": 10,
+            "value": [3.0, 4.0, 5.0],
+        }),
+        "insert all channels",
+    )
+    scene.frame_set(10)
+    if not near(list(cube.location), [3.0, 4.0, 5.0], 1e-4):
+        raise AssertionError(f"all-channel value not applied: {list(cube.location)}")
+    assert_ok(
+        call("insert_keyframe", {
+            "object_name": "InsertCube", "data_path": "location", "frame": 10,
+            "value": [3.5, 4.5, 5.5],
+        }),
+        "insert all channels repeat",
+    )
+    for index in range(3):
+        curves = l10_fcurves(cube, "location", index)
+        frame_keys = [
+            kp for fc in curves for kp in fc.keyframe_points if abs(kp.co.x - 10.0) < 1e-4
+        ]
+        if len(frame_keys) != 1:
+            raise AssertionError(f"repeat accumulated keyframes on index {index}: {frame_keys}")
+    cube["custom_value"] = 0.0
+    assert_ok(
+        call("insert_keyframe", {
+            "object_name": "InsertCube", "data_path": '["custom_value"]', "frame": 3,
+            "value": 7.25,
+        }),
+        "insert custom property",
+    )
+    scene.frame_set(3)
+    if abs(cube["custom_value"] - 7.25) > 1e-4:
+        raise AssertionError(f"custom property value not applied: {cube['custom_value']}")
+    arm = l10_make_armature("InsertArm", [("Leg.L", (0, 0, 0), (0, 0, 1), None)])
+    assert_ok(
+        call("insert_keyframe", {
+            "object_name": "InsertArm", "data_path": 'pose.bones["Leg.L"].rotation_euler',
+            "frame": 5, "index": 0, "value": 0.5,
+        }),
+        "insert bone channel",
+    )
+    scene.frame_set(5)
+    if abs(arm.pose.bones["Leg.L"].rotation_euler.x - 0.5) > 1e-4:
+        raise AssertionError("bone channel value not applied")
+    before_curves = len(l10_fcurves(cube, "does_not_exist"))
+    err = assert_error(
+        call("insert_keyframe", {
+            "object_name": "InsertCube", "data_path": "does_not_exist", "frame": 2, "value": 1.0,
+        }),
+        "InvalidParams",
+        "insert missing path",
+    )
+    if "path" not in str(err.get("message", "")).lower() and "does_not_exist" not in str(err):
+        raise AssertionError(f"missing path error unclear: {err}")
+    if len(l10_fcurves(cube, "does_not_exist")) != before_curves:
+        raise AssertionError("missing path created fcurve")
+    assert_error(
+        call("insert_keyframe", {
+            "object_name": "InsertCube", "data_path": "location", "frame": 2,
+            "index": 5, "value": 1.0,
+        }),
+        "InvalidParams",
+        "insert invalid index",
+    )
+    if scene.frame_current != 5:
+        raise AssertionError("insert_keyframe did not restore current frame")
+    if bpy.context.view_layer.objects.active != old_active or (
+        list(bpy.context.selected_objects) != old_selected
+    ):
+        raise AssertionError("insert_keyframe changed selection/active object")
+
+
+def case_l10_delete_keyframe_errors() -> None:
+    """delete_keyframe removes only requested keys and reports missing/empty cases."""
+    fresh_scene()
+    cube = create_cube("DeleteCube")
+    cube.keyframe_insert(data_path="location", index=0, frame=1)
+    cube.keyframe_insert(data_path="location", index=0, frame=10)
+    cube.keyframe_insert(data_path="location", index=1, frame=1)
+    cube.keyframe_insert(data_path="scale", index=0, frame=1)
+    cube.keyframe_insert(data_path="scale", index=0, frame=10)
+    action = cube.animation_data.action
+    res = assert_ok(
+        call("delete_keyframe", {
+            "object_name": "DeleteCube", "data_path": "location", "frame": 1, "index": 0,
+        }),
+        "delete single key",
+    )
+    if not res.get("deleted_keyframes") and not res.get("deleted"):
+        errors = res.get("deleted_count")
+        if errors != 1:
+            raise AssertionError(f"delete response missing count: {res}")
+    x_curves = l10_fcurves(cube, "location", 0)
+    if x_curves and len(x_curves[0].keyframe_points) != 1:
+        raise AssertionError(f"delete did not remove only one key: {res}")
+    if x_curves and abs(x_curves[0].keyframe_points[0].co.x - 10.0) > 1e-4:
+        raise AssertionError("delete removed wrong location x key")
+    for path, index in (("location", 1), ("scale", 0)):
+        curves = l10_fcurves(cube, path, index)
+        if not curves:
+            raise AssertionError(f"delete removed unrelated channel {path}[{index}]")
+    for params in (
+        {"object_name": "DeleteCube", "data_path": "location", "frame": 2, "index": 0},
+        {"object_name": "DeleteCube", "data_path": "location", "frame": 1, "index": 2},
+        {"object_name": "DeleteCube", "data_path": "missing_path", "frame": 1},
+    ):
+        err = assert_error(call("delete_keyframe", params), "InvalidParams", f"delete bad {params}")
+        if "key" not in str(err.get("message", "")).lower() and "channel" not in str(
+            err.get("message", "")
+        ).lower():
+            raise AssertionError(f"delete error unclear: {err}")
+    assert_ok(
+        call("delete_keyframe", {"object_name": "DeleteCube", "data_path": "location", "index": 1}),
+        "delete all location y keys",
+    )
+    if l10_fcurves(cube, "location", 1) and l10_fcurves(cube, "location", 1)[0].keyframe_points:
+        raise AssertionError("delete all path/index left keys")
+    assert_ok(
+        call("delete_keyframe", {"object_name": "DeleteCube", "data_path": "location",
+                                 "index": 0}),
+        "delete remaining location",
+    )
+    empty_result = assert_ok(
+        call("delete_keyframe", {"object_name": "DeleteCube", "data_path": "scale"}),
+        "delete scale",
+    )
+    if action.name not in bpy.data.actions:
+        raise AssertionError("delete_keyframe removed empty action")
+    if empty_result.get("action_removed") is True:
+        raise AssertionError("empty action reported removed")
+
+
+def case_l10_list_keyframes_slots() -> None:
+    """list_keyframes lists only requested object slot and is a pure query."""
+    fresh_scene()
+    cube_a = create_cube("SlotA")
+    cube_b = create_cube("SlotB")
+    cube_a.keyframe_insert(data_path="location", index=0, frame=1)
+    cube_a.keyframe_insert(data_path="location", index=0, frame=5)
+    action = cube_a.animation_data.action
+    slot_b = action.slots.new(id_type="OBJECT", name="SlotB")
+    cube_b.animation_data_create()
+    cube_b.animation_data.action = action
+    cube_b.animation_data.action_slot = slot_b
+    cube_b.keyframe_insert(data_path="scale", index=0, frame=2)
+    cube_b.keyframe_insert(data_path="scale", index=0, frame=6)
+    scene = bpy.context.scene
+    scene.frame_set(7)
+    cube_a.select_set(False)
+    cube_b.select_set(True)
+    bpy.context.view_layer.objects.active = cube_b
+    selected_before = list(bpy.context.selected_objects)
+    active_before = bpy.context.view_layer.objects.active
+    result_a = assert_ok(
+        call("list_keyframes", {"object_name": "SlotA", "include_values": True}),
+        "list SlotA",
+    )
+    paths_a = {fc["data_path"] for fc in result_a}
+    if paths_a != {"location"}:
+        raise AssertionError(f"SlotA list mixed slots: {paths_a}")
+    result_b = assert_ok(
+        call("list_keyframes", {"object_name": "SlotB", "include_values": False}),
+        "list SlotB",
+    )
+    paths_b = {fc["data_path"] for fc in result_b}
+    if paths_b != {"scale"}:
+        raise AssertionError(f"SlotB list mixed slots: {paths_b}")
+    if any("keyframes" in fc for fc in result_b) or not any("frames" in fc for fc in result_b):
+        raise AssertionError("include_values=False did not change output shape")
+    if scene.frame_current != 7 or bpy.context.view_layer.objects.active != active_before:
+        raise AssertionError("list_keyframes changed frame/active")
+    if list(bpy.context.selected_objects) != selected_before:
+        raise AssertionError("list_keyframes changed selection")
+
+
+def case_l10_set_interpolation_filters() -> None:
+    """set_interpolation filters by data_path/frame and errors when nothing matches."""
+    fresh_scene()
+    cube = create_cube("InterpCube")
+    for frame in (1, 10):
+        cube.location.x = float(frame)
+        cube.keyframe_insert(data_path="location", index=0, frame=frame)
+    for frame in (5, 10):
+        cube.rotation_euler.y = float(frame) * 0.1
+        cube.keyframe_insert(data_path="rotation_euler", index=1, frame=frame)
+    res = assert_ok(
+        call("set_interpolation", {
+            "object_name": "InterpCube", "interpolation": "CONSTANT",
+            "data_path": "location", "frame": 10,
+        }),
+        "set interpolation filtered",
+    )
+    if res.get("updated_keyframes_count") != 1:
+        raise AssertionError(f"filtered interpolation count mismatch: {res}")
+    loc_fc = l10_fcurves(cube, "location", 0)[0]
+    rot_fc = l10_fcurves(cube, "rotation_euler", 1)[0]
+    loc_values = {round(kp.co.x): kp.interpolation for kp in loc_fc.keyframe_points}
+    if loc_values.get(10) != "CONSTANT" or loc_values.get(1) == "CONSTANT":
+        raise AssertionError(f"interpolation frame filter wrong: {loc_values}")
+    if any(kp.interpolation == "CONSTANT" for kp in rot_fc.keyframe_points):
+        raise AssertionError("interpolation changed unrelated data_path")
+    for params in (
+        {"object_name": "InterpCube", "interpolation": "LINEAR", "frame": 99},
+        {"object_name": "InterpCube", "interpolation": "LINEAR", "data_path": "scale"},
+    ):
+        err = assert_error(call("set_interpolation", params), "InvalidParams", f"no match {params}")
+        if "match" not in str(err.get("message", "")).lower() and "keyframe" not in str(
+            err.get("message", "")
+        ).lower():
+            raise AssertionError(f"zero-match error unclear: {err}")
+
+
+def case_l10_rotation_animation_modes() -> None:
+    """create_rotation_animation preserves initial rotation and supports modes/revolutions."""
+    fresh_scene()
+    scene = bpy.context.scene
+    cube = create_cube("RotCube")
+    cube.rotation_euler = (0.2, 0.3, 0.4)
+    bpy.context.view_layer.update()
+    scene.frame_set(7)
+    old_frame = scene.frame_current
+    res = assert_ok(
+        call("create_rotation_animation", {
+            "object_name": "RotCube", "start_frame": 1, "end_frame": 20, "axis": "X",
+            "revolutions": 2.5, "interpolation": "LINEAR",
+        }),
+        "rotation euler",
+    )
+    if scene.frame_current != old_frame:
+        raise AssertionError("rotation animation did not restore frame")
+    scene.frame_set(1)
+    if abs(cube.rotation_euler.x - 0.2) > 1e-4:
+        raise AssertionError(f"initial rotation not preserved: {cube.rotation_euler.x}")
+    scene.frame_set(20)
+    expected_x = 0.2 + 2.5 * 2.0 * math.pi
+    if abs(cube.rotation_euler.x - expected_x) > 1e-3:
+        raise AssertionError(f"final rotation angle wrong: {cube.rotation_euler.x} != {expected_x}")
+    x_curve = l10_fcurves(cube, "rotation_euler", 0)
+    if not x_curve or len(x_curve[0].keyframe_points) < 2:
+        raise AssertionError("rotation X fcurve missing")
+    if not res.get("rotation_mode") or "final_angle_radians" not in res:
+        raise AssertionError(f"rotation response incomplete: {res}")
+    neg = create_cube("RotNeg")
+    neg.rotation_euler = (0.0, 0.0, 0.1)
+    assert_ok(
+        call("create_rotation_animation", {
+            "object_name": "RotNeg", "start_frame": 2, "end_frame": 10, "axis": "Z",
+            "revolutions": -1.5,
+        }),
+        "rotation negative",
+    )
+    scene.frame_set(10)
+    if abs(neg.rotation_euler.z - (0.1 - 1.5 * 2.0 * math.pi)) > 1e-3:
+        raise AssertionError(f"negative rotation wrong: {neg.rotation_euler.z}")
+    quat_obj = create_cube("RotQuat")
+    quat_obj.rotation_mode = "QUATERNION"
+    quat_obj.rotation_quaternion = Euler((0.1, 0.2, 0.3)).to_quaternion()
+    bpy.context.view_layer.update()
+    start_matrix = quat_obj.matrix_world.to_quaternion().copy()
+    assert_ok(
+        call("create_rotation_animation", {
+            "object_name": "RotQuat", "start_frame": 1, "end_frame": 16, "axis": "Z",
+            "revolutions": 2.0,
+        }),
+        "rotation quaternion",
+    )
+    scene.frame_set(1)
+    if quat_obj.matrix_world.to_quaternion().rotation_difference(start_matrix).angle > 1e-3:
+        raise AssertionError("quaternion initial rotation not preserved")
+    scene.frame_set(5)
+    mid_q = quat_obj.matrix_world.to_quaternion().copy()
+    if mid_q.rotation_difference(start_matrix).angle < 1e-3:
+        raise AssertionError("quaternion multi-turn animation did not move at mid frame")
+    keys_after_first = sum(len(fc.keyframe_points) for fc in handlers._get_fcurves(quat_obj))
+    assert_ok(
+        call("create_rotation_animation", {
+            "object_name": "RotQuat", "start_frame": 1, "end_frame": 16, "axis": "Z",
+            "revolutions": 2.0,
+        }),
+        "rotation quaternion repeat",
+    )
+    keys_after_repeat = sum(len(fc.keyframe_points) for fc in handlers._get_fcurves(quat_obj))
+    if keys_after_repeat != keys_after_first:
+        raise AssertionError("quaternion repeat accumulated keyframes")
+    axis_obj = create_cube("RotAxis")
+    axis_obj.rotation_mode = "AXIS_ANGLE"
+    axis_obj.rotation_axis_angle = (0.5, 0.0, 0.0, 1.0)
+    bpy.context.view_layer.update()
+    assert_ok(
+        call("create_rotation_animation", {
+            "object_name": "RotAxis", "start_frame": 1, "end_frame": 12, "axis": "Z",
+            "revolutions": 1.0,
+        }),
+        "rotation axis_angle",
+    )
+    scene.frame_set(12)
+    if abs(axis_obj.rotation_axis_angle[0] - (0.5 + 2.0 * math.pi)) > 1e-2:
+        raise AssertionError(
+            f"axis-angle final angle wrong: {axis_obj.rotation_axis_angle[:]}"
+        )
+    if abs(axis_obj.rotation_axis_angle[3] - 1.0) > 1e-2:
+        raise AssertionError(
+            f"axis-angle final axis wrong: {axis_obj.rotation_axis_angle[:]}"
+        )
+    assert_error(
+        call("create_rotation_animation", {
+            "object_name": "RotCube", "start_frame": 5, "end_frame": 5,
+        }),
+        "InvalidParams",
+        "rotation invalid range",
+    )
+    assert_error(
+        call("create_rotation_animation", {
+            "object_name": "Missing", "start_frame": 1, "end_frame": 5,
+        }),
+        "ObjectNotFound",
+        "rotation missing object",
+    )
+
+
+def case_l10_path_animation_follow() -> None:
+    """create_path_animation reaches curve start/end, respects duration and reuses constraint."""
+    fresh_scene()
+    scene = bpy.context.scene
+    l10_make_poly_path("Path100", 100)
+    l10_make_poly_path("Path200", 200)
+    mover = create_cube("PathMover")
+    user_limit = mover.constraints.new("LIMIT_LOCATION")
+    user_limit.name = "UserLimit"
+    mover.location = (0.0, 0.0, 0.0)
+    scene.frame_set(7)
+    res = assert_ok(
+        call("create_path_animation", {
+            "object_name": "PathMover", "path_name": "Path100", "start_frame": 10,
+            "end_frame": 30, "follow_curve": True, "use_fixed_location": True,
+        }),
+        "path fixed",
+    )
+    if scene.frame_current != 7:
+        raise AssertionError("path animation did not restore frame")
+    scene.frame_set(10)
+    bpy.context.view_layer.update()
+    if abs(mover.matrix_world.translation.x) > 0.1:
+        raise AssertionError(f"fixed path start mismatch: {mover.matrix_world.translation[:]}")
+    scene.frame_set(30)
+    bpy.context.view_layer.update()
+    if abs(mover.matrix_world.translation.x - 10.0) > 0.15:
+        raise AssertionError(f"fixed path end mismatch: {mover.matrix_world.translation[:]}")
+    constraint_count = len(mover.constraints)
+    res2 = assert_ok(
+        call("create_path_animation", {
+            "object_name": "PathMover", "path_name": "Path100", "start_frame": 10,
+            "end_frame": 30, "follow_curve": True, "use_fixed_location": True,
+        }),
+        "path fixed repeat",
+    )
+    if len(mover.constraints) != constraint_count:
+        raise AssertionError("repeating path animation added constraints")
+    if res2.get("constraint_name") != res.get("constraint_name"):
+        raise AssertionError("repeat changed path constraint name")
+    if "UserLimit" not in [con.name for con in mover.constraints]:
+        raise AssertionError("path animation removed/modified user constraint")
+    mover2 = create_cube("PathMover2")
+    res3 = assert_ok(
+        call("create_path_animation", {
+            "object_name": "PathMover2", "path_name": "Path200", "start_frame": 10,
+            "end_frame": 30, "follow_curve": True, "use_fixed_location": False,
+        }),
+        "path offset",
+    )
+    scene.frame_set(10)
+    bpy.context.view_layer.update()
+    if abs(mover2.matrix_world.translation.x) > 0.2:
+        raise AssertionError(f"offset path start mismatch: {mover2.matrix_world.translation[:]}")
+    scene.frame_set(30)
+    bpy.context.view_layer.update()
+    if abs(mover2.matrix_world.translation.x - 10.0) > 0.2:
+        raise AssertionError(
+            f"offset path end mismatch with duration 200: {mover2.matrix_world.translation[:]}"
+        )
+    if not res3.get("constraint_name"):
+        raise AssertionError("offset path response missing constraint name")
+    create_cube("NotPath")
+    before_count = len(mover2.constraints)
+    assert_error(
+        call("create_path_animation", {
+            "object_name": "PathMover2", "path_name": "NotPath", "start_frame": 1, "end_frame": 10,
+        }),
+        "InvalidObjectType",
+        "path target not curve",
+    )
+    if len(mover2.constraints) != before_count:
+        raise AssertionError("invalid path target changed constraints")
+
+
+def case_l10_set_fps_validation() -> None:
+    """set_fps accepts decimal fps_base, validates atomically and preserves frame."""
+    fresh_scene()
+    scene = bpy.context.scene
+    scene.frame_set(5)
+    res = assert_ok(call("set_fps", {"fps": 24, "fps_base": 1.001}), "set fps ntsc")
+    if scene.render.fps != 24 or abs(scene.render.fps_base - 1.001) > 1e-6:
+        raise AssertionError(f"fps values not applied: {res}")
+    expected = 24.0 / 1.001
+    if abs(float(res.get("effective_fps", 0.0)) - expected) > 1e-3:
+        raise AssertionError(f"effective fps mismatch: {res}")
+    if scene.frame_current != 5:
+        raise AssertionError("set_fps changed current frame")
+    snapshot = (scene.render.fps, scene.render.fps_base)
+    for params in (
+        {"fps": 0}, {"fps": 241}, {"fps": "24"}, {"fps": 24, "fps_base": 0},
+        {"fps": 24, "fps_base": -1}, {"fps": 24, "fps_base": "bad"},
+    ):
+        assert_error(call("set_fps", params), "InvalidParams", f"set fps bad {params}")
+        if (scene.render.fps, scene.render.fps_base) != snapshot:
+            raise AssertionError(f"set_fps bad changed state: {params}")
+    assert_ok(call("set_fps", {"fps": 25, "fps_base": None}), "set fps null base")
+    if scene.render.fps != 25 or abs(scene.render.fps_base - 1.0) > 1e-6:
+        raise AssertionError("null fps_base did not behave as omitted/default")
+
+
+def case_l10_create_skeleton_contract() -> None:
+    """create_character_skeleton builds hierarchy, rejects user conflicts and restores context."""
+    fresh_scene()
+    scene = bpy.context.scene
+    other = create_cube("ContextCube")
+    scene.frame_set(7)
+    other.select_set(True)
+    bpy.context.view_layer.objects.active = other
+    old_selected = list(bpy.context.selected_objects)
+    old_active = bpy.context.view_layer.objects.active
+    assert_ok(
+        call("create_character_skeleton", {"name": "Hero", "skeleton_type": "HUMANOID"}),
+        "create humanoid",
+    )
+    arm = bpy.data.objects["Hero"]
+    if arm.type != "ARMATURE" or scene.frame_current != 7:
+        raise AssertionError("humanoid armature/frame mismatch")
+    if bpy.context.view_layer.objects.active != old_active or (
+        list(bpy.context.selected_objects) != old_selected
+    ):
+        raise AssertionError("create skeleton did not restore selection/active")
+    expected_parents = {
+        "Hips": None, "Spine": "Hips", "Neck": "Spine", "Head": "Neck",
+        "Leg.L": "Hips", "Foot.L": "Leg.L", "Leg.R": "Hips", "Foot.R": "Leg.R",
+        "Arm.L": "Spine", "Hand.L": "Arm.L", "Arm.R": "Spine", "Hand.R": "Arm.R",
+    }
+    for bone_name, parent_name in expected_parents.items():
+        bone = arm.data.bones.get(bone_name)
+        if bone is None:
+            raise AssertionError(f"missing humanoid bone {bone_name}")
+        actual_parent = bone.parent.name if bone.parent else None
+        if actual_parent != parent_name:
+            raise AssertionError(f"bone {bone_name} parent {actual_parent} != {parent_name}")
+    if arm.data.bones["Head"].head_local.z <= arm.data.bones["Hips"].head_local.z:
+        raise AssertionError("humanoid bone heights not ordered")
+    object_count = len(bpy.data.objects)
+    armature_count = len(bpy.data.armatures)
+    assert_ok(
+        call("create_character_skeleton", {"name": "Hero", "skeleton_type": "HUMANOID"}),
+        "repeat humanoid",
+    )
+    if len(bpy.data.objects) != object_count or len(bpy.data.armatures) != armature_count:
+        raise AssertionError("repeating skeleton accumulated objects/armatures")
+    assert_ok(
+        call("create_character_skeleton", {"name": "RootRig", "skeleton_type": "ROOT"}),
+        "create root",
+    )
+    root_obj = bpy.data.objects["RootRig"]
+    if [b.name for b in root_obj.data.bones] != ["Root"]:
+        raise AssertionError(f"ROOT bones mismatch: {[b.name for b in root_obj.data.bones]}")
+    root_bone = root_obj.data.bones["Root"]
+    if not near(list(root_bone.head_local), [0.0, 0.0, 0.0]) or root_bone.tail_local.z <= 0:
+        raise AssertionError("Root bone position wrong")
+    user_obj = create_cube("TakenName")
+    before_objects = len(bpy.data.objects)
+    before_armatures = len(bpy.data.armatures)
+    err = assert_error(
+        call("create_character_skeleton", {"name": "TakenName"}),
+        "NameConflict",
+        "skeleton name conflict",
+    )
+    if "exists" not in str(err.get("message", "")).lower() and "name" not in str(
+        err.get("message", "")
+    ).lower():
+        raise AssertionError(f"name conflict error unclear: {err}")
+    if len(bpy.data.objects) != before_objects or len(bpy.data.armatures) != before_armatures:
+        raise AssertionError("skeleton conflict created orphan data")
+    if user_obj.type != "MESH":
+        raise AssertionError("skeleton conflict modified user object")
+
+
+def case_l10_pose_bone_units() -> None:
+    """pose_bone uses degrees, reports zeros and null values sensibly, validates errors."""
+    fresh_scene()
+    arm = l10_make_armature("PoseArm", [("Leg.L", (0, 0, 0), (0, 0, 1), None)])
+    bone = arm.pose.bones["Leg.L"]
+    res = assert_ok(
+        call("pose_bone", {
+            "armature_name": "PoseArm", "bone_name": "Leg.L",
+            "rotation": [30.0, 0.0, 0.0], "location": [0.0, 0.0, 0.0],
+            "scale": [0.0, 0.0, 0.0],
+        }),
+        "pose bone degrees and zeros",
+    )
+    if res.get("rotation_unit") != "degrees":
+        raise AssertionError(f"pose_bone rotation unit missing: {res}")
+    if res.get("location") != [0.0, 0.0, 0.0] or res.get("scale") != [0.0, 0.0, 0.0]:
+        raise AssertionError(f"pose_bone zeros missing from response: {res}")
+    if abs(bone.rotation_euler.x - math.radians(30.0)) > 1e-5:
+        raise AssertionError(f"pose_bone did not use degrees: {bone.rotation_euler.x}")
+    bone.location = (1.0, 2.0, 3.0)
+    bone.scale = (1.0, 1.0, 1.0)
+    res_null = assert_ok(
+        call("pose_bone", {
+            "armature_name": "PoseArm", "bone_name": "Leg.L",
+            "rotation": [10.0, 0.0, 0.0], "location": None, "scale": None,
+        }),
+        "pose bone nulls",
+    )
+    if not near(res_null.get("location", []), [1.0, 2.0, 3.0], 1e-4):
+        raise AssertionError(f"null location not preserved: {res_null}")
+    if not near(res_null.get("scale", []), [1.0, 1.0, 1.0], 1e-4):
+        raise AssertionError(f"null scale not preserved: {res_null}")
+    if abs(bone.rotation_euler.x - math.radians(10.0)) > 1e-5:
+        raise AssertionError("pose bone update did not apply")
+    for params, expected in (
+        ({"armature_name": "PoseArm", "bone_name": "Missing"}, "BoneNotFound"),
+        ({"armature_name": "Missing", "bone_name": "Leg.L"}, "ObjectNotFound"),
+        ({"armature_name": "PoseArm", "bone_name": "Leg.L", "rotation": [1, 2]},
+         "InvalidParams"),
+        ({"armature_name": "PoseArm", "bone_name": "Leg.L",
+          "rotation": [float("nan"), 0, 0]}, "InvalidParams"),
+    ):
+        assert_error(call("pose_bone", params), expected, f"pose bad {params}")
+
+
+def case_l10_bind_mesh_weights() -> None:
+    """bind_mesh_to_armature creates real weights, preserves world transform and deduplicates."""
+    fresh_scene()
+    arm = l10_make_armature("BindArm", [("Bone", (0, 0, 0), (0, 0, 1), None)])
+    mesh = create_primitive_object("BindMesh", "cube", (1.0, 1.0, 1.0))
+    parent = bpy.data.objects.new("BindParent", None)
+    bpy.context.scene.collection.objects.link(parent)
+    parent.location = (2.0, 0.0, 0.0)
+    mesh.parent = parent
+    mesh.matrix_parent_inverse = parent.matrix_world.inverted()
+    mesh.location = (0.0, 0.0, 0.5)
+    mesh.rotation_euler = (0.1, 0.2, 0.3)
+    mesh.scale = (1.0, 1.0, 1.0)
+    bpy.context.view_layer.update()
+    world_before = [[round(v, 5) for v in row] for row in mesh.matrix_world]
+    verts_before = l10_eval_vertices(mesh)
+    res = assert_ok(
+        call("bind_mesh_to_armature", {"mesh_name": "BindMesh", "armature_name": "BindArm"}),
+        "bind mesh",
+    )
+    arm_mods = [m for m in mesh.modifiers if m.type == "ARMATURE"]
+    if len(arm_mods) != 1 or arm_mods[0].object != arm:
+        raise AssertionError(f"armature modifier wrong: {res}")
+    groups = [g.name for g in mesh.vertex_groups]
+    if "Bone" not in groups:
+        raise AssertionError(f"missing bone vertex group: {groups}")
+    weighted = sum(
+        1 for v in mesh.data.vertices if any(g.weight > 1e-6 for g in v.groups)
+    )
+    if weighted == 0:
+        raise AssertionError("bind reported success with no vertex weights")
+    if not res.get("weighted_vertices") and not res.get("weights_assigned"):
+        raise AssertionError(f"bind response lacks weight info: {res}")
+    bpy.context.view_layer.update()
+    world_after = [[round(v, 5) for v in row] for row in mesh.matrix_world]
+    if not near([v for row in world_before for v in row],
+                [v for row in world_after for v in row], 1e-3):
+        raise AssertionError(f"bind changed mesh world transform: {world_before} -> {world_after}")
+    verts_bound = l10_eval_vertices(mesh)
+    if l10_max_vertex_delta(verts_before, verts_bound) > 1e-3:
+        raise AssertionError("bind changed rest position of mesh")
+    arm.pose.bones["Bone"].rotation_mode = "XYZ"
+    arm.pose.bones["Bone"].rotation_euler.x = 0.5
+    bpy.context.view_layer.update()
+    verts_deformed = l10_eval_vertices(mesh)
+    if l10_max_vertex_delta(verts_bound, verts_deformed) < 1e-4:
+        raise AssertionError("moving posed bone did not deform bound mesh")
+    arm.pose.bones["Bone"].rotation_euler.x = 0.0
+    bpy.context.view_layer.update()
+    modifier_count = len(mesh.modifiers)
+    group_count = len(mesh.vertex_groups)
+    assert_ok(
+        call("bind_mesh_to_armature", {"mesh_name": "BindMesh", "armature_name": "BindArm"}),
+        "bind repeat",
+    )
+    if len(mesh.modifiers) != modifier_count or len(mesh.vertex_groups) != group_count:
+        raise AssertionError("repeat bind duplicated modifier/groups")
+    fresh_scene()
+    arm2 = l10_make_armature("FarArm", [("Bone", (0, 0, 0), (0, 0, 1), None)])
+    arm2.data.bones["Bone"].use_deform = False
+    far_mesh = create_primitive_object("FarMesh", "cube", (0.5, 0.5, 0.5))
+    far_mesh.location = (100.0, 100.0, 100.0)
+    bpy.context.view_layer.update()
+    before_modifiers = [(m.name, m.type) for m in far_mesh.modifiers]
+    before_groups = [g.name for g in far_mesh.vertex_groups]
+    err = assert_error(
+        call("bind_mesh_to_armature", {"mesh_name": "FarMesh", "armature_name": "FarArm"}),
+        "AutoWeightsFailed",
+        "bind no weights",
+    )
+    if "weight" not in str(err.get("message", "")).lower():
+        raise AssertionError(f"no-weights error unclear: {err}")
+    if [(m.name, m.type) for m in far_mesh.modifiers] != before_modifiers:
+        raise AssertionError("failed bind left modifier")
+    if [g.name for g in far_mesh.vertex_groups] != before_groups:
+        raise AssertionError("failed bind left vertex groups")
+    if far_mesh.parent is not None:
+        raise AssertionError("failed bind left parent change")
+    assert_error(
+        call("bind_mesh_to_armature", {"mesh_name": "Missing", "armature_name": "FarArm"}),
+        "ObjectNotFound",
+        "bind missing mesh",
+    )
+    assert_error(
+        call("bind_mesh_to_armature", {"mesh_name": "FarMesh", "armature_name": "FarMesh"}),
+        "InvalidObjectType",
+        "bind wrong armature",
+    )
+
+
+def case_l10_preset_preserve_action() -> None:
+    """apply_animation_preset preserves other channels/old action, restores frame and base."""
+    fresh_scene()
+    scene = bpy.context.scene
+    cube = create_cube("PresetCube")
+    cube.location = (1.0, 2.0, 3.0)
+    cube.scale = (1.0, 1.0, 1.0)
+    cube.keyframe_insert(data_path="scale", index=0, frame=1)
+    cube.scale.x = 2.0
+    cube.keyframe_insert(data_path="scale", index=0, frame=10)
+    cube.location.z = 4.0
+    cube.keyframe_insert(data_path="location", index=2, frame=1)
+    cube.location.z = 6.0
+    cube.keyframe_insert(data_path="location", index=2, frame=10)
+    old_action = cube.animation_data.action
+    old_action_name = old_action.name
+    scene.frame_set(7)
+    res = assert_ok(
+        call("apply_animation_preset", {
+            "object_name": "PresetCube", "preset_type": "BOUNCE", "start_frame": 1,
+            "end_frame": 5, "speed": 1.0, "intensity": 1.0,
+        }),
+        "preset preserve action",
+    )
+    if scene.frame_current != 7:
+        raise AssertionError(f"preset did not restore current frame: {scene.frame_current}")
+    if old_action_name not in bpy.data.actions:
+        raise AssertionError("preset deleted old action")
+    preserved = bpy.data.actions[old_action_name]
+    if not preserved.use_fake_user:
+        raise AssertionError("preset did not mark original action fake_user")
+    warnings = " ".join(str(item) for item in res.get("warnings", []))
+    if "location" not in warnings.lower() and "replace" not in str(res).lower():
+        raise AssertionError(f"preset did not warn about replaced channel: {res}")
+    current_action = cube.animation_data.action
+    if current_action is None:
+        raise AssertionError("preset removed object's active action")
+    scale_curves = l10_fcurves(cube, "scale", 0)
+    scale_frames = sorted(
+        round(kp.co.x) for fc in scale_curves for kp in fc.keyframe_points
+    )
+    if scale_frames != [1, 10]:
+        raise AssertionError(f"preset did not preserve other channel scale keys: {scale_frames}")
+    z_curves = l10_fcurves(cube, "location", 2)
+    keyed_frames = sorted(round(kp.co.x) for fc in z_curves for kp in fc.keyframe_points)
+    if keyed_frames[:5] != [1, 2, 3, 4, 5]:
+        raise AssertionError(f"BOUNCE z keyframes mismatch: {keyed_frames}")
+    scene.frame_set(1)
+    base_z = cube.location.z
+    if abs(base_z - 4.0) > 1e-3:
+        raise AssertionError(f"BOUNCE start base z wrong: {base_z}")
+    scene.frame_set(3)
+    if cube.location.z <= base_z:
+        raise AssertionError("BOUNCE did not move object upward")
+    action_count = len(bpy.data.actions)
+    key_count = sum(
+        len(fc.keyframe_points) for fc in handlers._get_fcurves(cube)
+    )
+    assert_ok(
+        call("apply_animation_preset", {
+            "object_name": "PresetCube", "preset_type": "BOUNCE", "start_frame": 1,
+            "end_frame": 5, "speed": 1.0, "intensity": 1.0,
+        }),
+        "preset repeat",
+    )
+    if len(bpy.data.actions) != action_count:
+        raise AssertionError("preset repeat accumulated actions")
+    if sum(len(fc.keyframe_points) for fc in handlers._get_fcurves(cube)) != key_count:
+        raise AssertionError("preset repeat accumulated keyframes")
+    scene.frame_set(1)
+    if abs(cube.location.z - 4.0) > 1e-3:
+        raise AssertionError(f"preset repeat shifted base z: {cube.location.z}")
+    if scene.frame_current != 1:
+        scene.frame_set(7)
+
+
+def case_l10_preset_walk() -> None:
+    """WALK works on created humanoid skeleton and mesh; incompatible armature errors clearly."""
+    fresh_scene()
+    rig = bpy.data.objects["WalkRigFix"] if "WalkRigFix" in bpy.data.objects else None
+    assert_ok(
+        call("create_character_skeleton", {"name": "WalkRigFix", "skeleton_type": "HUMANOID"}),
+        "walk rig create",
+    )
+    rig = bpy.data.objects["WalkRigFix"]
+    scene = bpy.context.scene
+    scene.frame_set(9)
+    assert_ok(
+        call("apply_animation_preset", {
+            "object_name": "WalkRigFix", "preset_type": "WALK", "start_frame": 1,
+            "end_frame": 5,
+        }),
+        "walk humanoid",
+    )
+    if scene.frame_current != 9:
+        raise AssertionError("WALK did not restore frame")
+    bone_paths = {fc.data_path for fc in handlers._get_fcurves(rig)}
+    expected_paths = {
+        'pose.bones["Leg.L"].rotation_euler',
+        'pose.bones["Leg.R"].rotation_euler',
+        'pose.bones["Arm.L"].rotation_euler',
+        'pose.bones["Arm.R"].rotation_euler',
+    }
+    if not expected_paths.issubset(bone_paths):
+        raise AssertionError(f"WALK bone curves missing: {bone_paths}")
+    scene.frame_set(1)
+    leg_start = rig.pose.bones["Leg.L"].rotation_euler.x
+    scene.frame_set(3)
+    leg_mid = rig.pose.bones["Leg.L"].rotation_euler.x
+    if abs(leg_mid - leg_start) < 1e-4:
+        raise AssertionError("WALK did not animate skeleton leg")
+    mesh = create_cube("WalkMeshFix")
+    mesh.location = (0.0, 0.0, 0.0)
+    assert_ok(
+        call("apply_animation_preset", {
+            "object_name": "WalkMeshFix", "preset_type": "WALK", "start_frame": 1,
+            "end_frame": 5,
+        }),
+        "walk mesh",
+    )
+    if not l10_fcurves(mesh, "location", 1) or not l10_fcurves(mesh, "location", 2):
+        raise AssertionError("WALK mesh did not key location channels")
+    scene.frame_set(5)
+    if mesh.location.y <= 0.0:
+        raise AssertionError(f"WALK mesh did not advance: {mesh.location[:]}")
+    assert_ok(
+        call("create_character_skeleton", {"name": "WalkRootFix", "skeleton_type": "ROOT"}),
+        "walk root create",
+    )
+    root_obj = bpy.data.objects["WalkRootFix"]
+    before_actions = len(bpy.data.actions)
+    err = assert_error(
+        call("apply_animation_preset", {
+            "object_name": "WalkRootFix", "preset_type": "WALK", "start_frame": 1,
+            "end_frame": 5,
+        }),
+        "InvalidParams",
+        "walk no compatible bones",
+    )
+    text = str(err.get("message", "")).lower()
+    if "bone" not in text and "leg" not in text and "arm" not in text:
+        raise AssertionError(f"WALK no-bones error unclear: {err}")
+    if len(bpy.data.actions) != before_actions or root_obj.animation_data:
+        raise AssertionError("WALK no-bones created action/data")
+
+
+def l10_make_gn_group(
+    name: str,
+    inputs: list[tuple[str, str]],
+    *,
+    passthrough: bool = False,
+    move_by_vector: bool = False,
+) -> Any:
+    """Build a Geometry Nodes group with interface inputs for tests."""
+    group = bpy.data.node_groups.new(name, "GeometryNodeTree")
+    group.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    for input_name, socket_type in inputs:
+        group.interface.new_socket(input_name, in_out="INPUT", socket_type=socket_type)
+    group.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    group_input = group.nodes.new("NodeGroupInput")
+    group_output = group.nodes.new("NodeGroupOutput")
+    if passthrough or move_by_vector:
+        if move_by_vector:
+            transform = group.nodes.new("GeometryNodeTransform")
+            group.links.new(group_input.outputs["Geometry"], transform.inputs["Geometry"])
+            group.links.new(group_input.outputs["VectorVal"], transform.inputs["Translation"])
+            group.links.new(transform.outputs["Geometry"], group_output.inputs["Geometry"])
+        else:
+            group.links.new(group_input.outputs["Geometry"], group_output.inputs["Geometry"])
+    return group
+
+
+def case_l10_bake_object_constraints() -> None:
+    """bake_animation validates params, hides selection changes, bakes constraints/parents."""
+    fresh_scene()
+    scene = bpy.context.scene
+    target = create_cube("BakeTarget")
+    target.location = (0.0, 0.0, 0.0)
+    target.keyframe_insert(data_path="location", index=0, frame=1)
+    target.location.x = 5.0
+    target.keyframe_insert(data_path="location", index=0, frame=5)
+    cube = create_cube("BakeCube")
+    constraint = cube.constraints.new("COPY_LOCATION")
+    constraint.target = target
+    parent = bpy.data.objects.new("BakeParent", None)
+    scene.collection.objects.link(parent)
+    cube.parent = parent
+    other = create_cube("BakeOther")
+    other.select_set(True)
+    cube.select_set(False)
+    bpy.context.view_layer.objects.active = other
+    scene.frame_set(7)
+    selected_before = list(bpy.context.selected_objects)
+    active_before = bpy.context.view_layer.objects.active
+    res = assert_ok(
+        call("bake_animation", {
+            "object_names": ["BakeCube"], "start_frame": 1, "end_frame": 5, "step": 1,
+            "visual_keying": True, "clear_constraints": False, "clear_parents": False,
+            "bake_types": ["OBJECT"],
+        }),
+        "bake object copy location",
+    )
+    if scene.frame_current != 7:
+        raise AssertionError("bake did not restore current frame")
+    if list(bpy.context.selected_objects) != selected_before or (
+        bpy.context.view_layer.objects.active != active_before
+    ):
+        raise AssertionError("bake did not restore selection/active")
+    if len(cube.constraints) != 1 or cube.parent != parent:
+        raise AssertionError("bake clear false removed constraint/parent")
+    if not res.get("object_names") or res["object_names"] != ["BakeCube"]:
+        raise AssertionError(f"bake response object_names wrong: {res}")
+    scene.frame_set(3)
+    if abs(cube.location.x - target.location.x) > 1e-3:
+        raise AssertionError(f"baked object constraint motion wrong at frame 3: {cube.location[:]}")
+    fresh_scene()
+    scene = bpy.context.scene
+    target2 = create_cube("BakeTarget2")
+    target2.keyframe_insert(data_path="location", index=0, frame=1)
+    target2.location.x = 4.0
+    target2.keyframe_insert(data_path="location", index=0, frame=4)
+    cube2 = create_cube("BakeCube2")
+    constraint2 = cube2.constraints.new("COPY_LOCATION")
+    constraint2.target = target2
+    parent2 = bpy.data.objects.new("BakeParent2", None)
+    scene.collection.objects.link(parent2)
+    cube2.parent = parent2
+    res2 = assert_ok(
+        call("bake_animation", {
+            "object_names": ["BakeCube2"], "start_frame": 1, "end_frame": 4, "step": 1,
+            "clear_constraints": True, "clear_parents": True, "bake_types": ["OBJECT"],
+        }),
+        "bake clear constraint/parent",
+    )
+    if len(cube2.constraints) != 0 or cube2.parent is not None:
+        raise AssertionError(f"bake clear true did not clear: {res2}")
+    scene.frame_set(4)
+    if abs(cube2.location.x - 4.0) > 1e-3:
+        raise AssertionError(f"clear bake lost motion: {cube2.location[:]}")
+    fresh_scene()
+    scene = bpy.context.scene
+    target3 = create_cube("BakeTarget3")
+    target3.keyframe_insert(data_path="location", index=0, frame=1)
+    target3.location.x = 3.0
+    target3.keyframe_insert(data_path="location", index=0, frame=3)
+    selected3 = create_cube("BakeSelected")
+    constraint3 = selected3.constraints.new("COPY_LOCATION")
+    constraint3.target = target3
+    for obj in bpy.data.objects:
+        obj.select_set(False)
+    selected3.select_set(True)
+    bpy.context.view_layer.objects.active = selected3
+    assert_ok(
+        call("bake_animation", {
+            "start_frame": 1, "end_frame": 3, "bake_types": None,
+        }),
+        "bake omitted names null types",
+    )
+    if selected3.animation_data is None or selected3.animation_data.action is None:
+        raise AssertionError("bake without object_names did not bake selected object")
+    snapshot = (scene.frame_current, list(bpy.context.selected_objects))
+    for params, expected in (
+        ({"object_names": ["BakeMissing"], "start_frame": 1, "end_frame": 3},
+         "ObjectNotFound"),
+        ({"object_names": ["BakeSelected"], "start_frame": 1, "end_frame": 3, "step": 0},
+         "InvalidParams"),
+        ({"object_names": ["BakeSelected"], "start_frame": 3, "end_frame": 1},
+         "InvalidParams"),
+        ({"object_names": ["BakeSelected"], "start_frame": 1, "end_frame": 3,
+          "bake_types": ["INVALID"]}, "InvalidParams"),
+    ):
+        assert_error(call("bake_animation", params), expected, f"bake bad {params}")
+        if (scene.frame_current, list(bpy.context.selected_objects)) != snapshot:
+            raise AssertionError(f"bake bad changed selection/frame: {params}")
+
+
+def case_l10_bake_pose_skeleton() -> None:
+    """bake_animation POSE bakes armature pose curves and restores context."""
+    fresh_scene()
+    arm = l10_make_armature("BakePoseArm", [("Leg.L", (0, 0, 0), (0, 0, 1), None)])
+    bone = arm.pose.bones["Leg.L"]
+    bone.rotation_mode = "XYZ"
+    bone.rotation_euler.x = 0.0
+    bone.keyframe_insert(data_path="rotation_euler", index=0, frame=1)
+    bone.rotation_euler.x = 0.8
+    bone.keyframe_insert(data_path="rotation_euler", index=0, frame=5)
+    other = create_cube("BakePoseOther")
+    for obj in bpy.data.objects:
+        obj.select_set(False)
+    other.select_set(True)
+    bpy.context.view_layer.objects.active = other
+    scene = bpy.context.scene
+    scene.frame_set(3)
+    before_frame = scene.frame_current
+    before_selected = list(bpy.context.selected_objects)
+    before_active = bpy.context.view_layer.objects.active
+    res = assert_ok(
+        call("bake_animation", {
+            "object_names": ["BakePoseArm"], "start_frame": 1, "end_frame": 5,
+            "step": 1, "bake_types": ["POSE"], "visual_keying": True,
+        }),
+        "bake pose",
+    )
+    if scene.frame_current != before_frame:
+        raise AssertionError("bake pose did not restore frame")
+    if list(bpy.context.selected_objects) != before_selected or (
+        bpy.context.view_layer.objects.active != before_active
+    ):
+        raise AssertionError("bake pose did not restore selection/active")
+    if not res.get("bake_types") or "POSE" not in res.get("bake_types", []):
+        raise AssertionError(f"bake pose response missing bake_types: {res}")
+    paths = {fc.data_path for fc in handlers._get_fcurves(arm)}
+    if not any("pose.bones" in path for path in paths):
+        raise AssertionError(f"bake pose did not key armature pose: {paths}")
+
+
+def case_l10_gn_add_modifier() -> None:
+    """add_geometry_nodes_modifier handles groups/default IO and preserves geometry."""
+    fresh_scene()
+    cube = create_cube("GNCube")
+    original_verts = len(l10_eval_vertices(cube))
+    res = assert_ok(call("add_geometry_nodes_modifier", {"object_name": "GNCube"}), "add gn")
+    modifier = cube.modifiers.get("Geometry Nodes")
+    if modifier is None or modifier.type != "NODES" or modifier.node_group is None:
+        raise AssertionError(f"GN modifier missing: {res}")
+    if len(l10_eval_vertices(cube)) != original_verts:
+        raise AssertionError("default GN modifier lost original geometry")
+    mod_count = len(cube.modifiers)
+    group_count = len(bpy.data.node_groups)
+    assert_ok(call("add_geometry_nodes_modifier", {"object_name": "GNCube"}), "add gn repeat")
+    if len(cube.modifiers) != mod_count or len(bpy.data.node_groups) != group_count:
+        raise AssertionError("repeat add_geometry_nodes_modifier accumulated modifiers/groups")
+    existing_group = l10_make_gn_group("ExistingGN", [], passthrough=True)
+    custom_cube = create_cube("GNCustom")
+    existing_nodes = len(existing_group.nodes)
+    existing_items = len(existing_group.interface.items_tree)
+    assert_ok(
+        call("add_geometry_nodes_modifier", {
+            "object_name": "GNCustom", "modifier_name": "CustomMod",
+            "node_group_name": "ExistingGN", "create_default_io": False,
+        }),
+        "add gn existing group",
+    )
+    if len(existing_group.nodes) != existing_nodes or (
+        len(existing_group.interface.items_tree) != existing_items
+    ):
+        raise AssertionError("create_default_io=False modified existing group")
+    if len(l10_eval_vertices(custom_cube)) != original_verts:
+        raise AssertionError("existing pass-through group lost geometry")
+    new_cube = create_cube("GNNewGroup")
+    assert_ok(
+        call("add_geometry_nodes_modifier", {
+            "object_name": "GNNewGroup", "modifier_name": "NewMod",
+            "node_group_name": "BrandNewGN", "create_default_io": True,
+        }),
+        "add gn new group",
+    )
+    new_group = bpy.data.node_groups.get("BrandNewGN")
+    if new_group is None or len(new_group.nodes) < 2:
+        raise AssertionError("new group without default IO failed")
+    if len(l10_eval_vertices(new_cube)) != original_verts:
+        raise AssertionError("new default IO group lost geometry")
+    empty_cube = create_cube("GNEmptyGroup")
+    empty_res = assert_ok(
+        call("add_geometry_nodes_modifier", {
+            "object_name": "GNEmptyGroup", "modifier_name": "EmptyMod",
+            "node_group_name": "EmptyGN", "create_default_io": False,
+        }),
+        "add gn no io",
+    )
+    if len(l10_eval_vertices(empty_cube)) != original_verts:
+        raise AssertionError(f"create_default_io=False lost geometry: {empty_res}")
+    shader_group = bpy.data.node_groups.new("ShaderGN", "ShaderNodeTree")
+    bad_cube = create_cube("GNBadGroup")
+    before_mods = len(bad_cube.modifiers)
+    assert_error(
+        call("add_geometry_nodes_modifier", {
+            "object_name": "GNBadGroup", "modifier_name": "BadMod",
+            "node_group_name": "ShaderGN",
+        }),
+        "InvalidObjectType",
+        "gn wrong group type",
+    )
+    if len(bad_cube.modifiers) != before_mods:
+        raise AssertionError("wrong group type left modifier")
+    user_mod_cube = create_cube("GNUserMod")
+    user_mod = user_mod_cube.modifiers.new("UserMod", "NODES")
+    assert_error(
+        call("add_geometry_nodes_modifier", {
+            "object_name": "GNUserMod", "modifier_name": "UserMod",
+        }),
+        "NameConflict",
+        "gn user modifier conflict",
+    )
+    if user_mod_cube.modifiers["UserMod"] != user_mod or len(user_mod_cube.modifiers) != 1:
+        raise AssertionError("gn user modifier conflict modified user modifier")
+    if shader_group.name not in bpy.data.node_groups:
+        raise AssertionError("gn wrong group test unexpectedly removed group")
+
+
+def case_l10_gn_nodes_connect() -> None:
+    """create_node/connect_nodes validate atomically, avoid duplicates and reject cycles/types."""
+    fresh_scene()
+    cube = create_cube("GNNodeCube")
+    assert_ok(call("add_geometry_nodes_modifier", {"object_name": "GNNodeCube"}), "gn node setup")
+    modifier = cube.modifiers.get("Geometry Nodes")
+    group = modifier.node_group
+    before_nodes = len(group.nodes)
+    assert_error(
+        call("create_node", {"object_name": "GNNodeCube", "node_type": "NotARealNode"}),
+        "InvalidParams",
+        "create node invalid type",
+    )
+    if len(group.nodes) != before_nodes:
+        raise AssertionError("invalid node type left node behind")
+    res = assert_ok(
+        call("create_node", {
+            "object_name": "GNNodeCube", "node_type": "GeometryNodeTransform",
+            "node_name": "MoveNode", "location": [12.0, 34.0], "properties": {},
+        }),
+        "create node valid",
+    )
+    node = group.nodes.get("MoveNode")
+    if node is None or node.bl_idname != "GeometryNodeTransform":
+        raise AssertionError(f"node not created: {res}")
+    if not near(list(node.location), [12.0, 34.0]):
+        raise AssertionError(f"node location wrong: {list(node.location)}")
+    node_count = len(group.nodes)
+    assert_ok(
+        call("create_node", {
+            "object_name": "GNNodeCube", "node_type": "GeometryNodeTransform",
+            "node_name": "MoveNode",
+        }),
+        "create node repeat",
+    )
+    if len(group.nodes) != node_count:
+        raise AssertionError("repeat create_node accumulated nodes")
+    assert_error(
+        call("create_node", {
+            "object_name": "GNNodeCube", "node_type": "GeometryNodeTransform",
+            "node_name": "BadPropsNode", "properties": {"does_not_exist": 1},
+        }),
+        "InvalidParams",
+        "create node invalid property",
+    )
+    if group.nodes.get("BadPropsNode") is not None or len(group.nodes) != node_count:
+        raise AssertionError("invalid node properties left node behind")
+    group_input = next(n for n in group.nodes if n.bl_idname == "NodeGroupInput")
+    group_output = next(n for n in group.nodes if n.bl_idname == "NodeGroupOutput")
+    res_link = assert_ok(
+        call("connect_nodes", {
+            "object_name": "GNNodeCube", "from_node": group_input.name,
+            "from_socket": "Geometry", "to_node": "MoveNode", "to_socket": "Geometry",
+        }),
+        "connect by name",
+    )
+    if not any(link.from_node == group_input and link.to_node == node for link in group.links):
+        raise AssertionError(f"valid link not created: {res_link}")
+    link_count = len(group.links)
+    assert_ok(
+        call("connect_nodes", {
+            "object_name": "GNNodeCube", "from_node": group_input.name,
+            "from_socket": 0, "to_node": "MoveNode", "to_socket": 0,
+        }),
+        "connect from index repeat",
+    )
+    if len(group.links) != link_count:
+        raise AssertionError("repeating identical connection duplicated link")
+    assert_ok(
+        call("connect_nodes", {
+            "object_name": "GNNodeCube", "from_node": "MoveNode",
+            "from_socket": "Geometry", "to_node": group_output.name, "to_socket": "Geometry",
+        }),
+        "connect to output",
+    )
+    position_node = assert_ok(
+        call("create_node", {
+            "object_name": "GNNodeCube", "node_type": "GeometryNodeInputPosition",
+            "node_name": "PositionNode",
+        }),
+        "create position node",
+    )
+    link_count = len(group.links)
+    assert_error(
+        call("connect_nodes", {
+            "object_name": "GNNodeCube", "from_node": "PositionNode",
+            "from_socket": "Position", "to_node": "MoveNode", "to_socket": "Geometry",
+        }),
+        "InvalidParams",
+        "incompatible socket types",
+    )
+    if len(group.links) != link_count:
+        raise AssertionError("incompatible connect modified links")
+    assert_ok(
+        call("create_node", {
+            "object_name": "GNNodeCube", "node_type": "GeometryNodeTransform",
+            "node_name": "MoveNode2",
+        }),
+        "create second transform",
+    )
+    assert_ok(
+        call("connect_nodes", {
+            "object_name": "GNNodeCube", "from_node": "MoveNode",
+            "from_socket": "Geometry", "to_node": "MoveNode2", "to_socket": "Geometry",
+        }),
+        "connect chain",
+    )
+    link_count = len(group.links)
+    err = assert_error(
+        call("connect_nodes", {
+            "object_name": "GNNodeCube", "from_node": "MoveNode2",
+            "from_socket": "Geometry", "to_node": "MoveNode", "to_socket": "Geometry",
+        }),
+        "InvalidParams",
+        "cycle connection",
+    )
+    if "cycle" not in str(err.get("message", "")).lower():
+        raise AssertionError(f"cycle error unclear: {err}")
+    if len(group.links) != link_count:
+        raise AssertionError("cycle connection modified links")
+    if "node" not in str(res.get("node_name", "")).lower() and "MoveNode" not in str(res):
+        raise AssertionError(f"create node response unclear: {res}")
+    if not isinstance(position_node.get("node_name"), str):
+        raise AssertionError(f"create position response missing node_name: {position_node}")
+
+
+def case_l10_gn_node_input_types() -> None:
+    """set_node_input handles all socket types, linked warning, shared group and errors."""
+    fresh_scene()
+    scene = bpy.context.scene
+    create_cube("TypeCube")
+    collection = bpy.data.collections.new("NodeTypeCollection")
+    scene.collection.children.link(collection)
+    bpy.data.materials.new("NodeTypeMaterial")
+    inner_inputs = [
+        ("FloatVal", "NodeSocketFloat"),
+        ("IntVal", "NodeSocketInt"),
+        ("BoolVal", "NodeSocketBool"),
+        ("VectorVal", "NodeSocketVector"),
+        ("ColorVal", "NodeSocketColor"),
+        ("StringVal", "NodeSocketString"),
+        ("ObjectVal", "NodeSocketObject"),
+        ("CollectionVal", "NodeSocketCollection"),
+        ("MaterialVal", "NodeSocketMaterial"),
+    ]
+    inner = l10_make_gn_group("InnerTypes", inner_inputs, passthrough=True)
+    outer = l10_make_gn_group("OuterTypes", [], passthrough=False)
+    group_node = outer.nodes.new("GeometryNodeGroup")
+    group_node.name = "TypeNode"
+    group_node.node_tree = inner
+    group_input = next(n for n in outer.nodes if n.bl_idname == "NodeGroupInput")
+    group_output = next(n for n in outer.nodes if n.bl_idname == "NodeGroupOutput")
+    outer.links.new(group_input.outputs["Geometry"], group_node.inputs["Geometry"])
+    outer.links.new(group_node.outputs["Geometry"], group_output.inputs["Geometry"])
+    assert_ok(
+        call("add_geometry_nodes_modifier", {
+            "object_name": "TypeCube",
+            "node_group_name": "OuterTypes", "create_default_io": False,
+        }),
+        "add type modifier",
+    )
+    create_cube("TypeCubeOther")
+    assert_ok(
+        call("add_geometry_nodes_modifier", {
+            "object_name": "TypeCubeOther", "modifier_name": "TypeModOther",
+            "node_group_name": "OuterTypes", "create_default_io": False,
+        }),
+        "add shared type modifier",
+    )
+    socket_values = [
+        ("FloatVal", 2.5, 2.5),
+        ("IntVal", 7, 7),
+        ("BoolVal", True, True),
+        ("VectorVal", [1.0, 2.5, 3.0], [1.0, 2.5, 3.0]),
+        ("ColorVal", [1.0, 0.5, 0.25, 1.0], [1.0, 0.5, 0.25, 1.0]),
+        ("StringVal", "hello", "hello"),
+        ("ObjectVal", "TypeCube", "TypeCube"),
+        ("CollectionVal", "NodeTypeCollection", "NodeTypeCollection"),
+        ("MaterialVal", "NodeTypeMaterial", "NodeTypeMaterial"),
+    ]
+    for socket_name, value, expected in socket_values:
+        res = assert_ok(
+            call("set_node_input", {
+                "object_name": "TypeCube", "node_name": "TypeNode",
+                "input_socket": socket_name, "value": value,
+            }),
+            f"set node input {socket_name}",
+        )
+        json.dumps(res)
+        socket = group_node.inputs[socket_name]
+        if socket_name in {"ObjectVal", "CollectionVal", "MaterialVal"}:
+            actual = socket.default_value.name if socket.default_value else None
+        elif socket_name in {"VectorVal", "ColorVal"}:
+            actual = list(socket.default_value)
+        else:
+            actual = socket.default_value
+        if isinstance(expected, list):
+            if not near(actual, expected, 1e-4):
+                raise AssertionError(f"{socket_name} not applied: {actual}")
+        elif actual != expected:
+            raise AssertionError(f"{socket_name} not applied: {actual}")
+        if socket_name == "BoolVal":
+            if not res.get("shared_group") and not res.get("affected_objects"):
+                raise AssertionError(f"shared group not reported: {res}")
+            affected = " ".join(res.get("affected_objects", []))
+            if "TypeCubeOther" not in affected and "TypeCubeOther" not in str(res):
+                raise AssertionError(f"shared group other object not reported: {res}")
+    switch_node = outer.nodes.new("GeometryNodeMenuSwitch")
+    switch_node.name = "MenuSwitchNode"
+    res_menu = assert_ok(
+        call("set_node_input", {
+            "object_name": "TypeCube", "node_name": "MenuSwitchNode",
+            "input_socket": "Menu", "value": "B",
+        }),
+        "set menu socket",
+    )
+    json.dumps(res_menu)
+    if switch_node.inputs["Menu"].default_value != "B":
+        raise AssertionError("menu input not applied")
+    snapshot = {
+        name: group_node.inputs[name].default_value
+        for name in ("FloatVal", "IntVal", "BoolVal")
+    }
+    for socket_name, value in (
+        ("FloatVal", "bad"), ("IntVal", 1.5), ("BoolVal", 1), ("VectorVal", [1.0, 2.0]),
+        ("ColorVal", [1.0, 0.5]), ("StringVal", 123), ("ObjectVal", "MissingObj"),
+        ("CollectionVal", "MissingCol"), ("MaterialVal", "MissingMat"),
+    ):
+        assert_error(
+            call("set_node_input", {
+                "object_name": "TypeCube", "node_name": "TypeNode",
+                "input_socket": socket_name, "value": value,
+            }),
+            "InvalidParams",
+            f"bad node input {socket_name}",
+        )
+    if (
+        group_node.inputs["FloatVal"].default_value != snapshot["FloatVal"]
+        or group_node.inputs["IntVal"].default_value != snapshot["IntVal"]
+        or group_node.inputs["BoolVal"].default_value != snapshot["BoolVal"]
+    ):
+        raise AssertionError("bad node input changed unchanged sockets")
+    assert_error(
+        call("set_node_input", {
+            "object_name": "TypeCube", "node_name": "MissingNode",
+            "input_socket": "FloatVal", "value": 1.0,
+        }),
+        "InvalidParams",
+        "missing node",
+    )
+    assert_error(
+        call("set_node_input", {
+            "object_name": "TypeCube", "node_name": "TypeNode",
+            "input_socket": "MissingSocket", "value": 1.0,
+        }),
+        "InvalidParams",
+        "missing socket",
+    )
+    value_node = outer.nodes.new("ShaderNodeValue")
+    value_node.outputs[0].default_value = 4.0
+    outer.links.new(value_node.outputs[0], group_node.inputs["FloatVal"])
+    linked_res = assert_ok(
+        call("set_node_input", {
+            "object_name": "TypeCube", "node_name": "TypeNode",
+            "input_socket": "FloatVal", "value": 9.0,
+        }),
+        "linked socket",
+    )
+    if linked_res.get("linked") is not True:
+        raise AssertionError(f"linked socket flag missing: {linked_res}")
+    linked_text = json.dumps(linked_res).lower()
+    if "linked" not in linked_text and "no effect" not in linked_text:
+        raise AssertionError(f"linked socket warning missing: {linked_res}")
+
+
+def case_l10_gn_geonode_inputs() -> None:
+    """set_geonode_input handles all socket types, modifier isolation and evaluated update."""
+    fresh_scene()
+    scene = bpy.context.scene
+    cube = create_cube("GeoInputCube")
+    other_cube = create_cube("GeoInputOther")
+    collection = bpy.data.collections.new("GeoTypeCollection")
+    scene.collection.children.link(collection)
+    bpy.data.materials.new("GeoTypeMaterial")
+    inputs = [
+        ("FloatVal", "NodeSocketFloat"),
+        ("IntVal", "NodeSocketInt"),
+        ("BoolVal", "NodeSocketBool"),
+        ("VectorVal", "NodeSocketVector"),
+        ("ColorVal", "NodeSocketColor"),
+        ("StringVal", "NodeSocketString"),
+        ("ObjectVal", "NodeSocketObject"),
+        ("CollectionVal", "NodeSocketCollection"),
+        ("MaterialVal", "NodeSocketMaterial"),
+        ("MenuVal", "NodeSocketMenu"),
+    ]
+    l10_make_gn_group("GeoAllInputs", inputs, move_by_vector=True)
+    assert_ok(
+        call("add_geometry_nodes_modifier", {
+            "object_name": "GeoInputCube", "modifier_name": "GeoMod",
+            "node_group_name": "GeoAllInputs", "create_default_io": False,
+        }),
+        "add geo input modifier",
+    )
+    assert_ok(
+        call("add_geometry_nodes_modifier", {
+            "object_name": "GeoInputOther", "modifier_name": "GeoModOther",
+            "node_group_name": "GeoAllInputs", "create_default_io": False,
+        }),
+        "add geo input other modifier",
+    )
+    modifier = cube.modifiers["GeoMod"]
+    other_modifier = other_cube.modifiers["GeoModOther"]
+    base_verts = l10_eval_vertices(cube)
+    other_verts = l10_eval_vertices(other_cube)
+    values = [
+        ("FloatVal", 2.5, 2.5),
+        ("IntVal", 7, 7),
+        ("BoolVal", True, True),
+        ("VectorVal", [5.0, 0.0, 0.0], [5.0, 0.0, 0.0]),
+        ("ColorVal", [1.0, 0.5, 0.25, 1.0], [1.0, 0.5, 0.25, 1.0]),
+        ("StringVal", "hello", "hello"),
+        ("ObjectVal", "GeoInputCube", "GeoInputCube"),
+        ("CollectionVal", "GeoTypeCollection", "GeoTypeCollection"),
+        ("MaterialVal", "GeoTypeMaterial", "GeoTypeMaterial"),
+        ("MenuVal", "ModeA", "ModeA"),
+    ]
+    for input_name, value, expected in values:
+        res = assert_ok(
+            call("set_geonode_input", {
+                "object_name": "GeoInputCube", "modifier_name": "GeoMod",
+                "input_name": input_name, "value": value,
+            }),
+            f"set geonode input {input_name}",
+        )
+        json.dumps(res)
+        if input_name in {"ObjectVal", "CollectionVal", "MaterialVal"}:
+            if expected not in str(res):
+                raise AssertionError(f"{input_name} response wrong: {res}")
+        elif input_name in {"VectorVal", "ColorVal"}:
+            actual = list(res.get("value", []))
+            if not near(actual, expected, 1e-4):
+                raise AssertionError(f"{input_name} response value wrong: {res}")
+        elif res.get("value") != expected:
+            raise AssertionError(f"{input_name} response wrong: {res}")
+    bpy.context.view_layer.update()
+    moved_verts = l10_eval_vertices(cube)
+    if l10_max_vertex_delta(base_verts, moved_verts) < 4.0:
+        raise AssertionError("set_geonode_input did not update evaluated mesh immediately")
+    bpy.context.view_layer.update()
+    if l10_max_vertex_delta(other_verts, l10_eval_vertices(other_cube)) > 1e-4:
+        raise AssertionError("set_geonode_input changed another modifier using shared group")
+    for input_name, value in (
+        ("FloatVal", "bad"), ("IntVal", 1.5), ("BoolVal", 1), ("VectorVal", [1.0, 2.0]),
+        ("ColorVal", [1.0, 0.5]), ("StringVal", 123), ("ObjectVal", "MissingObj"),
+        ("CollectionVal", "MissingCollection"), ("MaterialVal", "MissingMaterial"),
+        ("MenuVal", 123),
+    ):
+        assert_error(
+            call("set_geonode_input", {
+                "object_name": "GeoInputCube", "modifier_name": "GeoMod",
+                "input_name": input_name, "value": value,
+            }),
+            "InvalidParams",
+            f"bad geonode input {input_name}",
+        )
+    assert_error(
+        call("set_geonode_input", {
+            "object_name": "GeoInputCube", "modifier_name": "GeoMod",
+            "input_name": "Geometry", "value": 123,
+        }),
+        "InvalidParams",
+        "bad geonode geometry input",
+    )
+    assert_error(
+        call("set_geonode_input", {
+            "object_name": "GeoInputCube", "modifier_name": "MissingMod",
+            "input_name": "FloatVal", "value": 1.0,
+        }),
+        "InvalidParams",
+        "missing geonode modifier",
+    )
+    if other_modifier.node_group != modifier.node_group:
+        raise AssertionError("shared group identity changed unexpectedly")
+
+
+def case_l10_gn_list_nodes() -> None:
+    """list_nodes produces JSON-safe values and respects include flags as a pure query."""
+    fresh_scene()
+    scene = bpy.context.scene
+    cube = create_cube("ListNodeCube")
+    assert_ok(call("add_geometry_nodes_modifier", {"object_name": "ListNodeCube"}), "list gn setup")
+    assert_ok(
+        call("create_node", {
+            "object_name": "ListNodeCube", "node_type": "GeometryNodeTransform",
+            "node_name": "ListTransform", "location": [5.0, 6.0],
+        }),
+        "list gn transform",
+    )
+    modifier = cube.modifiers["Geometry Nodes"]
+    group = modifier.node_group
+    transform_node = group.nodes["ListTransform"]
+    transform_node.inputs["Translation"].default_value = (1.0, 2.0, 3.0)
+    group_input = next(n for n in group.nodes if n.bl_idname == "NodeGroupInput")
+    output_node = next(n for n in group.nodes if n.bl_idname == "NodeGroupOutput")
+    group.links.new(group_input.outputs["Geometry"], transform_node.inputs["Geometry"])
+    group.links.new(transform_node.outputs["Geometry"], output_node.inputs["Geometry"])
+    create_cube("ListOther")
+    scene.frame_set(6)
+    for obj in bpy.data.objects:
+        obj.select_set(False)
+    cube.select_set(True)
+    bpy.context.view_layer.objects.active = cube
+    before_frame = scene.frame_current
+    before_selected = list(bpy.context.selected_objects)
+    before_active = bpy.context.view_layer.objects.active
+    res = assert_ok(
+        call("list_nodes", {
+            "object_name": "ListNodeCube", "include_links": True,
+            "include_socket_defaults": True,
+        }),
+        "list nodes full",
+    )
+    json.dumps(res)
+    node = next(
+        (item for item in res.get("nodes", []) if item.get("name") == "ListTransform"), None
+    )
+    if node is None:
+        raise AssertionError(f"ListTransform missing: {res}")
+    if not isinstance(node.get("location"), list):
+        raise AssertionError("node location not JSON list")
+    input_entry = next(
+        (item for item in node.get("inputs", []) if item.get("name") == "Translation"), None
+    )
+    if input_entry is None or input_entry.get("default_value") != [1.0, 2.0, 3.0]:
+        raise AssertionError(f"Translation default not serialized list: {input_entry}")
+    if not res.get("links"):
+        raise AssertionError("include_links=True returned no links")
+    res_no_links = assert_ok(
+        call("list_nodes", {
+            "object_name": "ListNodeCube", "include_links": False,
+            "include_socket_defaults": True,
+        }),
+        "list nodes no links",
+    )
+    if res_no_links.get("links"):
+        raise AssertionError("include_links=False returned links")
+    res_no_defaults = assert_ok(
+        call("list_nodes", {
+            "object_name": "ListNodeCube", "include_links": True,
+            "include_socket_defaults": False,
+        }),
+        "list nodes no defaults",
+    )
+    for entry in res_no_defaults.get("nodes", []):
+        for socket_entry in entry.get("inputs", []) + entry.get("outputs", []):
+            if "default_value" in socket_entry:
+                raise AssertionError("include_socket_defaults=False included default_value")
+    if scene.frame_current != before_frame:
+        raise AssertionError("list_nodes changed current frame")
+    if list(bpy.context.selected_objects) != before_selected or (
+        bpy.context.view_layer.objects.active != before_active
+    ):
+        raise AssertionError("list_nodes changed selection/active")
+    missing = assert_ok(
+        call("list_nodes", {"object_name": "ListNodeCube", "modifier_name": "MissingMod"}),
+        "list nodes missing modifier",
+    )
+    if missing.get("nodes") != []:
+        raise AssertionError(f"missing modifier should return empty nodes: {missing}")
+
+
+
+def l10f_bone_snapshot(arm: Any) -> dict[str, Any]:
+    """Capture bone hierarchy and geometry without changing the armature."""
+    result: dict[str, Any] = {}
+    for bone in arm.data.bones:
+        result[bone.name] = (
+            bone.parent.name if bone.parent else None,
+            tuple(round(float(v), 5) for v in bone.head_local),
+            tuple(round(float(v), 5) for v in bone.tail_local),
+            tuple(
+                tuple(round(float(value), 5) for value in row)
+                for row in bone.matrix_local
+            ),
+            bool(bone.use_deform),
+        )
+    return result
+
+
+def l10f_weight_snapshot(mesh: Any) -> dict[int, dict[str, float]]:
+    """Capture non-zero vertex group weights for every mesh vertex."""
+    result: dict[int, dict[str, float]] = {}
+    for vertex in mesh.data.vertices:
+        weights: dict[str, float] = {}
+        for group in vertex.groups:
+            if group.weight > 0:
+                weights[mesh.vertex_groups[group.group].name] = round(
+                    float(group.weight), 5
+                )
+        result[vertex.index] = weights
+    return result
+
+
+def l10f_matrix_snapshot(obj: Any) -> tuple[tuple[float, ...], ...]:
+    """Capture object matrix_world rounded for exact restore checks."""
+    return tuple(
+        tuple(round(float(value), 5) for value in row)
+        for row in obj.matrix_world
+    )
+
+
+def l10f_enter_edit(arm: Any) -> None:
+    """Select an armature and enter EDIT mode for test setup."""
+    bpy.ops.object.select_all(action="DESELECT")
+    arm.select_set(True)
+    bpy.context.view_layer.objects.active = arm
+    bpy.ops.object.mode_set(mode="EDIT")
+
+
+def l10f_leave_edit() -> None:
+    """Leave EDIT mode restoring OBJECT mode."""
+    if bpy.context.view_layer.objects.active is not None:
+        if bpy.context.view_layer.objects.active.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+
+
+def case_l10f1a_skeleton_reuse_preserves() -> None:
+    """Repeating create_character_skeleton must not touch user data in the rig."""
+    fresh_scene()
+    scene = bpy.context.scene
+    assert_ok(
+        call("create_character_skeleton", {"name": "ReuseRig", "skeleton_type": "HUMANOID"}),
+        "create reuse rig",
+    )
+    arm = bpy.data.objects["ReuseRig"]
+    arm["user_marker"] = "keep"
+    l10f_enter_edit(arm)
+    user_bone = arm.data.edit_bones.new("UserBone")
+    user_bone.head = (1.0, 0.0, 1.5)
+    user_bone.tail = (1.0, 0.0, 1.8)
+    user_bone.parent = arm.data.edit_bones["Hips"]
+    head_bone = arm.data.edit_bones["Head"]
+    head_bone.tail = (0.0, 0.0, 2.2)
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    target = bpy.data.objects.new("ReusePoseTarget", None)
+    scene.collection.objects.link(target)
+    target.rotation_euler = (0.2, 0.3, 0.4)
+    pose = arm.pose.bones["Hips"]
+    pose.rotation_mode = "XYZ"
+    pose.rotation_euler = (0.15, 0.25, 0.35)
+    pose.location = (0.1, 0.2, 0.3)
+    constraint = pose.constraints.new("COPY_ROTATION")
+    constraint.name = "UserPoseRot"
+    constraint.target = target
+    constraint.influence = 0.65
+
+    arm.animation_data_create()
+    action = bpy.data.actions.new("ReuseUserAction")
+    arm.animation_data.action = action
+    arm["user_driver"] = 1.0
+    arm.keyframe_insert(data_path='["user_driver"]', frame=1)
+    arm["user_driver"] = 2.0
+    arm.keyframe_insert(data_path='["user_driver"]', frame=10)
+
+    bpy.ops.mesh.primitive_cube_add(size=1.5, location=(0.0, 0.0, 1.0))
+    mesh = bpy.context.object
+    mesh.name = "ReuseMesh"
+    bpy.context.view_layer.update()
+    bind_result = assert_ok(
+        call("bind_mesh_to_armature", {"mesh_name": "ReuseMesh", "armature_name": "ReuseRig"}),
+        "bind reuse mesh",
+    )
+    if not bind_result.get("weights_assigned"):
+        raise AssertionError(f"bind did not assign weights: {bind_result}")
+
+    arm.location = (2.0, 0.5, 0.25)
+    arm.rotation_euler = (0.15, 0.0, 0.1)
+    arm.scale = (1.1, 1.0, 1.0)
+    bpy.context.view_layer.update()
+
+    before_bones = l10f_bone_snapshot(arm)
+    before_pose = (
+        pose.rotation_mode,
+        tuple(round(float(v), 5) for v in pose.rotation_euler),
+        tuple(round(float(v), 5) for v in pose.location),
+    )
+    before_constraints = [
+        (
+            item.name,
+            item.type,
+            item.target.name if item.target else None,
+            round(float(item.influence), 5),
+        )
+        for item in pose.constraints
+    ]
+    before_action = arm.animation_data.action.name
+    before_curves = [
+        (
+            curve.data_path,
+            curve.array_index,
+            [(round(point.co.x, 4), round(point.co.y, 4)) for point in curve.keyframe_points],
+        )
+        for curve in handlers._get_fcurves(arm)
+    ]
+    before_arm_matrix = l10f_matrix_snapshot(arm)
+    before_mesh_matrix = l10f_matrix_snapshot(mesh)
+    before_mesh_parent = mesh.parent.name if mesh.parent else None
+    before_modifiers = [(modifier.name, modifier.type) for modifier in mesh.modifiers]
+    before_weights = l10f_weight_snapshot(mesh)
+    before_marker = arm.get("user_marker")
+    counts = (len(bpy.data.objects), len(bpy.data.armatures), len(bpy.data.actions))
+    rest_vertices = l10_eval_vertices(mesh)
+
+    repeat = assert_ok(
+        call("create_character_skeleton", {"name": "ReuseRig", "skeleton_type": "HUMANOID"}),
+        "repeat skeleton",
+    )
+    if repeat.get("bones_created") != []:
+        raise AssertionError(f"reuse reported created bones: {repeat.get('bones_created')}")
+    if repeat.get("reused") is not True:
+        raise AssertionError(f"reuse did not report reused=True: {repeat}")
+    repeated_names = {entry.get("name") for entry in repeat.get("bones", [])}
+    if not set(before_bones).issubset(repeated_names):
+        raise AssertionError(f"reused bones missing names: {repeated_names}")
+    if len(l10f_bone_snapshot(arm)) != len(before_bones):
+        raise AssertionError("skeleton bones changed on reuse")
+    if l10f_bone_snapshot(arm) != before_bones:
+        raise AssertionError("user/standard bones were modified on reuse")
+    after_pose = (
+        pose.rotation_mode,
+        tuple(round(float(v), 5) for v in pose.rotation_euler),
+        tuple(round(float(v), 5) for v in pose.location),
+    )
+    if after_pose != before_pose:
+        raise AssertionError(f"pose changed on reuse: {before_pose} -> {after_pose}")
+    after_constraints = [
+        (
+            item.name,
+            item.type,
+            item.target.name if item.target else None,
+            round(float(item.influence), 5),
+        )
+        for item in pose.constraints
+    ]
+    if after_constraints != before_constraints:
+        raise AssertionError(f"pose constraints changed: {after_constraints}")
+    if arm.animation_data is None or arm.animation_data.action is None:
+        raise AssertionError("animation action lost on reuse")
+    if arm.animation_data.action.name != before_action:
+        raise AssertionError("animation action replaced on reuse")
+    after_curves = [
+        (
+            curve.data_path,
+            curve.array_index,
+            [(round(point.co.x, 4), round(point.co.y, 4)) for point in curve.keyframe_points],
+        )
+        for curve in handlers._get_fcurves(arm)
+    ]
+    if after_curves != before_curves:
+        raise AssertionError(f"action keyframes changed: {after_curves}")
+    if arm.get("user_marker") != before_marker:
+        raise AssertionError("armature custom property changed on reuse")
+    if l10f_matrix_snapshot(arm) != before_arm_matrix:
+        raise AssertionError("armature transform changed on reuse")
+    if (len(bpy.data.objects), len(bpy.data.armatures), len(bpy.data.actions)) != counts:
+        raise AssertionError("repeat created objects, armatures or actions")
+    if (mesh.parent.name if mesh.parent else None) != before_mesh_parent:
+        raise AssertionError("mesh parent changed on reuse")
+    if [(modifier.name, modifier.type) for modifier in mesh.modifiers] != before_modifiers:
+        raise AssertionError("mesh modifiers changed on reuse")
+    if l10f_weight_snapshot(mesh) != before_weights:
+        raise AssertionError("mesh vertex weights changed on reuse")
+    if l10f_matrix_snapshot(mesh) != before_mesh_matrix:
+        raise AssertionError("mesh world transform changed on reuse")
+    if any(abs(a - b) > 1e-4 for va, vb in zip(rest_vertices, l10_eval_vertices(mesh), strict=True)
+           for a, b in zip(va, vb, strict=True)):
+        raise AssertionError("mesh rest deformation changed on reuse")
+    leg = arm.pose.bones["Leg.L"]
+    leg.rotation_mode = "XYZ"
+    leg.rotation_euler.x = 0.45
+    bpy.context.view_layer.update()
+    deformed = l10_eval_vertices(mesh)
+    max_delta = max(
+        abs(a - b)
+        for va, vb in zip(rest_vertices, deformed, strict=True)
+        for a, b in zip(va, vb, strict=True)
+    )
+    if max_delta <= 1e-4:
+        raise AssertionError("linked mesh no longer deforms with armature bone")
+
+
+def case_l10f1b_skeleton_warnings_and_type_mismatch() -> None:
+    """Missing standard bones warn without recreation; type mismatch errors cleanly."""
+    fresh_scene()
+    assert_ok(
+        call("create_character_skeleton", {"name": "WarnRig", "skeleton_type": "HUMANOID"}),
+        "create warn rig",
+    )
+    arm = bpy.data.objects["WarnRig"]
+    l10f_enter_edit(arm)
+    arm.data.edit_bones.remove(arm.data.edit_bones["Foot.R"])
+    extra = arm.data.edit_bones.new("UserExtra")
+    extra.head = (1.0, 0.0, 0.5)
+    extra.tail = (1.0, 0.0, 0.8)
+    extra.parent = arm.data.edit_bones["Leg.R"]
+    bpy.ops.object.mode_set(mode="OBJECT")
+    before = l10f_bone_snapshot(arm)
+    counts = (len(bpy.data.objects), len(bpy.data.armatures))
+    warn = assert_ok(
+        call("create_character_skeleton", {"name": "WarnRig", "skeleton_type": "HUMANOID"}),
+        "warn skeleton reuse",
+    )
+    if warn.get("bones_created") != []:
+        raise AssertionError(f"missing standard bone was recreated: {warn}")
+    if "Foot.R" in l10f_bone_snapshot(arm):
+        raise AssertionError("Foot.R was recreated on reuse")
+    if "UserExtra" not in l10f_bone_snapshot(arm):
+        raise AssertionError("user extra bone lost on reuse")
+    if l10f_bone_snapshot(arm) != before:
+        raise AssertionError("missing standard bone reuse modified skeleton")
+    warnings_text = " ".join(str(item) for item in warn.get("warnings", []))
+    if "Foot.R" not in warnings_text:
+        raise AssertionError(f"missing standard bone warning absent: {warn}")
+    if (len(bpy.data.objects), len(bpy.data.armatures)) != counts:
+        raise AssertionError("warning reuse created objects/armatures")
+
+    fresh_scene()
+    assert_ok(
+        call("create_character_skeleton", {"name": "TypeRig", "skeleton_type": "HUMANOID"}),
+        "create type rig",
+    )
+    arm = bpy.data.objects["TypeRig"]
+    l10f_enter_edit(arm)
+    extra = arm.data.edit_bones.new("TypeUserBone")
+    extra.head = (1.0, 0.0, 0.5)
+    extra.tail = (1.0, 0.0, 0.8)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    before = l10f_bone_snapshot(arm)
+    counts = (len(bpy.data.objects), len(bpy.data.armatures))
+    mismatch = assert_error(
+        call("create_character_skeleton", {"name": "TypeRig", "skeleton_type": "ROOT"}),
+        "InvalidParams",
+        "skeleton type mismatch",
+    )
+    message = str(mismatch.get("message", "")).lower()
+    if "another name" not in message and "otro nombre" not in message:
+        raise AssertionError(f"type mismatch did not propose another name: {mismatch}")
+    if l10f_bone_snapshot(arm) != before:
+        raise AssertionError("type mismatch modified skeleton")
+    if (len(bpy.data.objects), len(bpy.data.armatures)) != counts:
+        raise AssertionError("type mismatch created objects/armatures")
+
+    fresh_scene()
+    assert_ok(
+        call("create_character_skeleton", {"name": "RootRig", "skeleton_type": "ROOT"}),
+        "create root rig",
+    )
+    arm = bpy.data.objects["RootRig"]
+    before = l10f_bone_snapshot(arm)
+    mismatch = assert_error(
+        call("create_character_skeleton", {"name": "RootRig", "skeleton_type": "HUMANOID"}),
+        "InvalidParams",
+        "root to humanoid mismatch",
+    )
+    if "another name" not in str(mismatch.get("message", "")).lower() and (
+        "otro nombre" not in str(mismatch.get("message", "")).lower()
+    ):
+        raise AssertionError(f"root mismatch did not propose another name: {mismatch}")
+    if l10f_bone_snapshot(arm) != before:
+        raise AssertionError("root type mismatch modified skeleton")
+
+
+def l10f_rotation_measure(
+    label: str,
+    mode: str,
+    axis: str,
+    revolutions: float,
+    tilted: bool,
+    interpolation: str,
+    start: int = 1,
+    end: int = 91,
+) -> dict[str, Any]:
+    """Measure accumulated local-axis rotation frame by frame for one case."""
+    scene = bpy.context.scene
+    cube = create_cube(label)
+    cube.rotation_mode = mode
+    q0 = Euler((0.4, 0.5, 0.6)).to_quaternion() if tilted else Quaternion((1, 0, 0, 0))
+    if q0.w < 0:
+        q0.negate()
+    if mode == "QUATERNION":
+        cube.rotation_quaternion = q0
+    else:
+        angle = 2.0 * math.acos(max(-1.0, min(1.0, float(q0.w))))
+        sin_half = math.sin(angle / 2.0)
+        if sin_half > 1e-8:
+            axis_q = Vector((q0.x, q0.y, q0.z)) / sin_half
+        else:
+            axis_q = Vector((0.0, 0.0, 1.0))
+        cube.rotation_axis_angle = (angle, axis_q.x, axis_q.y, axis_q.z)
+    bpy.context.view_layer.update()
+    scene.frame_set(start)
+    bpy.context.view_layer.update()
+    start_q = cube.matrix_world.to_quaternion().copy()
+    actions_before = {action.name for action in bpy.data.actions}
+    response = call(
+        "create_rotation_animation",
+        {
+            "object_name": cube.name,
+            "start_frame": start,
+            "end_frame": end,
+            "axis": axis,
+            "revolutions": revolutions,
+            "interpolation": interpolation,
+        },
+    )
+    if not response.get("success"):
+        result = {"error": response}
+    else:
+        scene.frame_set(start)
+        bpy.context.view_layer.update()
+        initial_q = cube.matrix_world.to_quaternion().copy()
+        initial_diff = initial_q.rotation_difference(start_q).angle
+        axis_vec = {
+            "X": Vector((1.0, 0.0, 0.0)),
+            "Y": Vector((0.0, 1.0, 0.0)),
+            "Z": Vector((0.0, 0.0, 1.0)),
+        }[axis]
+        previous = initial_q
+        total = 0.0
+        deltas: list[float] = []
+        for frame in range(start + 1, end + 1):
+            scene.frame_set(frame)
+            bpy.context.view_layer.update()
+            current = cube.matrix_world.to_quaternion().copy()
+            delta_q = previous.conjugated() @ current
+            if delta_q.w < 0:
+                delta_q = Quaternion(
+                    (-delta_q.w, -delta_q.x, -delta_q.y, -delta_q.z)
+                )
+            dot = Vector((delta_q.x, delta_q.y, delta_q.z)).dot(axis_vec)
+            angle_delta = 2.0 * math.atan2(dot, delta_q.w)
+            total += angle_delta
+            deltas.append(angle_delta)
+            previous = current
+        result = {
+            "initial_diff": initial_diff,
+            "turns": total / (2.0 * math.pi),
+            "deltas": deltas,
+            "response": response,
+        }
+    data = cube.data
+    bpy.data.objects.remove(cube, do_unlink=True)
+    if data.users == 0:
+        bpy.data.meshes.remove(data)
+    for action in list(bpy.data.actions):
+        if action.name not in actions_before and action.users == 0:
+            bpy.data.actions.remove(action)
+    return result
+
+
+def case_l10f2_rotation_quaternion_continuity() -> None:
+    """QUATERNION/AXIS_ANGLE real winding across turns, axes and tilt."""
+    fresh_scene()
+    failures: list[str] = []
+    axes = ("X", "Y", "Z")
+    revolutions_list = (0.25, 1.0, 2.25, -1.5, 10.0)
+    for mode in ("QUATERNION", "AXIS_ANGLE"):
+        for tilted in (False, True):
+            for axis in axes:
+                for revolutions in revolutions_list:
+                    label = (
+                        f"RotFix_{mode}_{'tilt' if tilted else 'id'}_"
+                        f"{axis}_{str(revolutions).replace('-', 'n').replace('.', '_')}"
+                    )
+                    data = l10f_rotation_measure(
+                        label, mode, axis, revolutions, tilted, "LINEAR"
+                    )
+                    if "error" in data:
+                        failures.append(f"{label}: call failed {data['error']}")
+                        continue
+                    if data["initial_diff"] > 1e-3:
+                        failures.append(f"{label}: initial rotation changed")
+                        continue
+                    if abs(data["turns"] - revolutions) >= 0.01:
+                        failures.append(
+                            f"{label}: turns {data['turns']:.5f} != {revolutions}"
+                        )
+                        continue
+                    expected_step = 2.0 * math.pi * revolutions / 90.0
+                    deltas: list[float] = data["deltas"]
+                    if any(
+                        (delta < -1e-4 if revolutions > 0 else delta > 1e-4)
+                        for delta in deltas
+                    ):
+                        failures.append(f"{label}: reversal in LINEAR deltas")
+                        continue
+                    tolerance = max(0.0005, abs(expected_step) * 0.02)
+                    worst = max(abs(delta - expected_step) for delta in deltas)
+                    if worst > tolerance:
+                        failures.append(
+                            f"{label}: non-constant LINEAR speed worst={worst:.5f}"
+                        )
+    for interpolation in ("BEZIER", "CONSTANT"):
+        for mode in ("QUATERNION", "AXIS_ANGLE"):
+            for tilted in (False, True):
+                for axis in axes:
+                    label = f"RotFix_{mode}_{interpolation}_{axis}_{int(tilted)}"
+                    data = l10f_rotation_measure(
+                        label, mode, axis, 2.25, tilted, interpolation
+                    )
+                    if "error" in data:
+                        failures.append(f"{label}: call failed {data['error']}")
+                    elif abs(data["turns"] - 2.25) >= 0.01:
+                        failures.append(
+                            f"{label}: turns {data['turns']:.5f} != 2.25"
+                        )
+    # Not enough frames to represent the requested winding must not fake success.
+    cube = create_cube("RotFix_NoFrames")
+    cube.rotation_mode = "QUATERNION"
+    for mode in ("QUATERNION", "AXIS_ANGLE"):
+        cube.rotation_mode = mode
+        if mode == "QUATERNION":
+            cube.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        else:
+            cube.rotation_axis_angle = (0.0, 0.0, 0.0, 1.0)
+        short = call(
+            "create_rotation_animation",
+            {
+                "object_name": cube.name,
+                "start_frame": 1,
+                "end_frame": 5,
+                "axis": "Z",
+                "revolutions": 10.0,
+                "interpolation": "LINEAR",
+            },
+        )
+        if short.get("success"):
+            failures.append(f"no-frames {mode} unexpectedly succeeded: {short}")
+        else:
+            error_body = short.get("error")
+            error_message = error_body.get("message") if isinstance(error_body, dict) else ""
+            message = str(error_message or short.get("message", "")).lower()
+            if "frame" not in message and "enough" not in message:
+                failures.append(f"no-frames {mode} error unclear: {short}")
+    if failures:
+        raise AssertionError(" | ".join(failures[:8]))
+
+
 CASES: list[tuple[str, Callable[[], None]]] = [
     ("A_mode_restore_and_keep_edit", case_mode_restore_and_keep_edit),
     ("A_mode_other_object_editing", case_mode_other_object_editing),
@@ -15801,6 +17881,29 @@ CASES: list[tuple[str, Callable[[], None]]] = [
     ("L9F6_defaults_exr", case_l9f6_defaults_exr),
     ("L9F7_export_camera_only_geometry", case_l9f7_export_camera_only_geometry),
     ("L9F7_export_camera_only_allowed", case_l9f7_export_camera_only_allowed),
+    ("L10_insert_keyframe_values", case_l10_insert_keyframe_values),
+    ("L10_delete_keyframe_errors", case_l10_delete_keyframe_errors),
+    ("L10_list_keyframes_slots", case_l10_list_keyframes_slots),
+    ("L10_set_interpolation_filters", case_l10_set_interpolation_filters),
+    ("L10_rotation_animation_modes", case_l10_rotation_animation_modes),
+    ("L10_path_animation_follow", case_l10_path_animation_follow),
+    ("L10_set_fps_validation", case_l10_set_fps_validation),
+    ("L10_create_skeleton_contract", case_l10_create_skeleton_contract),
+    ("L10_pose_bone_units", case_l10_pose_bone_units),
+    ("L10_bind_mesh_weights", case_l10_bind_mesh_weights),
+    ("L10_preset_preserve_action", case_l10_preset_preserve_action),
+    ("L10_preset_walk", case_l10_preset_walk),
+    ("L10_bake_object_constraints", case_l10_bake_object_constraints),
+    ("L10_bake_pose_skeleton", case_l10_bake_pose_skeleton),
+    ("L10_gn_add_modifier", case_l10_gn_add_modifier),
+    ("L10_gn_nodes_connect", case_l10_gn_nodes_connect),
+    ("L10_gn_node_input_types", case_l10_gn_node_input_types),
+    ("L10_gn_geonode_inputs", case_l10_gn_geonode_inputs),
+    ("L10_gn_list_nodes", case_l10_gn_list_nodes),
+    ("L10F1a_skeleton_reuse_preserves", case_l10f1a_skeleton_reuse_preserves),
+    ("L10F1b_skeleton_warnings_and_type_mismatch",
+     case_l10f1b_skeleton_warnings_and_type_mismatch),
+    ("L10F2_rotation_quaternion_continuity", case_l10f2_rotation_quaternion_continuity),
 ]
 
 

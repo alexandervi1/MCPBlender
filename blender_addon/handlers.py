@@ -282,29 +282,110 @@ def _material(name: str) -> bpy.types.Material:
     return material
 
 
+def _slot_identity(slot: Any) -> tuple[str, str] | None:
+    if slot is None:
+        return None
+    return (
+        str(getattr(slot, "identifier", "")),
+        str(getattr(slot, "target_id_type", "")),
+    )
+
+
+def _action_object_users(obj: Any) -> list[str]:
+    animation = getattr(obj, "animation_data", None)
+    action = getattr(animation, "action", None) if animation else None
+    if action is None:
+        return []
+    users: list[str] = []
+    for candidate in bpy.data.objects:
+        other_anim = getattr(candidate, "animation_data", None)
+        if other_anim and getattr(other_anim, "action", None) == action:
+            users.append(candidate.name)
+    return sorted(users)
+
+
+def _shared_action_fields(obj: Any) -> dict[str, Any]:
+    animation = getattr(obj, "animation_data", None)
+    action = getattr(animation, "action", None) if animation else None
+    if action is None:
+        return {
+            "action": None,
+            "shared_action": False,
+            "affected_objects": [],
+            "warnings": [],
+        }
+    others = [name for name in _action_object_users(obj) if name != obj.name]
+    warnings: list[str] = []
+    if others:
+        warnings.append(
+            f"Action '{action.name}' is shared with {others}; this change affects them."
+        )
+    return {
+        "action": action.name,
+        "shared_action": bool(others),
+        "affected_objects": others,
+        "warnings": warnings,
+    }
+
+
+def _remove_fcurve_from_object(obj: Any, fc: Any) -> bool:
+    animation = getattr(obj, "animation_data", None)
+    action = getattr(animation, "action", None) if animation else None
+    if action is None:
+        return False
+    if hasattr(action, "layers") and hasattr(action, "slots"):
+        slot = getattr(animation, "action_slot", None)
+        if slot is None:
+            return False
+        ident = _slot_identity(slot)
+        for layer in action.layers:
+            for strip in layer.strips:
+                for channelbag in getattr(strip, "channelbags", []):
+                    cb_slot = getattr(channelbag, "slot", None)
+                    if slot is not None and _slot_identity(cb_slot) != ident:
+                        continue
+                    curves = channelbag.fcurves
+                    for index in range(len(curves)):
+                        if curves[index] == fc:
+                            curves.remove(fc)
+                            return True
+        return False
+    fcurves = getattr(action, "fcurves", None)
+    if fcurves is not None:
+        for index in range(len(fcurves)):
+            if fcurves[index] == fc:
+                fcurves.remove(fc)
+                return True
+    return False
+
+
 def _get_fcurves(obj: bpy.types.Object) -> list[bpy.types.FCurve]:
     if not obj.animation_data or not obj.animation_data.action:
         return []
     action = obj.animation_data.action
-    if hasattr(action, "is_action_layered") and not action.is_action_legacy:
-        fcurves = []
+    if hasattr(action, "layers") and hasattr(action, "slots"):
+        slot = getattr(obj.animation_data, "action_slot", None)
+        if slot is None:
+            return []
+        slot_ident = _slot_identity(slot)
+        fcurves: list[Any] = []
         for layer in action.layers:
             for strip in layer.strips:
-                if hasattr(strip, "channelbags"):
-                    for cb in strip.channelbags:
-                        if hasattr(cb, "fcurves"):
-                            fcurves.extend(cb.fcurves)
+                for channelbag in getattr(strip, "channelbags", []):
+                    cb_slot = getattr(channelbag, "slot", None)
+                    if slot is not None and _slot_identity(cb_slot) != slot_ident:
+                        continue
+                    fcurves.extend(channelbag.fcurves)
         return fcurves
-    else:
-        if hasattr(action, "fcurves"):
-            return list(action.fcurves)
+    if hasattr(action, "fcurves"):
+        return list(action.fcurves)
     return []
 
 
 def _vec(value: Any, default: tuple[float, float, float]) -> tuple[float, float, float]:
     if value is None:
         return default
-    if isinstance(value, (int, float)):
+    if isinstance(value, int | float):
         val = float(value)
         return (val, val, val)
     try:
@@ -5219,63 +5300,11 @@ def _generic_object_tool(tool: str, params: dict[str, Any]) -> Any:
     if tool == "list_modifiers":
         return _list_modifiers_tool(params)
     if tool == "insert_keyframe":
-        name = params.get("object_name") or params.get("name")
-        obj = _object(name)
-        if "value" in params and params["value"] is not None:
-            val = params["value"]
-            try:
-                idx = params.get("index")
-                if idx is not None and idx >= 0:
-                    prop = obj.path_resolve(params["data_path"])
-                    prop[idx] = val
-                else:
-                    parts = params["data_path"].rsplit(".", 1)
-                    if len(parts) == 2:
-                        parent = obj.path_resolve(parts[0])
-                        setattr(parent, parts[1], val)
-                    else:
-                        setattr(obj, params["data_path"], val)
-            except Exception:
-                pass
-        idx_arg = params.get("index")
-        idx_val = idx_arg if idx_arg is not None else -1
-        obj.keyframe_insert(data_path=params["data_path"], frame=params["frame"], index=idx_val)
-        return {"name": obj.name, "frame": params["frame"]}
+        return _insert_keyframe_tool(params)
     if tool == "delete_keyframe":
-        name = params.get("object_name") or params.get("name")
-        obj = _object(name)
-        kwargs = {"data_path": params["data_path"]}
-        if params.get("frame") is not None:
-            kwargs["frame"] = params["frame"]
-        kwargs["index"] = params.get("index") if params.get("index") is not None else -1
-        obj.keyframe_delete(**kwargs)
-        return {"name": obj.name, "frame": params.get("frame")}
+        return _delete_keyframe_tool(params)
     if tool == "list_keyframes":
-        name = params.get("object_name") or params.get("name")
-        obj = _object(name)
-        filter_dp = params.get("data_path")
-        include_vals = bool(params.get("include_values", True))
-        results = []
-        for fc in _get_fcurves(obj):
-            if filter_dp and fc.data_path != filter_dp:
-                continue
-            fcurve_data = {
-                "data_path": fc.data_path,
-                "array_index": fc.array_index,
-            }
-            if include_vals:
-                fcurve_data["keyframes"] = [
-                    {
-                        "frame": kp.co.x,
-                        "value": kp.co.y,
-                        "interpolation": kp.interpolation,
-                    }
-                    for kp in fc.keyframe_points
-                ]
-            else:
-                fcurve_data["frames"] = [kp.co.x for kp in fc.keyframe_points]
-            results.append(fcurve_data)
-        return results
+        return _list_keyframes_tool(params)
     raise CommandError("UnsupportedTool", f"Tool '{tool}' needs a specialized handler.", 501)
 
 
@@ -10362,159 +10391,708 @@ def _ensure_node_group_io(node_group: Any) -> None:
 
 
 def add_geometry_nodes_modifier(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    modifier_name = params.get("modifier_name", "Geometry Nodes")
-    modifier = obj.modifiers.new(modifier_name, "NODES")
-    group_name = params.get("node_group_name") or f"{obj.name} {modifier_name}"
-    node_group = bpy.data.node_groups.get(group_name)
-    if node_group is None:
-        node_group = bpy.data.node_groups.new(group_name, "GeometryNodeTree")
-    if params.get("create_default_io", True):
-        _ensure_node_group_io(node_group)
-    modifier.node_group = node_group
-    return {"object_name": obj.name, "modifier_name": modifier.name, "node_group": node_group.name}
+    obj = _object(params.get("object_name"))
+    raw_modifier_name = params.get("modifier_name", "Geometry Nodes")
+    if raw_modifier_name is None:
+        raw_modifier_name = "Geometry Nodes"
+    if not isinstance(raw_modifier_name, str) or not raw_modifier_name.strip():
+        raise CommandError("InvalidParams", "modifier_name must be a non-empty string.", 400)
+    modifier_name = raw_modifier_name
+    raw_group_name = params.get("node_group_name")
+    if raw_group_name is not None:
+        if not isinstance(raw_group_name, str) or not raw_group_name.strip():
+            raise CommandError(
+                "InvalidParams", "node_group_name must be non-empty when provided.", 400
+            )
+    raw_default_io = params.get("create_default_io", True)
+    create_default_io = True if raw_default_io is None else raw_default_io
+    if not isinstance(create_default_io, bool):
+        raise CommandError("InvalidParams", "create_default_io must be boolean.", 400)
+    owned_raw = obj.get("mcp:geonode_modifiers", "[]")
+    try:
+        owned = json.loads(owned_raw) if isinstance(owned_raw, str) else owned_raw
+    except Exception:
+        owned = []
+    if not isinstance(owned, list):
+        owned = []
+    existing_modifier = obj.modifiers.get(modifier_name)
+    reused_modifier = False
+    if existing_modifier is not None:
+        if modifier_name not in owned or existing_modifier.type != "NODES":
+            raise CommandError(
+                "NameConflict",
+                f"Modifier '{modifier_name}' already exists on '{obj.name}' and was not "
+                "created by add_geometry_nodes_modifier.",
+                400,
+            )
+        reused_modifier = True
+    created_group = False
+    reused_group = False
+    group = None
+    if raw_group_name:
+        group = bpy.data.node_groups.get(raw_group_name)
+        if group is not None:
+            if group.bl_idname != "GeometryNodeTree":
+                raise CommandError(
+                    "InvalidObjectType",
+                    f"Node group '{raw_group_name}' is a {group.bl_idname}, not a "
+                    "GeometryNodeTree.",
+                    400,
+                )
+            reused_group = True
+        else:
+            group = bpy.data.node_groups.new(raw_group_name, "GeometryNodeTree")
+            group["mcp:geonode_created"] = True
+            created_group = True
+    elif reused_modifier and getattr(existing_modifier, "node_group", None) is not None:
+        group = existing_modifier.node_group
+        if group.bl_idname != "GeometryNodeTree":
+            raise CommandError(
+                "InvalidObjectType",
+                f"Node group '{group.name}' is not a GeometryNodeTree.",
+                400,
+            )
+        reused_group = True
+    else:
+        base_name = f"{obj.name} {modifier_name}"
+        candidate = base_name
+        if bpy.data.node_groups.get(candidate) is not None:
+            index = 2
+            while bpy.data.node_groups.get(f"{base_name}_MCP_{index}") is not None:
+                index += 1
+            candidate = f"{base_name}_MCP_{index}"
+        group = bpy.data.node_groups.new(candidate, "GeometryNodeTree")
+        group["mcp:geonode_created"] = True
+        created_group = True
+    warnings: list[str] = []
+    io_added = False
+    if create_default_io:
+        before_nodes = len(group.nodes)
+        before_items = len(group.interface.items_tree)
+        _ensure_node_group_io(group)
+        io_added = (
+            len(group.nodes) != before_nodes or len(group.interface.items_tree) != before_items
+        )
+    modifier = existing_modifier
+    created_modifier = False
+    if modifier is None:
+        modifier = obj.modifiers.new(modifier_name, "NODES")
+        created_modifier = True
+        owned.append(modifier.name)
+        obj["mcp:geonode_modifiers"] = json.dumps(sorted(set(owned)))
+    modifier.node_group = group
+    has_output_link = any(
+        node.bl_idname == "NodeGroupOutput"
+        and any(link.to_node == node for link in group.links)
+        for node in group.nodes
+    )
+    if not create_default_io and not has_output_link:
+        modifier.show_viewport = False
+        modifier.show_render = False
+        warnings.append(
+            "create_default_io=False left the group without a connected Group Output; "
+            "modifier viewport/render were disabled so original geometry is preserved."
+        )
+    else:
+        modifier.show_viewport = True
+        modifier.show_render = True
+    with contextlib.suppress(Exception):
+        obj.update_tag()
+    if obj.type == "MESH" and getattr(obj, "data", None) is not None:
+        with contextlib.suppress(Exception):
+            obj.data.update()
+    bpy.context.view_layer.update()
+    shared = _node_group_shared_fields(group, obj, affects_all_users=True)
+    warnings = warnings + list(shared.get("warnings", []))
+    shared["warnings"] = warnings
+    response = {
+        "object_name": obj.name,
+        "modifier_name": modifier.name,
+        "modifier_type": modifier.type,
+        "node_group": group.name,
+        "created_modifier": created_modifier,
+        "reused_modifier": reused_modifier,
+        "created_group": created_group,
+        "reused_group": reused_group,
+        "create_default_io": create_default_io,
+        "default_io_added": io_added,
+        "modifier_enabled": bool(modifier.show_viewport),
+    }
+    response.update(shared)
+    return response
+
+
+def _geonode_created_nodes(group: Any) -> list[str]:
+    raw = group.get("mcp:geonode_nodes", "[]")
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        parsed = []
+    return [item for item in parsed if isinstance(item, str)] if isinstance(parsed, list) else []
+
+
+def _save_geonode_created_nodes(group: Any, names: list[str]) -> None:
+    group["mcp:geonode_nodes"] = json.dumps(sorted(set(names)))
+
+
+def _validate_node_location(value: Any) -> tuple[float, float]:
+    if value is None:
+        return 0.0, 0.0
+    if not isinstance(value, list | tuple) or len(value) != 2:
+        raise CommandError("InvalidParams", "location must be a list of 2 numbers.", 400)
+    result: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int | float):
+            raise CommandError("InvalidParams", "location elements must be numbers.", 400)
+        number = float(item)
+        if not math.isfinite(number):
+            raise CommandError("InvalidParams", "location elements must be finite.", 400)
+        result.append(number)
+    return result[0], result[1]
+
+
+def _validate_node_properties(node: Any, properties: Any) -> dict[str, Any]:
+    if properties is None:
+        return {}
+    if not isinstance(properties, dict):
+        raise CommandError("InvalidParams", "properties must be an object/dict.", 400)
+    converted: dict[str, Any] = {}
+    for key, value in properties.items():
+        if not isinstance(key, str) or not key:
+            raise CommandError("InvalidParams", "Property names must be non-empty strings.", 400)
+        prop = node.bl_rna.properties.get(key)
+        if prop is None or prop.is_readonly:
+            raise CommandError(
+                "InvalidParams",
+                f"Invalid or read-only property '{key}' for node '{node.name}' "
+                f"({node.bl_idname}).",
+                400,
+            )
+        try:
+            converted[key] = _validate_rna_value(prop, value, "Node", key)
+        except CommandError as exc:
+            raise CommandError(
+                "InvalidParams",
+                f"Invalid value for node property '{key}' on '{node.name}': {exc.message}",
+                400,
+            ) from exc
+    return converted
 
 
 def create_node(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    modifier = obj.modifiers.get(params.get("modifier_name") or "Geometry Nodes")
-    if not modifier or modifier.type != "NODES" or not modifier.node_group:
-        raise CommandError("GeometryNodesNotSetup", f"Geometry Nodes modifier is not setup on '{obj.name}'")
-    group = modifier.node_group
-    node = group.nodes.new(params["node_type"])
-    if params.get("node_name"):
-        node.name = params["node_name"]
-    if "location" in params:
-        node.location = params["location"]
-    for k, v in params.get("properties", {}).items():
-        if hasattr(node, k):
-            setattr(node, k, v)
-    return {"node_name": node.name, "node_type": node.bl_idname}
+    obj = _object(params.get("object_name"))
+    modifier, group = _geonode_modifier_and_group(obj, params.get("modifier_name"))
+    raw_type = params.get("node_type")
+    if not isinstance(raw_type, str) or not raw_type.strip():
+        raise CommandError("InvalidParams", "node_type must be a non-empty string.", 400)
+    node_type = raw_type.strip()
+    raw_name = params.get("node_name")
+    if raw_name is not None and (not isinstance(raw_name, str) or not raw_name.strip()):
+        raise CommandError("InvalidParams", "node_name must be non-empty when provided.", 400)
+    location = _validate_node_location(params.get("location", (0.0, 0.0)))
+    properties = params.get("properties", {})
+    if properties is None:
+        properties = {}
+    owned = _geonode_created_nodes(group)
+    existing = None
+    if raw_name is not None:
+        existing = group.nodes.get(raw_name)
+        if existing is not None:
+            if raw_name not in owned:
+                raise CommandError(
+                    "NameConflict",
+                    f"Node '{raw_name}' already exists in group '{group.name}' and was "
+                    "not created by create_node.",
+                    400,
+                )
+            if existing.bl_idname != node_type:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Node '{raw_name}' exists with type {existing.bl_idname}, not {node_type}.",
+                    400,
+                )
+    reused = existing is not None
+    if reused:
+        node = existing
+        converted = _validate_node_properties(node, properties)
+        old_props = {key: getattr(node, key) for key in converted}
+        old_location = tuple(node.location)
+        try:
+            node.location = location
+            for key, value in converted.items():
+                setattr(node, key, value)
+        except Exception as exc:
+            node.location = old_location
+            for key, value in old_props.items():
+                with contextlib.suppress(Exception):
+                    setattr(node, key, value)
+            raise CommandError(
+                "InvalidParams", f"Could not update node '{node.name}': {exc}", 400
+            ) from exc
+    else:
+        if raw_name is None:
+            candidate = node_type
+            if group.nodes.get(candidate) is not None:
+                index = 2
+                while group.nodes.get(f"{node_type}_MCP_{index}") is not None:
+                    index += 1
+                candidate = f"{node_type}_MCP_{index}"
+        else:
+            candidate = raw_name
+        try:
+            node = group.nodes.new(node_type)
+            node.name = candidate
+        except Exception as exc:
+            raise CommandError(
+                "InvalidParams",
+                f"Node type '{node_type}' is not valid in GeometryNodeTree: {exc}",
+                400,
+            ) from exc
+        try:
+            converted = _validate_node_properties(node, properties)
+            node.location = location
+            for key, value in converted.items():
+                setattr(node, key, value)
+        except Exception:
+            with contextlib.suppress(Exception):
+                group.nodes.remove(node)
+            raise
+        owned.append(node.name)
+        _save_geonode_created_nodes(group, owned)
+    _refresh_all_node_group_users(group)
+    shared = _node_group_shared_fields(group, obj, affects_all_users=True)
+    shared["warnings"] = list(shared.get("warnings", []))
+    actual_props = {
+        key: _modifier_property_json(getattr(node, key)) for key in converted
+    }
+    response = {
+        "object_name": obj.name,
+        "modifier_name": modifier.name,
+        "node_group": group.name,
+        "node_name": node.name,
+        "node_type": node.bl_idname,
+        "location": [float(node.location[0]), float(node.location[1])],
+        "properties": actual_props,
+        "created": not reused,
+        "reused": reused,
+    }
+    response.update(shared)
+    return response
+
+
+def _socket_type_name(socket: Any) -> str:
+    raw = str(getattr(socket, "type", "") or getattr(socket, "bl_idname", "")).upper()
+    mapping = {
+        "VALUE": "VALUE", "FLOAT": "VALUE", "NODESOCKETFLOAT": "VALUE",
+        "INT": "INT", "NODESOCKETINT": "INT",
+        "BOOLEAN": "BOOLEAN", "BOOL": "BOOLEAN", "NODESOCKETBOOL": "BOOLEAN",
+        "VECTOR": "VECTOR", "NODESOCKETVECTOR": "VECTOR",
+        "RGBA": "RGBA", "COLOR": "RGBA", "NODESOCKETCOLOR": "RGBA",
+        "STRING": "STRING", "NODESOCKETSTRING": "STRING",
+        "OBJECT": "OBJECT", "NODESOCKETOBJECT": "OBJECT",
+        "COLLECTION": "COLLECTION", "NODESOCKETCOLLECTION": "COLLECTION",
+        "MATERIAL": "MATERIAL", "NODESOCKETMATERIAL": "MATERIAL",
+        "MENU": "MENU", "NODESOCKETMENU": "MENU",
+        "GEOMETRY": "GEOMETRY", "NODESOCKETGEOMETRY": "GEOMETRY",
+    }
+    return mapping.get(raw, raw)
+
+
+def _resolve_node_socket(
+    sockets: Any, ref: Any, node_name: str, direction: str
+) -> tuple[Any, int]:
+    label = "from_socket" if direction == "output" else "to_socket"
+    if isinstance(ref, bool):
+        raise CommandError("InvalidParams", f"{label} must be a name or integer index.", 400)
+    if isinstance(ref, int):
+        if ref < 0 or ref >= len(sockets):
+            raise CommandError(
+                "InvalidParams",
+                f"Socket index {ref} is out of range for {direction}s on node '{node_name}' "
+                f"(count {len(sockets)}).",
+                400,
+            )
+        return sockets[ref], ref
+    if isinstance(ref, str) and ref.strip():
+        matches = [(index, socket) for index, socket in enumerate(sockets) if socket.name == ref]
+        if not matches:
+            raise CommandError(
+                "InvalidParams",
+                f"Socket '{ref}' not found among {direction}s on node '{node_name}'.",
+                400,
+            )
+        if len(matches) == 1:
+            return matches[0][1], matches[0][0]
+        enabled = [(index, socket) for index, socket in matches if getattr(socket, "enabled", True)]
+        if len(enabled) == 1:
+            return enabled[0][1], enabled[0][0]
+        raise CommandError(
+            "InvalidParams",
+            f"Socket name '{ref}' is ambiguous on node '{node_name}' "
+            f"({len(matches)} matches); use a numeric index.",
+            400,
+        )
+    raise CommandError("InvalidParams", f"{label} must be a non-empty name or index.", 400)
+
+
+def _sockets_are_compatible(from_socket: Any, to_socket: Any) -> bool:
+    from_type = _socket_type_name(from_socket)
+    to_type = _socket_type_name(to_socket)
+    if from_type == to_type:
+        return True
+    numeric = {"VALUE", "INT", "BOOLEAN", "VECTOR", "RGBA"}
+    return from_type in numeric and to_type in numeric
+
+
+def _group_has_link_path(group: Any, start_node: Any, target_node: Any) -> bool:
+    stack = [start_node]
+    visited: set[Any] = set()
+    while stack:
+        node = stack.pop()
+        if node == target_node:
+            return True
+        if node in visited:
+            continue
+        visited.add(node)
+        for link in group.links:
+            if link.from_node == node:
+                stack.append(link.to_node)
+    return False
 
 
 def connect_nodes(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    modifier = obj.modifiers.get(params.get("modifier_name") or "Geometry Nodes")
-    if not modifier or modifier.type != "NODES" or not modifier.node_group:
-        raise CommandError("GeometryNodesNotSetup", f"Geometry Nodes modifier is not setup on '{obj.name}'")
-    group = modifier.node_group
-    from_node = group.nodes.get(params["from_node"])
-    to_node = group.nodes.get(params["to_node"])
-    if not from_node or not to_node:
-        raise CommandError("NodeNotFound", "From or to node not found in nodes tree.")
-        
-    def get_socket(node, ref, is_output=False):
-        sockets = node.outputs if is_output else node.inputs
-        if isinstance(ref, int):
-            if ref < len(sockets):
-                return sockets[ref]
-        else:
-            if ref in sockets:
-                return sockets[ref]
-            for s in sockets:
-                if s.name == ref:
-                    return s
-        raise CommandError("SocketNotFound", f"Socket '{ref}' not found on node '{node.name}'")
-        
-    out_socket = get_socket(from_node, params["from_socket"], True)
-    in_socket = get_socket(to_node, params["to_socket"], False)
-    group.links.new(out_socket, in_socket)
-    return {"connected": True}
+    obj = _object(params.get("object_name"))
+    modifier, group = _geonode_modifier_and_group(obj, params.get("modifier_name"))
+    from_name = params.get("from_node")
+    to_name = params.get("to_node")
+    if not isinstance(from_name, str) or not from_name.strip():
+        raise CommandError("InvalidParams", "from_node must be a non-empty string.", 400)
+    if not isinstance(to_name, str) or not to_name.strip():
+        raise CommandError("InvalidParams", "to_node must be a non-empty string.", 400)
+    from_node = group.nodes.get(from_name)
+    to_node = group.nodes.get(to_name)
+    if from_node is None or to_node is None:
+        missing = from_name if from_node is None else to_name
+        raise CommandError("InvalidParams", f"Node '{missing}' not found in group '{group.name}'.", 400)
+    out_socket, out_index = _resolve_node_socket(
+        from_node.outputs, params.get("from_socket"), from_node.name, "output"
+    )
+    in_socket, in_index = _resolve_node_socket(
+        to_node.inputs, params.get("to_socket"), to_node.name, "input"
+    )
+    if not _sockets_are_compatible(out_socket, in_socket):
+        raise CommandError(
+            "InvalidParams",
+            f"Incompatible socket types: {_socket_type_name(out_socket)} "
+            f"({from_node.name}.{out_socket.name}) cannot connect to "
+            f"{_socket_type_name(in_socket)} ({to_node.name}.{in_socket.name}).",
+            400,
+        )
+    exact = next(
+        (
+            link for link in group.links
+            if link.from_node == from_node and link.from_socket == out_socket
+            and link.to_node == to_node and link.to_socket == in_socket
+        ),
+        None,
+    )
+    shared = _node_group_shared_fields(group, obj, affects_all_users=True)
+    if exact is not None:
+        response = {
+            "connected": True,
+            "reused": True,
+            "replaced_existing": False,
+            "from_node": from_node.name,
+            "from_socket": out_socket.name,
+            "from_socket_index": out_index,
+            "to_node": to_node.name,
+            "to_socket": in_socket.name,
+            "to_socket_index": in_index,
+            "link_count": len(group.links),
+        }
+        response.update(shared)
+        return response
+    if from_node == to_node or _group_has_link_path(group, to_node, from_node):
+        raise CommandError(
+            "InvalidParams",
+            f"Connecting {from_node.name}.{out_socket.name} to {to_node.name}.{in_socket.name} "
+            "would create a cycle in the node graph.",
+            400,
+        )
+    replacing_links = [
+        link for link in group.links
+        if link.to_node == to_node and link.to_socket == in_socket
+    ]
+    try:
+        group.links.new(out_socket, in_socket)
+    except Exception as exc:
+        raise CommandError(
+            "InvalidParams", f"Could not create link: {exc}", 400
+        ) from exc
+    _refresh_all_node_group_users(group)
+    response = {
+        "connected": True,
+        "reused": False,
+        "replaced_existing": bool(replacing_links),
+        "replaced_links": len(replacing_links),
+        "from_node": from_node.name,
+        "from_socket": out_socket.name,
+        "from_socket_index": out_index,
+        "from_socket_type": _socket_type_name(out_socket),
+        "to_node": to_node.name,
+        "to_socket": in_socket.name,
+        "to_socket_index": in_index,
+        "to_socket_type": _socket_type_name(in_socket),
+        "link_count": len(group.links),
+    }
+    response.update(shared)
+    return response
 
 
 def set_node_input(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    modifier = obj.modifiers.get(params.get("modifier_name") or "Geometry Nodes")
-    if not modifier or modifier.type != "NODES" or not modifier.node_group:
-        raise CommandError("GeometryNodesNotSetup", f"Geometry Nodes modifier is not setup on '{obj.name}'")
-    group = modifier.node_group
-    node = group.nodes.get(params["node_name"])
-    if not node:
-        raise CommandError("NodeNotFound", f"Node '{params['node_name']}' not found.")
-    
-    ref = params["input_socket"]
-    sockets = node.inputs
-    socket = None
-    if isinstance(ref, int):
-        if ref < len(sockets):
-            socket = sockets[ref]
+    obj = _object(params.get("object_name"))
+    modifier, group = _geonode_modifier_and_group(obj, params.get("modifier_name"))
+    node_name = params.get("node_name")
+    if not isinstance(node_name, str) or not node_name.strip():
+        raise CommandError("InvalidParams", "node_name must be a non-empty string.", 400)
+    node = group.nodes.get(node_name)
+    if node is None:
+        raise CommandError(
+            "InvalidParams", f"Node '{node_name}' not found in group '{group.name}'.", 400
+        )
+    ref = params.get("input_socket")
+    if ref is None:
+        ref = params.get("input_name")
+    if ref is None:
+        raise CommandError("InvalidParams", "input_socket is required.", 400)
+    socket, socket_index = _resolve_node_socket(node.inputs, ref, node.name, "input")
+    kind = _normalize_socket_kind(socket.type or socket.bl_idname)
+    converted = _convert_socket_value(kind, params.get("value"), f"node input '{socket.name}'")
+    old_value = getattr(socket, "default_value", None)
+    if hasattr(old_value, "__iter__") and not isinstance(old_value, str | bytes):
+        old_copy = list(old_value)
     else:
-        if ref in sockets:
-            socket = sockets[ref]
-        else:
-            for s in sockets:
-                if s.name == ref:
-                    socket = s
-                    break
-    if not socket:
-        raise CommandError("SocketNotFound", f"Socket '{ref}' not found on node '{node.name}'")
-    socket.default_value = params["value"]
-    return {"node_name": node.name, "socket": socket.name, "value": socket.default_value}
+        old_copy = old_value
+    try:
+        socket.default_value = converted
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            socket.default_value = old_copy
+        raise CommandError(
+            "InvalidParams",
+            f"Invalid value for node input '{socket.name}' (type {kind}): {exc}",
+            400,
+        ) from exc
+    linked = bool(getattr(socket, "is_linked", False))
+    _refresh_all_node_group_users(group)
+    shared = _node_group_shared_fields(group, obj, affects_all_users=True)
+    warnings = list(shared.get("warnings", []))
+    if linked:
+        warnings.append(
+            f"Socket '{socket.name}' is linked; its default_value has no effect on the "
+            "evaluated result."
+        )
+    shared["warnings"] = warnings
+    response = {
+        "object_name": obj.name,
+        "modifier_name": modifier.name,
+        "node_group": group.name,
+        "node_name": node.name,
+        "socket": socket.name,
+        "socket_name": socket.name,
+        "socket_index": socket_index,
+        "socket_type": kind,
+        "value": _socket_value_json(getattr(socket, "default_value", None)),
+        "linked": linked,
+        "warning": warnings[0] if warnings else None,
+    }
+    response.update(shared)
+    return response
+
+
+def _interface_input_items(group: Any) -> list[Any]:
+    interface = getattr(group, "interface", None)
+    if interface is None:
+        return []
+    items = getattr(interface, "items_tree", None)
+    if items is None:
+        raw_items = getattr(interface, "items", [])
+        items = raw_items() if callable(raw_items) else raw_items
+    return [item for item in items if getattr(item, "item_type", "SOCKET") == "SOCKET"]
+
+
+def _modifier_input_entry(modifier: Any, identifier: str) -> Any | None:
+    props = getattr(modifier, "properties", None)
+    inputs = getattr(props, "inputs", None) if props is not None else None
+    if inputs is None:
+        return None
+    with contextlib.suppress(Exception):
+        return getattr(inputs, identifier)
+    with contextlib.suppress(Exception):
+        return inputs[identifier]
+    return None
 
 
 def set_geonode_input(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    modifier = obj.modifiers.get(params.get("modifier_name") or "Geometry Nodes")
-    if not modifier or modifier.type != "NODES":
-        raise CommandError("GeometryNodesNotSetup", f"Geometry Nodes modifier is not setup on '{obj.name}'")
-    group = modifier.node_group
-    if not group:
-        raise CommandError("NoNodeGroup", "No node group linked to modifier.")
-    
-    found_input = None
-    if hasattr(group, "interface"):
-        items = getattr(group.interface, "items_tree", None)
-        if items is None:
-            raw_items = getattr(group.interface, "items", [])
-            items = raw_items() if callable(raw_items) else raw_items
-        for item in items:
-            if (
-                item.item_type == "SOCKET"
-                and item.in_out == "INPUT"
-                and item.name == params["input_name"]
-            ):
-                found_input = item
-                break
-    else:
-        found_input = group.inputs.get(params["input_name"])
-        
-    if not found_input:
-        raise CommandError("InputNotFound", f"Group input '{params['input_name']}' not found.")
-        
-    identifier = found_input.identifier
-    try:
-        modifier[identifier] = params["value"]
-    except (TypeError, ValueError, RuntimeError, KeyError) as exc:
+    obj = _object(params.get("object_name"))
+    modifier, group = _geonode_modifier_and_group(obj, params.get("modifier_name"))
+    input_name = params.get("input_name")
+    if not isinstance(input_name, str) or not input_name.strip():
+        raise CommandError("InvalidParams", "input_name must be a non-empty string.", 400)
+    matches = [
+        item for item in _interface_input_items(group)
+        if getattr(item, "in_out", None) == "INPUT" and item.name == input_name
+    ]
+    if not matches and getattr(group, "interface", None) is None:
+        old_item = group.inputs.get(input_name) if hasattr(group, "inputs") else None
+        if old_item is not None:
+            matches = [old_item]
+    if not matches:
         raise CommandError(
             "InvalidParams",
-            f"Invalid value for Geometry Nodes input '{params['input_name']}': {exc}",
+            f"Group input '{input_name}' not found in group '{group.name}'.",
             400,
-        ) from exc
-    obj.data.update()
-    return {"object_name": obj.name, "input_name": params["input_name"], "value": modifier[identifier]}
+        )
+    if len(matches) > 1:
+        raise CommandError(
+            "InvalidParams",
+            f"Group input name '{input_name}' is ambiguous on group '{group.name}'.",
+            400,
+        )
+    item = matches[0]
+    identifier = item.identifier
+    socket_type = getattr(item, "socket_type", "NodeSocketFloat")
+    kind = _normalize_socket_kind(socket_type)
+    converted = _convert_socket_value(
+        kind, params.get("value"), f"Geometry Nodes input '{input_name}'"
+    )
+    entry = _modifier_input_entry(modifier, identifier)
+    if entry is not None:
+        try:
+            if kind in {"OBJECT", "COLLECTION", "MATERIAL"}:
+                entry["value"] = converted
+            elif kind in {"VECTOR", "RGBA"}:
+                try:
+                    entry["value"] = list(converted)
+                except Exception:
+                    entry["value"] = tuple(converted)
+            else:
+                entry["value"] = converted
+        except Exception as exc:
+            raise CommandError(
+                "InvalidParams",
+                f"Invalid value for Geometry Nodes input '{input_name}': {exc}",
+                400,
+            ) from exc
+        try:
+            raw_value = entry.get("value") if hasattr(entry, "get") else entry["value"]
+        except Exception:
+            raw_value = None
+        actual = _socket_value_json(raw_value)
+    else:
+        try:
+            modifier[identifier] = converted
+        except Exception as exc:
+            raise CommandError(
+                "InvalidParams",
+                f"Invalid value for Geometry Nodes input '{input_name}': {exc}",
+                400,
+            ) from exc
+        actual = _socket_value_json(converted)
+    with contextlib.suppress(Exception):
+        obj.update_tag()
+    if obj.type == "MESH" and getattr(obj, "data", None) is not None:
+        with contextlib.suppress(Exception):
+            obj.data.update()
+    bpy.context.view_layer.update()
+    shared = _node_group_shared_fields(group, obj, affects_all_users=False)
+    warnings = list(shared.get("warnings", []))
+    shared["warnings"] = warnings
+    response = {
+        "object_name": obj.name,
+        "modifier_name": modifier.name,
+        "node_group": group.name,
+        "input_name": input_name,
+        "input_identifier": identifier,
+        "socket_type": kind,
+        "value": actual,
+        "modifier_only": True,
+        "warning": warnings[0] if warnings else None,
+    }
+    response.update(shared)
+    return response
+
+
+def _socket_index(sockets: Any, socket: Any) -> int | None:
+    for index, candidate in enumerate(sockets):
+        if candidate == socket:
+            return index
+    return None
 
 
 def list_nodes(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    modifier = obj.modifiers.get(params.get("modifier_name") or "Geometry Nodes")
-    if not modifier or modifier.type != "NODES" or not modifier.node_group:
+    obj = _object(params.get("object_name"))
+    modifier, group = _geonode_modifier_and_group(
+        obj, params.get("modifier_name"), required=False
+    )
+    raw_links = params.get("include_links", True)
+    include_links = True if raw_links is None else raw_links
+    if not isinstance(include_links, bool):
+        raise CommandError("InvalidParams", "include_links must be boolean.", 400)
+    raw_defaults = params.get("include_socket_defaults", True)
+    include_defaults = True if raw_defaults is None else raw_defaults
+    if not isinstance(include_defaults, bool):
+        raise CommandError("InvalidParams", "include_socket_defaults must be boolean.", 400)
+    if modifier is None or group is None:
         return {"nodes": [], "links": []}
-    group = modifier.node_group
-    nodes_list = []
+    nodes_list: list[dict[str, Any]] = []
     for node in group.nodes:
-        ninfo = {"name": node.name, "type": node.bl_idname, "location": list(node.location)}
-        if params.get("include_socket_defaults", True):
-            ninfo["inputs"] = [{"name": s.name, "default_value": getattr(s, "default_value", None)} for s in node.inputs]
-            ninfo["outputs"] = [{"name": s.name, "default_value": getattr(s, "default_value", None)} for s in node.outputs]
-        nodes_list.append(ninfo)
-    links_list = []
-    if params.get("include_links", True):
+        node_info: dict[str, Any] = {
+            "name": node.name,
+            "type": node.bl_idname,
+            "label": node.label,
+            "location": [float(node.location[0]), float(node.location[1])],
+        }
+        inputs_info = []
+        outputs_info = []
+        for socket in node.inputs:
+            entry = {
+                "name": socket.name,
+                "identifier": socket.identifier,
+                "type": _socket_type_name(socket),
+                "is_linked": bool(getattr(socket, "is_linked", False)),
+            }
+            if include_defaults:
+                entry["default_value"] = _socket_value_json(
+                    getattr(socket, "default_value", None)
+                )
+            inputs_info.append(entry)
+        for socket in node.outputs:
+            entry = {
+                "name": socket.name,
+                "identifier": socket.identifier,
+                "type": _socket_type_name(socket),
+                "is_linked": bool(getattr(socket, "is_linked", False)),
+            }
+            if include_defaults:
+                entry["default_value"] = _socket_value_json(
+                    getattr(socket, "default_value", None)
+                )
+            outputs_info.append(entry)
+        if include_defaults:
+            node_info["inputs"] = inputs_info
+            node_info["outputs"] = outputs_info
+        nodes_list.append(node_info)
+    links_list: list[dict[str, Any]] = []
+    if include_links:
         for link in group.links:
             links_list.append({
                 "from_node": link.from_node.name,
                 "from_socket": link.from_socket.name,
+                "from_socket_index": _socket_index(link.from_node.outputs, link.from_socket),
                 "to_node": link.to_node.name,
-                "to_socket": link.to_socket.name
+                "to_socket": link.to_socket.name,
+                "to_socket_index": _socket_index(link.to_node.inputs, link.to_socket),
             })
     return {"nodes": nodes_list, "links": links_list}
 
@@ -11083,111 +11661,888 @@ def create_hdri_lighting(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _apply_key_interpolation_after_insert(
+    obj: Any, data_path: str, frames: list[int], interpolation: str
+) -> None:
+    frame_set = set(frames)
+    for fc in _get_fcurves(obj):
+        if fc.data_path != data_path:
+            continue
+        for kp in fc.keyframe_points:
+            if any(abs(kp.co.x - float(frame)) <= 1e-4 for frame in frame_set):
+                kp.interpolation = interpolation
+        fc.update()
+
+
 def create_rotation_animation(params: dict[str, Any]) -> dict[str, Any]:
     name = params.get("object_name") or params.get("name")
     obj = _object(name)
-    sf = int(params["start_frame"])
-    ef = int(params["end_frame"])
-    axis = params.get("axis", "Z").upper()
-    revolutions = float(params.get("revolutions", 1.0))
-    interpolation = params.get("interpolation", "LINEAR").upper()
-    
-    axis_idx = {"X": 0, "Y": 1, "Z": 2}[axis]
-    
-    bpy.context.scene.frame_set(sf)
-    rot = list(obj.rotation_euler)
-    obj.keyframe_insert(data_path="rotation_euler", index=axis_idx, frame=sf)
-    
-    bpy.context.scene.frame_set(ef)
-    rot[axis_idx] += revolutions * 2.0 * math.pi
-    obj.rotation_euler = rot
-    obj.keyframe_insert(data_path="rotation_euler", index=axis_idx, frame=ef)
-    
-    for fc in _get_fcurves(obj):
-        if fc.data_path == "rotation_euler" and fc.array_index == axis_idx:
-            for kp in fc.keyframe_points:
-                if kp.co.x in (sf, ef):
-                    kp.interpolation = interpolation
-    return {"object_name": obj.name, "start_frame": sf, "end_frame": ef}
+    sf = _require_int_value(params.get("start_frame"), "start_frame", minimum=0)
+    ef = _require_int_value(params.get("end_frame"), "end_frame", minimum=0)
+    if ef <= sf:
+        raise CommandError("InvalidParams", "end_frame must be greater than start_frame.", 400)
+    raw_axis = params.get("axis", "Z")
+    if raw_axis is None:
+        raw_axis = "Z"
+    if not isinstance(raw_axis, str) or raw_axis.upper() not in {"X", "Y", "Z"}:
+        raise CommandError("InvalidParams", "axis must be X, Y, or Z.", 400)
+    axis = raw_axis.upper()
+    revolutions = params.get("revolutions", 1.0)
+    if revolutions is None:
+        revolutions = 1.0
+    if isinstance(revolutions, bool) or not isinstance(revolutions, int | float):
+        raise CommandError("InvalidParams", "revolutions must be a finite number.", 400)
+    revolutions = float(revolutions)
+    if not math.isfinite(revolutions):
+        raise CommandError("InvalidParams", "revolutions must be finite.", 400)
+    raw_interpolation = params.get("interpolation", "LINEAR")
+    interpolation = str("LINEAR" if raw_interpolation is None else raw_interpolation).upper()
+    if interpolation not in {"LINEAR", "BEZIER", "CONSTANT"}:
+        raise CommandError("InvalidParams", "Invalid interpolation mode.", 400)
+    delta = revolutions * 2.0 * math.pi
+    axis_vectors = {
+        "X": Vector((1.0, 0.0, 0.0)),
+        "Y": Vector((0.0, 1.0, 0.0)),
+        "Z": Vector((0.0, 0.0, 1.0)),
+    }
+    axis_vector = axis_vectors[axis]
+    scene = bpy.context.scene
+    old_frame = scene.frame_current
+    mode = obj.rotation_mode
+    if mode in {"QUATERNION", "AXIS_ANGLE"}:
+        intervals = ef - sf
+        required_intervals = int(math.floor(abs(delta) / math.pi)) + 1
+        if abs(delta) > 0.0 and intervals < required_intervals:
+            raise CommandError(
+                "InvalidParams",
+                f"Not enough frames between start_frame={sf} and end_frame={ef} to "
+                f"represent {revolutions} revolutions: {intervals} frame intervals "
+                f"available, need at least {required_intervals} (less than 180 degrees "
+                "per frame). Increase end_frame or reduce revolutions.",
+                400,
+            )
+    keyed_frames: list[int] = []
+    key_data_path = "rotation_euler"
+    try:
+        scene.frame_set(sf)
+        if mode == "QUATERNION":
+            from mathutils import Quaternion
+            key_data_path = "rotation_quaternion"
+            q0 = obj.rotation_quaternion.copy()
+            initial_value = [float(v) for v in q0]
+            previous_q = q0.copy()
+            final_q = q0.copy()
+            span = float(ef - sf)
+            for frame in range(sf, ef + 1):
+                progress = (frame - sf) / span
+                half = (delta * progress) / 2.0
+                sin_half = math.sin(half)
+                axis_quat = Quaternion(
+                    (
+                        math.cos(half),
+                        axis_vector.x * sin_half,
+                        axis_vector.y * sin_half,
+                        axis_vector.z * sin_half,
+                    )
+                )
+                q = q0 @ axis_quat
+                if q.dot(previous_q) < 0.0:
+                    q = Quaternion((-q.w, -q.x, -q.y, -q.z))
+                obj.rotation_quaternion = q
+                obj.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+                previous_q = q.copy()
+                final_q = q.copy()
+                keyed_frames.append(frame)
+            _apply_key_interpolation_after_insert(
+                obj, "rotation_quaternion", keyed_frames, interpolation
+            )
+            final_value = [float(v) for v in final_q]
+        elif mode == "AXIS_ANGLE":
+            from mathutils import Quaternion
+            key_data_path = "rotation_axis_angle"
+            initial_aa = [float(v) for v in obj.rotation_axis_angle]
+            initial_value = initial_aa
+            init_angle = initial_aa[0]
+            init_axis = Vector(initial_aa[1:4])
+            if init_axis.length > 1e-8:
+                init_axis.normalize()
+            else:
+                init_axis = axis_vector.copy()
+            aligned = abs(init_axis.dot(axis_vector)) > 0.9999
+            span = float(ef - sf)
+            if init_angle == 0.0 or aligned:
+                base_axis = init_axis if aligned else axis_vector
+                if aligned and base_axis.dot(axis_vector) < 0:
+                    base_axis = -base_axis
+                final_value = [initial_aa[0], base_axis.x, base_axis.y, base_axis.z]
+                for frame in range(sf, ef + 1):
+                    progress = (frame - sf) / span
+                    angle = init_angle + delta * progress
+                    values = [
+                        float(angle),
+                        float(base_axis.x),
+                        float(base_axis.y),
+                        float(base_axis.z),
+                    ]
+                    obj.rotation_axis_angle = values
+                    obj.keyframe_insert(data_path="rotation_axis_angle", frame=frame)
+                    final_value = values
+                    keyed_frames.append(frame)
+            else:
+                half0 = init_angle / 2.0
+                sin0 = math.sin(half0)
+                q0 = Quaternion(
+                    (
+                        math.cos(half0),
+                        init_axis.x * sin0,
+                        init_axis.y * sin0,
+                        init_axis.z * sin0,
+                    )
+                )
+                previous_q = q0.copy()
+                previous_axis = init_axis.copy()
+                final_value = initial_aa
+                for frame in range(sf, ef + 1):
+                    progress = (frame - sf) / span
+                    half = (delta * progress) / 2.0
+                    sin_half = math.sin(half)
+                    axis_quat = Quaternion(
+                        (
+                            math.cos(half),
+                            axis_vector.x * sin_half,
+                            axis_vector.y * sin_half,
+                            axis_vector.z * sin_half,
+                        )
+                    )
+                    q = q0 @ axis_quat
+                    if q.dot(previous_q) < 0.0:
+                        q = Quaternion((-q.w, -q.x, -q.y, -q.z))
+                    previous_q = q.copy()
+                    angle_q = 2.0 * math.acos(max(-1.0, min(1.0, float(q.w))))
+                    sin_out = math.sin(angle_q / 2.0)
+                    if sin_out > 1e-8:
+                        axis_q = Vector((q.x, q.y, q.z)) / sin_out
+                        previous_axis = axis_q.copy()
+                    else:
+                        axis_q = previous_axis.copy()
+                    values = [
+                        float(angle_q),
+                        float(axis_q.x),
+                        float(axis_q.y),
+                        float(axis_q.z),
+                    ]
+                    obj.rotation_axis_angle = values
+                    obj.keyframe_insert(data_path="rotation_axis_angle", frame=frame)
+                    final_value = values
+                    keyed_frames.append(frame)
+            _apply_key_interpolation_after_insert(
+                obj, "rotation_axis_angle", keyed_frames, interpolation
+            )
+        else:
+            key_data_path = "rotation_euler"
+            initial_euler = Vector(obj.rotation_euler)
+            initial_value = [float(v) for v in initial_euler]
+            axis_index = {"X": 0, "Y": 1, "Z": 2}[axis]
+            obj.rotation_euler = initial_euler
+            obj.keyframe_insert(data_path="rotation_euler", index=axis_index, frame=sf)
+            keyed_frames.append(sf)
+            final_euler = initial_euler.copy()
+            final_euler[axis_index] += delta
+            obj.rotation_euler = final_euler
+            obj.keyframe_insert(data_path="rotation_euler", index=axis_index, frame=ef)
+            keyed_frames.append(ef)
+            _apply_key_interpolation_after_insert(
+                obj, "rotation_euler", keyed_frames, interpolation
+            )
+            final_euler_list = [float(v) for v in final_euler]
+            final_value = final_euler_list
+    finally:
+        scene.frame_set(old_frame)
+    response = {
+        "object_name": obj.name,
+        "start_frame": sf,
+        "end_frame": ef,
+        "axis": axis,
+        "revolutions": revolutions,
+        "delta_radians": delta,
+        "delta_degrees": math.degrees(delta),
+        "rotation_mode": mode,
+        "keyed_data_path": key_data_path,
+        "initial_value": initial_value,
+        "final_value": final_value,
+        "final_angle_radians": delta if mode == "AXIS_ANGLE" and keyed_frames else (
+            (initial_euler[{"X": 0, "Y": 1, "Z": 2}[axis]] + delta)
+            if mode != "QUATERNION" else None
+        ),
+        "final_angle_degrees": math.degrees(delta) if mode != "QUATERNION" else None,
+        "keyed_frames": keyed_frames,
+        "keyframes_created": len(keyed_frames),
+        "frame_restored": scene.frame_current == old_frame,
+    }
+    response.update(_shared_action_fields(obj))
+    return response
+
+
+def _path_constraint_names(obj: Any) -> list[str]:
+    raw = obj.get("mcp:path_constraints", "[]")
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        parsed = []
+    if not isinstance(parsed, list):
+        return []
+    return [name for name in parsed if isinstance(name, str)]
+
+
+def _save_path_constraint_names(obj: Any, names: list[str]) -> None:
+    obj["mcp:path_constraints"] = json.dumps(sorted(set(names)))
 
 
 def create_path_animation(params: dict[str, Any]) -> dict[str, Any]:
     name = params.get("object_name") or params.get("name")
     obj = _object(name)
-    path = _object(params["path_name"])
-    sf = int(params["start_frame"])
-    ef = int(params["end_frame"])
-    
-    constraint = obj.constraints.new("FOLLOW_PATH")
+    path_name = params.get("path_name")
+    if not isinstance(path_name, str) or not path_name.strip():
+        raise CommandError("InvalidParams", "path_name must be a non-empty string.", 400)
+    path = _object(path_name)
+    if path.type != "CURVE":
+        raise CommandError(
+            "InvalidObjectType",
+            f"Path target '{path.name}' must be a CURVE object; got {path.type}.",
+            400,
+        )
+    sf = _require_int_value(params.get("start_frame"), "start_frame", minimum=0)
+    ef = _require_int_value(params.get("end_frame"), "end_frame", minimum=0)
+    if ef <= sf:
+        raise CommandError("InvalidParams", "end_frame must be greater than start_frame.", 400)
+    follow_raw = params.get("follow_curve", True)
+    follow_curve = True if follow_raw is None else follow_raw
+    if not isinstance(follow_curve, bool):
+        raise CommandError("InvalidParams", "follow_curve must be boolean.", 400)
+    fixed_raw = params.get("use_fixed_location", False)
+    use_fixed = False if fixed_raw is None else fixed_raw
+    if not isinstance(use_fixed, bool):
+        raise CommandError("InvalidParams", "use_fixed_location must be boolean.", 400)
+    path_duration = int(getattr(path.data, "path_duration", 0) or 0)
+    if path_duration <= 0:
+        raise CommandError(
+            "InvalidParams",
+            f"Curve '{path.name}' has invalid path_duration {path_duration}; must be > 0.",
+            400,
+        )
+    if hasattr(path.data, "use_path") and not path.data.use_path:
+        path.data.use_path = True
+    owned_names = _path_constraint_names(obj)
+    constraint = None
+    reused = False
+    for existing in obj.constraints:
+        if existing.name in owned_names and existing.type == "FOLLOW_PATH":
+            constraint = existing
+            reused = True
+            break
+    if constraint is None:
+        preferred = "MCP_PathAnimation"
+        candidate = preferred
+        if obj.constraints.get(candidate) is not None:
+            index = 2
+            while obj.constraints.get(f"{preferred}_{index}") is not None:
+                index += 1
+            candidate = f"{preferred}_{index}"
+        constraint = obj.constraints.new("FOLLOW_PATH")
+        constraint.name = candidate
+        owned_names.append(constraint.name)
+        _save_path_constraint_names(obj, owned_names)
     constraint.target = path
-    constraint.use_fixed_location = bool(params.get("use_fixed_location", False))
-    constraint.use_curve_follow = bool(params.get("follow_curve", True))
-    
-    if constraint.use_fixed_location:
-        constraint.offset_factor = 0.0
-        constraint.keyframe_insert(data_path="offset_factor", frame=sf)
-        constraint.offset_factor = 1.0
-        constraint.keyframe_insert(data_path="offset_factor", frame=ef)
-    else:
-        constraint.offset = 0.0
-        constraint.keyframe_insert(data_path="offset", frame=sf)
-        constraint.offset = -100.0
-        constraint.keyframe_insert(data_path="offset", frame=ef)
-        
-    return {"object_name": obj.name, "constraint_name": constraint.name}
+    constraint.use_curve_follow = follow_curve
+    constraint.use_fixed_location = use_fixed
+    scene = bpy.context.scene
+    old_frame = scene.frame_current
+    try:
+        if use_fixed:
+            constraint.offset_factor = 0.0
+            constraint.keyframe_insert(data_path="offset_factor", frame=sf)
+            constraint.offset_factor = 1.0
+            constraint.keyframe_insert(data_path="offset_factor", frame=ef)
+            channel = "offset_factor"
+            start_value, end_value = 0.0, 1.0
+        else:
+            constraint.offset = 0.0
+            constraint.keyframe_insert(data_path="offset", frame=sf)
+            constraint.offset = -float(path_duration)
+            constraint.keyframe_insert(data_path="offset", frame=ef)
+            channel = "offset"
+            start_value, end_value = 0.0, -float(path_duration)
+        prefix = f'constraints["{constraint.name}"].'
+        for fc in _get_fcurves(obj):
+            if fc.data_path != prefix + channel:
+                continue
+            for kp in fc.keyframe_points:
+                if abs(kp.co.x - sf) <= 1e-4 or abs(kp.co.x - ef) <= 1e-4:
+                    kp.interpolation = "LINEAR"
+            fc.update()
+        scene.frame_set(old_frame)
+    finally:
+        scene.frame_set(old_frame)
+    response = {
+        "object_name": obj.name,
+        "constraint_name": constraint.name,
+        "reused": reused,
+        "path_name": path.name,
+        "path_duration": path_duration,
+        "start_frame": sf,
+        "end_frame": ef,
+        "follow_curve": follow_curve,
+        "use_fixed_location": use_fixed,
+        "keyed_channel": channel,
+        "start_value": start_value,
+        "end_value": end_value,
+        "frame_restored": scene.frame_current == old_frame,
+    }
+    response.update(_shared_action_fields(obj))
+    return response
 
 
 def set_fps(params: dict[str, Any]) -> dict[str, Any]:
+    fps = _require_int_value(params.get("fps"), "fps", minimum=1)
+    if fps > 240:
+        raise CommandError("InvalidParams", "fps must be between 1 and 240.", 400)
+    base_raw = params.get("fps_base", 1.0)
+    if base_raw is None:
+        fps_base = 1.0
+    else:
+        if isinstance(base_raw, bool) or not isinstance(base_raw, int | float):
+            raise CommandError("InvalidParams", "fps_base must be a positive finite number.", 400)
+        fps_base = float(base_raw)
+        if not math.isfinite(fps_base) or fps_base <= 0.0:
+            raise CommandError("InvalidParams", "fps_base must be > 0 and finite.", 400)
     scene = bpy.context.scene
-    scene.render.fps = int(params["fps"])
-    scene.render.fps_base = float(params.get("fps_base", 1.0))
-    return {"fps": scene.render.fps, "fps_base": scene.render.fps_base}
+    old = (scene.render.fps, scene.render.fps_base)
+    try:
+        scene.render.fps = fps
+        scene.render.fps_base = fps_base
+    except Exception as exc:
+        scene.render.fps, scene.render.fps_base = old
+        raise CommandError("InvalidParams", f"Could not set fps: {exc}", 400) from exc
+    effective = float(scene.render.fps) / float(scene.render.fps_base)
+    return {
+        "fps": int(scene.render.fps),
+        "fps_base": float(scene.render.fps_base),
+        "effective_fps": effective,
+        "frame_duration_seconds": 1.0 / effective,
+        "note": "fps/fps_base changes playback timing only; existing keyframes and frame numbers are unchanged.",
+    }
+
+
+def _optional_bool(params: dict[str, Any], key: str, default: bool) -> bool:
+    value = params.get(key, default)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise CommandError("InvalidParams", f"{key} must be boolean.", 400)
+    return value
 
 
 def bake_animation(params: dict[str, Any]) -> dict[str, Any]:
-    sf = int(params["start_frame"])
-    ef = int(params["end_frame"])
-    step = int(params.get("step", 1))
-    
-    names = params.get("object_names")
-    if names:
-        bpy.ops.object.select_all(action='DESELECT')
-        for name in names:
-            _object(name).select_set(True)
-            
-    bpy.ops.nla.bake(
-        frame_start=sf,
-        frame_end=ef,
-        step=step,
-        only_selected=True if names else False,
-        visual_keying=bool(params.get("visual_keying", True)),
-        clear_constraints=bool(params.get("clear_constraints", False)),
-        clear_parents=bool(params.get("clear_parents", False)),
-        bake_types=set(params.get("bake_types", ["OBJECT"]))
+    sf = _require_int_value(params.get("start_frame"), "start_frame", minimum=0)
+    ef = _require_int_value(params.get("end_frame"), "end_frame", minimum=0)
+    if ef < sf:
+        raise CommandError("InvalidParams", "end_frame must be greater than or equal to start_frame.", 400)
+    raw_step = params.get("step", 1)
+    step = _require_int_value(1 if raw_step is None else raw_step, "step", minimum=1)
+    visual_keying = _optional_bool(params, "visual_keying", True)
+    clear_constraints = _optional_bool(params, "clear_constraints", False)
+    clear_parents = _optional_bool(params, "clear_parents", False)
+    raw_types = params.get("bake_types")
+    if raw_types is None:
+        bake_types = ["OBJECT"]
+    else:
+        if not isinstance(raw_types, list) or not raw_types:
+            raise CommandError("InvalidParams", "bake_types must be a non-empty list of OBJECT/POSE.", 400)
+        bake_types = []
+        for item in raw_types:
+            if not isinstance(item, str) or item.upper() not in {"OBJECT", "POSE"}:
+                raise CommandError("InvalidParams", f"Invalid bake_type '{item}'; valid: OBJECT, POSE.", 400)
+            upper = item.upper()
+            if upper not in bake_types:
+                bake_types.append(upper)
+    raw_names = params.get("object_names")
+    if raw_names is None:
+        target_objects = list(bpy.context.selected_objects)
+        if not target_objects:
+            raise CommandError(
+                "InvalidParams",
+                "object_names was omitted and no objects are selected to bake.",
+                400,
+            )
+    else:
+        if not isinstance(raw_names, list) or not raw_names:
+            raise CommandError("InvalidParams", "object_names must be a non-empty list of strings.", 400)
+        seen: set[str] = set()
+        target_objects = []
+        for name in raw_names:
+            if not isinstance(name, str) or not name.strip():
+                raise CommandError("InvalidParams", "object_names entries must be non-empty strings.", 400)
+            if name in seen:
+                continue
+            seen.add(name)
+            target_objects.append(_object(name))
+    scene = bpy.context.scene
+    old_frame = scene.frame_current
+    old_selected = list(bpy.context.selected_objects)
+    old_active = bpy.context.view_layer.objects.active
+    old_mode = old_active.mode if old_active is not None else "OBJECT"
+    processed_names = [obj.name for obj in target_objects]
+    source_shared: set[str] = set()
+    for target_obj in target_objects:
+        for other_name in _action_object_users(target_obj):
+            if other_name not in processed_names:
+                source_shared.add(other_name)
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        for obj in target_objects:
+            obj.select_set(True)
+        active_target = target_objects[0]
+        if "POSE" in bake_types:
+            armature_target = next((obj for obj in target_objects if obj.type == "ARMATURE"), None)
+            if armature_target is not None:
+                active_target = armature_target
+        bpy.context.view_layer.objects.active = active_target
+        pose_mode_target = None
+        if "POSE" in bake_types:
+            armatures = [obj for obj in target_objects if obj.type == "ARMATURE"]
+            if armatures:
+                pose_mode_target = armatures[0]
+                bpy.context.view_layer.objects.active = pose_mode_target
+                if pose_mode_target.mode != "POSE":
+                    bpy.ops.object.mode_set(mode="POSE")
+                for pose_bone in pose_mode_target.pose.bones:
+                    pose_bone.select = True
+        result = bpy.ops.nla.bake(
+            frame_start=sf,
+            frame_end=ef,
+            step=step,
+            only_selected=True,
+            visual_keying=visual_keying,
+            clear_constraints=clear_constraints,
+            clear_parents=clear_parents,
+            bake_types=set(bake_types),
+            use_current_action=True,
+        )
+        if "FINISHED" not in result:
+            raise CommandError("BakeFailed", f"Blender nla.bake returned {result}.", 500)
+    finally:
+        with contextlib.suppress(Exception):
+            active_now = bpy.context.view_layer.objects.active
+            if active_now is not None and active_now.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+        for obj in list(bpy.context.selected_objects):
+            with contextlib.suppress(Exception):
+                obj.select_set(False)
+        for obj in old_selected:
+            with contextlib.suppress(Exception):
+                obj.select_set(True)
+        with contextlib.suppress(Exception):
+            bpy.context.view_layer.objects.active = old_active
+        with contextlib.suppress(Exception):
+            if old_active is not None and old_active.mode != old_mode:
+                bpy.ops.object.mode_set(mode=old_mode)
+        with contextlib.suppress(Exception):
+            scene.frame_set(old_frame)
+    actions: dict[str, str | None] = {}
+    for obj in target_objects:
+        animation = getattr(obj, "animation_data", None)
+        action = getattr(animation, "action", None) if animation else None
+        actions[obj.name] = action.name if action else None
+    warnings: list[str] = []
+    if source_shared:
+        warnings.append(
+            "Bake uses the current action which is shared with "
+            f"{sorted(source_shared)}; those objects are affected."
+        )
+    return {
+        "baked": True,
+        "object_names": processed_names,
+        "shared_action": bool(source_shared),
+        "affected_objects": sorted(source_shared),
+        "warnings": warnings,
+        "start_frame": sf,
+        "end_frame": ef,
+        "step": step,
+        "visual_keying": visual_keying,
+        "clear_constraints": clear_constraints,
+        "clear_parents": clear_parents,
+        "bake_types": bake_types,
+        "actions": actions,
+        "frame_restored": scene.frame_current == old_frame,
+        "selection_restored": list(bpy.context.selected_objects) == old_selected,
+        "active_restored": bpy.context.view_layer.objects.active == old_active,
+    }
+
+
+def _require_int_value(value: Any, label: str, minimum: int | None = None) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise CommandError("InvalidParams", f"{label} must be an integer.", 400)
+    if minimum is not None and value < minimum:
+        raise CommandError("InvalidParams", f"{label} must be >= {minimum}.", 400)
+    return value
+
+
+def _normalize_data_path(obj: Any, data_path: Any) -> tuple[str, Any]:
+    if not isinstance(data_path, str) or not data_path.strip():
+        raise CommandError("InvalidParams", "data_path must be a non-empty string.", 400)
+    try:
+        return data_path, obj.path_resolve(data_path)
+    except Exception as exc:
+        if data_path in obj.keys():
+            return f'["{data_path}"]', obj[data_path]
+        raise CommandError(
+            "InvalidParams",
+            f"Data path '{data_path}' does not exist on object '{obj.name}'.",
+            400,
+        ) from exc
+
+
+def _split_final_path(obj: Any, key_path: str) -> tuple[Any, str, bool]:
+    if key_path.endswith("]"):
+        bracket = key_path.rfind("[")
+        prefix = key_path[:bracket]
+        token = key_path[bracket + 1:-1]
+        container = obj.path_resolve(prefix) if prefix else obj
+        if token.startswith(("\"", "'")) and token.endswith(("\"", "'")):
+            return container, token[1:-1], True
+        if token.lstrip("-").isdigit():
+            return container, token, True
+        return container, token, True
+    if "." in key_path:
+        prefix, attr = key_path.rsplit(".", 1)
+        return obj.path_resolve(prefix), attr, False
+    return obj, key_path, False
+
+
+def _current_path_value(obj: Any, key_path: str) -> tuple[Any, Any, str, bool]:
+    container, key, is_bracket = _split_final_path(obj, key_path)
+    if is_bracket:
+        if isinstance(key, str) and key.lstrip("-").isdigit():
+            return container, int(key), key, True
+        return container, key, key, True
+    return container, key, key, False
+
+
+def _assign_data_path_value(
+    obj: Any, data_path: Any, value: Any, index: int | None
+) -> tuple[str, Any]:
+    key_path, _ = _normalize_data_path(obj, data_path)
+    container, key, key_name, is_bracket = _current_path_value(obj, key_path)
+    try:
+        if is_bracket:
+            if isinstance(key, int):
+                actual = container[key]
+            else:
+                actual = container[key]
+        else:
+            actual = getattr(container, key)
+    except Exception as exc:
+        raise CommandError(
+            "InvalidParams", f"Data path '{data_path}' cannot be resolved: {exc}", 400
+        ) from exc
+    if index is not None:
+        _require_int_value(index, "index", minimum=0)
+        if isinstance(actual, str | bytes) or not hasattr(actual, "__setitem__"):
+            raise CommandError(
+                "InvalidParams",
+                f"Data path '{data_path}' is not an indexable array for index {index}.",
+                400,
+            )
+        try:
+            length = len(actual)
+        except Exception as exc:
+            raise CommandError("InvalidParams", f"Cannot read length of '{data_path}'.", 400) from exc
+        if index >= length:
+            raise CommandError(
+                "InvalidParams",
+                f"index {index} is out of range for '{data_path}' (length {length}).",
+                400,
+            )
+        try:
+            actual[index] = value
+        except Exception as exc:
+            raise CommandError(
+                "InvalidParams", f"Invalid value for '{data_path}'[{index}]: {exc}", 400
+            ) from exc
+    else:
+        try:
+            if is_bracket:
+                container[key] = value
+            else:
+                setattr(container, key, value)
+        except Exception as exc:
+            raise CommandError(
+                "InvalidParams", f"Invalid value for '{data_path}': {exc}", 400
+            ) from exc
+    try:
+        after = obj.path_resolve(key_path)
+    except Exception:
+        after = None
+    return key_path, _modifier_property_json(after)
+
+
+def _action_has_keyframes(action: Any) -> bool:
+    if action is None:
+        return False
+    if hasattr(action, "layers") and hasattr(action, "slots"):
+        for layer in action.layers:
+            for strip in layer.strips:
+                for channelbag in getattr(strip, "channelbags", []):
+                    for fc in channelbag.fcurves:
+                        if len(fc.keyframe_points):
+                            return True
+        return False
+    for fc in getattr(action, "fcurves", []):
+        if len(fc.keyframe_points):
+            return True
+    return False
+
+
+def _insert_keyframe_tool(params: dict[str, Any]) -> dict[str, Any]:
+    name = params.get("object_name") or params.get("name")
+    obj = _object(name)
+    data_path = params.get("data_path")
+    frame = _require_int_value(params.get("frame"), "frame", minimum=0)
+    index = params.get("index")
+    if index is not None:
+        _require_int_value(index, "index", minimum=0)
+    value_present = "value" in params and params["value"] is not None
+    key_path, current = _normalize_data_path(obj, data_path)
+    if index is not None and not hasattr(current, "__getitem__"):
+        raise CommandError(
+            "InvalidParams", f"Data path '{data_path}' is not an array; index is invalid.", 400
+        )
+    if index is not None:
+        try:
+            if index >= len(current):
+                raise CommandError(
+                    "InvalidParams",
+                    f"index {index} is out of range for '{data_path}' (length {len(current)}).",
+                    400,
+                )
+        except TypeError as exc:
+            raise CommandError(
+                "InvalidParams", f"Data path '{data_path}' is not an array.", 400
+            ) from exc
+    if value_present:
+        key_path, applied_value = _assign_data_path_value(obj, data_path, params["value"], index)
+    else:
+        applied_value = _modifier_property_json(current)
+    idx_arg = index if index is not None else -1
+    try:
+        obj.keyframe_insert(data_path=key_path, frame=frame, index=idx_arg)
+    except Exception as exc:
+        raise CommandError(
+            "InvalidParams",
+            f"Could not insert keyframe on '{key_path}' at frame {frame}: {exc}",
+            400,
+        ) from exc
+    keyed: list[dict[str, Any]] = []
+    for fc in _get_fcurves(obj):
+        if fc.data_path != key_path:
+            continue
+        if index is not None and fc.array_index != index:
+            continue
+        for kp in fc.keyframe_points:
+            if abs(kp.co.x - frame) <= 1e-4:
+                keyed.append({
+                    "data_path": fc.data_path,
+                    "array_index": fc.array_index,
+                    "frame": float(kp.co.x),
+                    "value": float(kp.co.y),
+                    "interpolation": kp.interpolation,
+                })
+    response = {
+        "object_name": obj.name,
+        "data_path": key_path,
+        "frame": frame,
+        "index": index,
+        "applied_value": applied_value,
+        "keyed_values": keyed,
+        "keyframes": keyed,
+    }
+    response.update(_shared_action_fields(obj))
+    return response
+
+
+def _delete_keyframe_tool(params: dict[str, Any]) -> dict[str, Any]:
+    name = params.get("object_name") or params.get("name")
+    obj = _object(name)
+    raw_path = params.get("data_path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise CommandError("InvalidParams", "data_path must be a non-empty string.", 400)
+    frame = params.get("frame")
+    if frame is not None:
+        frame = _require_int_value(frame, "frame", minimum=0)
+    index = params.get("index")
+    if index is not None:
+        index = _require_int_value(index, "index", minimum=0)
+    path = raw_path
+    if raw_path not in obj.keys():
+        try:
+            obj.path_resolve(raw_path)
+        except Exception:
+            if raw_path in obj.keys():
+                path = f'["{raw_path}"]'
+    elif not raw_path.startswith("["):
+        path = f'["{raw_path}"]'
+    matching = [
+        fc for fc in _get_fcurves(obj)
+        if fc.data_path == path and (index is None or fc.array_index == index)
+    ]
+    if not matching:
+        raise CommandError(
+            "InvalidParams",
+            f"Channel '{raw_path}'"
+            + (f" index {index}" if index is not None else "")
+            + " not found on object; no keyframes deleted.",
+            400,
+        )
+    has_key = any(
+        frame is None or abs(kp.co.x - frame) <= 0.01
+        for fc in matching
+        for kp in fc.keyframe_points
     )
-    return {"baked": True, "start_frame": sf, "end_frame": ef}
+    if not has_key:
+        raise CommandError(
+            "InvalidParams",
+            f"No keyframe keys found for channel '{raw_path}'"
+            + (f" at frame {frame}" if frame is not None else "")
+            + "; no keyframes deleted.",
+            400,
+        )
+    deleted: list[dict[str, Any]] = []
+    for fc in matching:
+        removed_any = False
+        for kp in reversed(list(fc.keyframe_points)):
+            if frame is not None and abs(kp.co.x - frame) > 0.01:
+                continue
+            deleted.append({
+                "data_path": fc.data_path,
+                "array_index": fc.array_index,
+                "frame": float(kp.co.x),
+                "value": float(kp.co.y),
+            })
+            fc.keyframe_points.remove(kp)
+            removed_any = True
+        if removed_any:
+            fc.update()
+    action = obj.animation_data.action if obj.animation_data else None
+    action_empty = not _action_has_keyframes(action)
+    shared = _shared_action_fields(obj)
+    warnings = list(shared.get("warnings", []))
+    if action_empty and action is not None:
+        warnings.append(
+            f"Action '{action.name}' now has no keyframes; it was kept to avoid data loss."
+        )
+    shared["warnings"] = warnings
+    response = {
+        "object_name": obj.name,
+        "data_path": raw_path,
+        "frame": frame,
+        "index": index,
+        "deleted_keyframes": deleted,
+        "deleted_count": len(deleted),
+        "deleted_frames": sorted({item["frame"] for item in deleted}),
+        "action_empty": action_empty,
+        "action_removed": False,
+    }
+    response.update(shared)
+    return response
+
+
+def _list_keyframes_tool(params: dict[str, Any]) -> dict[str, Any]:
+    name = params.get("object_name") or params.get("name")
+    obj = _object(name)
+    filter_dp = params.get("data_path")
+    if filter_dp is not None:
+        if not isinstance(filter_dp, str) or not filter_dp.strip():
+            raise CommandError("InvalidParams", "data_path must be non-empty when provided.", 400)
+        if filter_dp in obj.keys() and not filter_dp.startswith("["):
+            filter_dp = f'["{filter_dp}"]'
+    include_values = params.get("include_values", True)
+    if include_values is None:
+        include_values = True
+    if not isinstance(include_values, bool):
+        raise CommandError("InvalidParams", "include_values must be boolean.", 400)
+    results: list[dict[str, Any]] = []
+    for fc in _get_fcurves(obj):
+        if filter_dp is not None and fc.data_path != filter_dp:
+            continue
+        entry: dict[str, Any] = {
+            "data_path": fc.data_path,
+            "array_index": fc.array_index,
+        }
+        if include_values:
+            entry["keyframes"] = [
+                {
+                    "frame": float(kp.co.x),
+                    "value": float(kp.co.y),
+                    "interpolation": kp.interpolation,
+                }
+                for kp in fc.keyframe_points
+            ]
+        else:
+            entry["frames"] = [float(kp.co.x) for kp in fc.keyframe_points]
+        results.append(entry)
+    return results
 
 
 def set_interpolation(params: dict[str, Any]) -> dict[str, Any]:
     name = params.get("object_name") or params.get("name")
     obj = _object(name)
-    interpolation = params["interpolation"].upper()
+    raw_interp = params.get("interpolation")
+    if not isinstance(raw_interp, str) or raw_interp.upper() not in {
+        "LINEAR", "BEZIER", "CONSTANT"
+    }:
+        raise CommandError(
+            "InvalidParams", "interpolation must be LINEAR, BEZIER, or CONSTANT.", 400
+        )
+    interpolation = raw_interp.upper()
     data_path = params.get("data_path")
+    if data_path is not None:
+        if not isinstance(data_path, str) or not data_path.strip():
+            raise CommandError("InvalidParams", "data_path must be non-empty when provided.", 400)
+        if data_path in obj.keys() and not data_path.startswith("["):
+            data_path = f'["{data_path}"]'
     frame = params.get("frame")
-    
+    if frame is not None:
+        frame = _require_int_value(frame, "frame", minimum=0)
     if not obj.animation_data or not obj.animation_data.action:
-        raise CommandError("NoAnimationData", f"Object '{obj.name}' has no active action/keyframes.")
-        
-    count = 0
+        raise CommandError(
+            "InvalidParams", f"Object '{obj.name}' has no active action/keyframes.", 400
+        )
+    matched: list[Any] = []
     for fc in _get_fcurves(obj):
-        if data_path and fc.data_path != data_path:
+        if data_path is not None and fc.data_path != data_path:
             continue
         for kp in fc.keyframe_points:
             if frame is not None and abs(kp.co.x - frame) > 0.01:
                 continue
-            kp.interpolation = interpolation
-            count += 1
-    return {"object_name": obj.name, "updated_keyframes_count": count, "interpolation": interpolation}
+            matched.append(kp)
+    if not matched:
+        raise CommandError(
+            "InvalidParams",
+            f"No matching keyframes found on object '{obj.name}' for the requested filters; "
+            "no interpolation changed.",
+            400,
+        )
+    for kp in matched:
+        kp.interpolation = interpolation
+    response = {
+        "object_name": obj.name,
+        "updated_keyframes_count": len(matched),
+        "interpolation": interpolation,
+        "data_path": data_path,
+        "frame": frame,
+    }
+    response.update(_shared_action_fields(obj))
+    return response
 
 
 def setup_advanced_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
@@ -12102,167 +13457,370 @@ def render_viewport_to_base64(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@_restore_mode_after_call
+def _skeleton_bone_specs(skeleton_type: str) -> list[tuple[str, Any, Any, str | None]]:
+    if skeleton_type == "HUMANOID":
+        return [
+            ("Hips", (0.0, 0.0, 1.0), (0.0, 0.0, 1.2), None),
+            ("Spine", (0.0, 0.0, 1.2), (0.0, 0.0, 1.5), "Hips"),
+            ("Neck", (0.0, 0.0, 1.5), (0.0, 0.0, 1.6), "Spine"),
+            ("Head", (0.0, 0.0, 1.6), (0.0, 0.0, 1.85), "Neck"),
+            ("Leg.L", (0.15, 0.0, 1.0), (0.15, 0.0, 0.5), "Hips"),
+            ("Foot.L", (0.15, 0.0, 0.5), (0.15, 0.2, 0.0), "Leg.L"),
+            ("Leg.R", (-0.15, 0.0, 1.0), (-0.15, 0.0, 0.5), "Hips"),
+            ("Foot.R", (-0.15, 0.0, 0.5), (-0.15, 0.2, 0.0), "Leg.R"),
+            ("Arm.L", (0.2, 0.0, 1.45), (0.5, 0.0, 1.2), "Spine"),
+            ("Hand.L", (0.5, 0.0, 1.2), (0.6, 0.0, 1.1), "Arm.L"),
+            ("Arm.R", (-0.2, 0.0, 1.45), (-0.5, 0.0, 1.2), "Spine"),
+            ("Hand.R", (-0.5, 0.0, 1.2), (-0.6, 0.0, 1.1), "Arm.R"),
+        ]
+    return [("Root", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), None)]
+
+
 def create_character_skeleton(params: dict[str, Any]) -> dict[str, Any]:
     name = params.get("name", "Skeleton")
-    skeleton_type = params.get("skeleton_type", "HUMANOID").upper()
-    
+    if name is None:
+        name = "Skeleton"
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    raw_type = params.get("skeleton_type", "HUMANOID")
+    if raw_type is None:
+        raw_type = "HUMANOID"
+    if not isinstance(raw_type, str) or raw_type.upper() not in {"HUMANOID", "ROOT"}:
+        raise CommandError("InvalidParams", "skeleton_type must be HUMANOID or ROOT.", 400)
+    skeleton_type = raw_type.upper()
+    scene = bpy.context.scene
+    old_frame = scene.frame_current
+    old_selected = list(bpy.context.selected_objects)
+    old_active = bpy.context.view_layer.objects.active
+    existing = bpy.data.objects.get(name)
+    if existing is not None:
+        if existing.type != "ARMATURE" or existing.get("mcp:skeleton_created") is not True:
+            raise CommandError(
+                "NameConflict",
+                f"Object '{name}' already exists and was not created by "
+                "create_character_skeleton.",
+                400,
+            )
+        stored_type_raw = existing.get("mcp:skeleton_type")
+        if isinstance(stored_type_raw, str) and stored_type_raw.strip():
+            stored_type = stored_type_raw.upper()
+        else:
+            existing_bone_names = set(existing.data.bones.keys())
+            stored_type = (
+                "ROOT"
+                if existing_bone_names and existing_bone_names.issubset({"Root"})
+                else "HUMANOID"
+            )
+        if stored_type != skeleton_type:
+            raise CommandError(
+                "InvalidParams",
+                f"Object '{name}' already exists as a skeleton with skeleton_type "
+                f"'{stored_type}'; changing it to '{skeleton_type}' is not allowed. "
+                "Use another name for the new skeleton. No changes were made.",
+                400,
+            )
+        standard_names = [item[0] for item in _skeleton_bone_specs(skeleton_type)]
+        existing_names = set(existing.data.bones.keys())
+        missing = [item for item in standard_names if item not in existing_names]
+        warnings: list[str] = []
+        if missing:
+            warnings.append(
+                f"Existing skeleton '{name}' is missing standard {skeleton_type} "
+                f"bone(s): {', '.join(missing)}; missing bones were not recreated."
+            )
+        existing_details = [
+            {
+                "name": bone.name,
+                "parent": bone.parent.name if bone.parent else None,
+                "head": [float(v) for v in bone.head_local],
+                "tail": [float(v) for v in bone.tail_local],
+            }
+            for bone in existing.data.bones
+        ]
+        return {
+            "armature_name": existing.name,
+            "skeleton_type": skeleton_type,
+            "bones_created": [],
+            "bones": existing_details,
+            "existing_bones": existing_details,
+            "missing_bones": missing,
+            "warnings": warnings,
+            "warning": warnings[0] if warnings else None,
+            "created": False,
+            "reused": True,
+            "frame_restored": scene.frame_current == old_frame,
+        }
     arm_data = bpy.data.armatures.new(f"{name}_Data")
     arm_obj = bpy.data.objects.new(name, arm_data)
-    bpy.context.collection.objects.link(arm_obj)
-    
-    bpy.context.view_layer.objects.active = arm_obj
-    bpy.ops.object.mode_set(mode='EDIT')
-    
-    bones_created = []
-    
-    if skeleton_type == "HUMANOID":
-        # Basic skeleton hierarchy
-        hips = arm_data.edit_bones.new("Hips")
-        hips.head = (0.0, 0.0, 1.0)
-        hips.tail = (0.0, 0.0, 1.2)
-        bones_created.append("Hips")
-        
-        spine = arm_data.edit_bones.new("Spine")
-        spine.head = (0.0, 0.0, 1.2)
-        spine.tail = (0.0, 0.0, 1.5)
-        spine.parent = hips
-        bones_created.append("Spine")
-        
-        neck = arm_data.edit_bones.new("Neck")
-        neck.head = (0.0, 0.0, 1.5)
-        neck.tail = (0.0, 0.0, 1.6)
-        neck.parent = spine
-        bones_created.append("Neck")
-        
-        head = arm_data.edit_bones.new("Head")
-        head.head = (0.0, 0.0, 1.6)
-        head.tail = (0.0, 0.0, 1.85)
-        head.parent = neck
-        bones_created.append("Head")
-        
-        leg_l = arm_data.edit_bones.new("Leg.L")
-        leg_l.head = (0.15, 0.0, 1.0)
-        leg_l.tail = (0.15, 0.0, 0.5)
-        leg_l.parent = hips
-        bones_created.append("Leg.L")
-        
-        foot_l = arm_data.edit_bones.new("Foot.L")
-        foot_l.head = (0.15, 0.0, 0.5)
-        foot_l.tail = (0.15, 0.2, 0.0)
-        foot_l.parent = leg_l
-        bones_created.append("Foot.L")
-        
-        leg_r = arm_data.edit_bones.new("Leg.R")
-        leg_r.head = (-0.15, 0.0, 1.0)
-        leg_r.tail = (-0.15, 0.0, 0.5)
-        leg_r.parent = hips
-        bones_created.append("Leg.R")
-        
-        foot_r = arm_data.edit_bones.new("Foot.R")
-        foot_r.head = (-0.15, 0.0, 0.5)
-        foot_r.tail = (-0.15, 0.2, 0.0)
-        foot_r.parent = leg_r
-        bones_created.append("Foot.R")
-        
-        arm_l = arm_data.edit_bones.new("Arm.L")
-        arm_l.head = (0.2, 0.0, 1.45)
-        arm_l.tail = (0.5, 0.0, 1.2)
-        arm_l.parent = spine
-        bones_created.append("Arm.L")
-        
-        hand_l = arm_data.edit_bones.new("Hand.L")
-        hand_l.head = (0.5, 0.0, 1.2)
-        hand_l.tail = (0.6, 0.0, 1.1)
-        hand_l.parent = arm_l
-        bones_created.append("Hand.L")
-        
-        arm_r = arm_data.edit_bones.new("Arm.R")
-        arm_r.head = (-0.2, 0.0, 1.45)
-        arm_r.tail = (-0.5, 0.0, 1.2)
-        arm_r.parent = spine
-        bones_created.append("Arm.R")
-        
-        hand_r = arm_data.edit_bones.new("Hand.R")
-        hand_r.head = (-0.5, 0.0, 1.2)
-        hand_r.tail = (-0.6, 0.0, 1.1)
-        hand_r.parent = arm_r
-        bones_created.append("Hand.R")
-    else:
-        root = arm_data.edit_bones.new("Root")
-        root.head = (0.0, 0.0, 0.0)
-        root.tail = (0.0, 0.0, 1.0)
-        bones_created.append("Root")
-        
-    bpy.ops.object.mode_set(mode='OBJECT')
-    
+    scene.collection.objects.link(arm_obj)
+    arm_obj["mcp:skeleton_created"] = True
+    arm_obj["mcp:skeleton_type"] = skeleton_type
+    bones_created: list[str] = []
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        arm_obj.select_set(True)
+        bpy.context.view_layer.objects.active = arm_obj
+        if arm_obj.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        bpy.ops.object.mode_set(mode="EDIT")
+        edit_bones: dict[str, Any] = {}
+        for bone_name, head, tail, parent_name in _skeleton_bone_specs(skeleton_type):
+            edit_bone = arm_data.edit_bones.new(bone_name)
+            edit_bone.head = head
+            edit_bone.tail = tail
+            if parent_name is not None:
+                edit_bone.parent = edit_bones[parent_name]
+            edit_bones[bone_name] = edit_bone
+            bones_created.append(bone_name)
+        bpy.ops.object.mode_set(mode="OBJECT")
+    except Exception:
+        with contextlib.suppress(Exception):
+            if bpy.context.view_layer.objects.active is not None:
+                bpy.ops.object.mode_set(mode="OBJECT")
+        raise
+    finally:
+        _restore_selection(old_selected, old_active)
+        with contextlib.suppress(Exception):
+            scene.frame_set(old_frame)
+    bone_details = [
+        {
+            "name": bone.name,
+            "parent": bone.parent.name if bone.parent else None,
+            "head": [float(v) for v in bone.head_local],
+            "tail": [float(v) for v in bone.tail_local],
+        }
+        for bone in arm_obj.data.bones
+    ]
     return {
         "armature_name": arm_obj.name,
         "skeleton_type": skeleton_type,
-        "bones_created": bones_created
+        "bones_created": bones_created,
+        "bones": bone_details,
+        "existing_bones": [],
+        "missing_bones": [],
+        "warnings": [],
+        "warning": None,
+        "created": True,
+        "reused": False,
+        "frame_restored": scene.frame_current == old_frame,
     }
+
+
+def _weighted_vertex_count(mesh_obj: Any, arm_obj: Any) -> int:
+    bone_names = {bone.name for bone in arm_obj.data.bones}
+    valid_indices = {
+        group.index for group in mesh_obj.vertex_groups if group.name in bone_names
+    }
+    count = 0
+    for vertex in mesh_obj.data.vertices:
+        if any(
+            group.group in valid_indices and group.weight > 1e-6 for group in vertex.groups
+        ):
+            count += 1
+    return count
 
 
 def bind_mesh_to_armature(params: dict[str, Any]) -> dict[str, Any]:
-    mesh_obj = _object(params["mesh_name"])
-    arm_obj = _object(params["armature_name"])
-    
-    if mesh_obj.type != 'MESH':
-        raise CommandError("InvalidObjectType", f"Object '{mesh_obj.name}' is not a mesh.")
-    if arm_obj.type != 'ARMATURE':
-        raise CommandError("InvalidObjectType", f"Object '{arm_obj.name}' is not an armature.")
-        
-    bpy.ops.object.select_all(action='DESELECT')
-    mesh_obj.select_set(True)
-    arm_obj.select_set(True)
-    bpy.context.view_layer.objects.active = arm_obj
-    
-    bpy.ops.object.parent_set(type='ARMATURE_AUTO')
-    
+    mesh_obj = _object(params.get("mesh_name"))
+    if mesh_obj.type != "MESH":
+        raise CommandError(
+            "InvalidObjectType",
+            f"Object '{mesh_obj.name}' is not a MESH.",
+            400,
+        )
+    arm_obj = _object(params.get("armature_name"))
+    if arm_obj.type != "ARMATURE":
+        raise CommandError(
+            "InvalidObjectType",
+            f"Object '{arm_obj.name}' is not an ARMATURE.",
+            400,
+        )
+    if mesh_obj.data is None or len(mesh_obj.data.vertices) == 0:
+        raise CommandError("EmptyMesh", "Cannot bind an empty mesh to an armature.", 400)
+    if len(arm_obj.data.bones) == 0:
+        raise CommandError("InvalidParams", "Armature has no bones to bind to.", 400)
+    scene = bpy.context.scene
+    old_frame = scene.frame_current
+    old_selected = list(bpy.context.selected_objects)
+    old_active = bpy.context.view_layer.objects.active
+    old_mode = old_active.mode if old_active is not None else "OBJECT"
+    world_before = mesh_obj.matrix_world.copy()
+    existing_modifier = next(
+        (
+            mod for mod in mesh_obj.modifiers
+            if mod.type == "ARMATURE" and getattr(mod, "object", None) == arm_obj
+        ),
+        None,
+    )
+    if existing_modifier is not None and _weighted_vertex_count(mesh_obj, arm_obj) > 0:
+        try:
+            _restore_selection(old_selected, old_active)
+        finally:
+            with contextlib.suppress(Exception):
+                scene.frame_set(old_frame)
+        return {
+            "mesh_name": mesh_obj.name,
+            "armature_name": arm_obj.name,
+            "modifier_name": existing_modifier.name,
+            "reused": True,
+            "weights_assigned": True,
+            "weighted_vertices": _weighted_vertex_count(mesh_obj, arm_obj),
+            "total_vertices": len(mesh_obj.data.vertices),
+            "vertex_groups": [group.name for group in mesh_obj.vertex_groups],
+            "world_position_preserved": True,
+            "status": "Mesh already bound to this armature; reused existing modifier.",
+        }
+    before_modifiers = {mod.name for mod in mesh_obj.modifiers}
+    before_groups = {group.name for group in mesh_obj.vertex_groups}
+    parent_before = mesh_obj.parent
+    matrix_parent_inverse_before = mesh_obj.matrix_parent_inverse.copy()
+    new_modifier = None
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        mesh_obj.select_set(True)
+        arm_obj.select_set(True)
+        bpy.context.view_layer.objects.active = arm_obj
+        if arm_obj.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        result = bpy.ops.object.parent_set(type="ARMATURE_AUTO")
+        if "FINISHED" not in result:
+            raise CommandError("BindFailed", f"parent_set returned {result}.", 500)
+        mesh_obj.matrix_world = world_before
+        bpy.context.view_layer.update()
+        armature_modifiers = [
+            mod for mod in mesh_obj.modifiers
+            if mod.type == "ARMATURE" and getattr(mod, "object", None) == arm_obj
+        ]
+        new_modifier = next(
+            (mod for mod in reversed(armature_modifiers) if mod.name not in before_modifiers),
+            armature_modifiers[0] if armature_modifiers else None,
+        )
+        weighted = _weighted_vertex_count(mesh_obj, arm_obj)
+        if new_modifier is None or weighted == 0:
+            raise CommandError(
+                "AutoWeightsFailed",
+                f"Automatic weights did not assign any bone weights to '{mesh_obj.name}' "
+                f"from '{arm_obj.name}' (weighted vertices: {weighted}). Ensure the mesh "
+                "overlaps the armature bones and try again.",
+                400,
+            )
+        mesh_obj.matrix_world = world_before
+        bpy.context.view_layer.update()
+    except Exception:
+        for mod in list(mesh_obj.modifiers):
+            if mod.name not in before_modifiers:
+                with contextlib.suppress(Exception):
+                    mesh_obj.modifiers.remove(mod)
+        for group in list(mesh_obj.vertex_groups):
+            if group.name not in before_groups:
+                with contextlib.suppress(Exception):
+                    mesh_obj.vertex_groups.remove(group)
+        with contextlib.suppress(Exception):
+            mesh_obj.parent = parent_before
+            mesh_obj.matrix_parent_inverse = matrix_parent_inverse_before
+            mesh_obj.matrix_world = world_before
+        raise
+    finally:
+        with contextlib.suppress(Exception):
+            if arm_obj.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+        _restore_selection(old_selected, old_active)
+        with contextlib.suppress(Exception):
+            if old_active is not None and old_active.mode != old_mode:
+                bpy.ops.object.mode_set(mode=old_mode)
+        with contextlib.suppress(Exception):
+            scene.frame_set(old_frame)
+    weighted = _weighted_vertex_count(mesh_obj, arm_obj)
+    world_after = [[float(v) for v in row] for row in mesh_obj.matrix_world]
+    world_expected = [[float(v) for v in row] for row in world_before]
+    preserved = max(
+        abs(a - b)
+        for row_a, row_b in zip(world_after, world_expected, strict=True)
+        for a, b in zip(row_a, row_b, strict=True)
+    ) <= 1e-3
     return {
         "mesh_name": mesh_obj.name,
         "armature_name": arm_obj.name,
-        "status": "Successfully bound with Automatic Weights"
+        "modifier_name": new_modifier.name if new_modifier else None,
+        "reused": False,
+        "weights_assigned": weighted > 0,
+        "weighted_vertices": weighted,
+        "total_vertices": len(mesh_obj.data.vertices),
+        "vertex_groups": [group.name for group in mesh_obj.vertex_groups],
+        "world_position_preserved": preserved,
+        "frame_restored": scene.frame_current == old_frame,
+        "status": "Bound with automatic weights",
     }
+
+
+def _validate_optional_vector(value: Any, label: str) -> list[float] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list | tuple) or len(value) != 3:
+        raise CommandError("InvalidParams", f"{label} must be a list of 3 numbers.", 400)
+    result: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int | float):
+            raise CommandError("InvalidParams", f"{label} elements must be numbers.", 400)
+        number = float(item)
+        if not math.isfinite(number):
+            raise CommandError("InvalidParams", f"{label} elements must be finite.", 400)
+        result.append(number)
+    return result
 
 
 def pose_bone(params: dict[str, Any]) -> dict[str, Any]:
-    arm_obj = _object(params["armature_name"])
-    if arm_obj.type != 'ARMATURE':
-        raise CommandError("InvalidObjectType", f"Object '{arm_obj.name}' is not an armature.")
-        
-    bone_name = params["bone_name"]
+    arm_obj = _object(params.get("armature_name"))
+    if arm_obj.type != "ARMATURE":
+        raise CommandError(
+            "InvalidObjectType", f"Object '{arm_obj.name}' is not an ARMATURE.", 400
+        )
+    bone_name = params.get("bone_name")
+    if not isinstance(bone_name, str) or not bone_name.strip():
+        raise CommandError("InvalidParams", "bone_name must be a non-empty string.", 400)
     bone = arm_obj.pose.bones.get(bone_name)
     if bone is None:
-        raise CommandError("BoneNotFound", f"Bone '{bone_name}' does not exist in armature '{arm_obj.name}'.")
-        
-    rotation = params.get("rotation")
-    location = params.get("location")
-    scale = params.get("scale")
-    
+        raise CommandError(
+            "BoneNotFound",
+            f"Bone '{bone_name}' does not exist in armature '{arm_obj.name}'.",
+            400,
+        )
+    rotation = _validate_optional_vector(params.get("rotation"), "rotation")
+    location = _validate_optional_vector(params.get("location"), "location")
+    scale = _validate_optional_vector(params.get("scale"), "scale")
     if rotation is not None:
-        bone.rotation_mode = 'XYZ'
+        bone.rotation_mode = "XYZ"
         bone.rotation_euler = (
             math.radians(rotation[0]),
             math.radians(rotation[1]),
-            math.radians(rotation[2])
+            math.radians(rotation[2]),
         )
-        
     if location is not None:
         bone.location = (location[0], location[1], location[2])
-        
     if scale is not None:
         bone.scale = (scale[0], scale[1], scale[2])
-        
     bpy.context.view_layer.update()
-    
     return {
         "armature_name": arm_obj.name,
         "bone_name": bone_name,
-        "rotation_euler": list(bone.rotation_euler) if rotation else None,
-        "location": list(bone.location) if location else None,
-        "scale": list(bone.scale) if scale else None
+        "rotation_unit": "degrees",
+        "rotation_degrees": [math.degrees(float(v)) for v in bone.rotation_euler],
+        "rotation_euler": [float(v) for v in bone.rotation_euler],
+        "location": [float(v) for v in bone.location],
+        "scale": [float(v) for v in bone.scale],
+        "rotation_mode": bone.rotation_mode,
+        "applied": {
+            "rotation": rotation is not None,
+            "location": location is not None,
+            "scale": scale is not None,
+        },
     }
+
+
+
+
+
+
 
 
 def apply_displacement_map(params: dict[str, Any]) -> dict[str, Any]:
@@ -12392,82 +13950,288 @@ def apply_displacement_map(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def apply_animation_preset(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    preset_type = params.get("preset_type", "BOUNCE").upper()
-    start_frame = int(params.get("start_frame", 1))
-    end_frame = int(params.get("end_frame", 100))
-    speed = float(params.get("speed", 1.0))
-    intensity = float(params.get("intensity", 1.0))
-    
-    if obj.animation_data and obj.animation_data.action:
-        old_action = obj.animation_data.action
-        obj.animation_data.action = bpy.data.actions.new(name=f"{obj.name}_PresetAction")
-        if old_action.users == 0:
-            bpy.data.actions.remove(old_action)
-        
+def _preset_channels(channels: list[tuple[str, int]]) -> set[tuple[str, int]]:
+    return {(str(path), int(index)) for path, index in channels}
+
+
+def _read_preset_base(
+    obj: Any, preset_type: str, armature_bones: list[str]
+) -> dict[str, Any]:
     if preset_type == "BOUNCE":
-        base_z = obj.location.z
-        for frame in range(start_frame, end_frame + 1):
-            bpy.context.scene.frame_set(frame)
-            t = (frame - start_frame) * 0.1 * speed
-            obj.location.z = base_z + abs(math.sin(t)) * intensity
-            obj.keyframe_insert(data_path="location", index=2)
-            
-    elif preset_type == "WAVE":
-        orig_rot_y = obj.rotation_euler.y
-        for frame in range(start_frame, end_frame + 1):
-            bpy.context.scene.frame_set(frame)
-            t = (frame - start_frame) * 0.15 * speed
-            obj.rotation_euler.y = orig_rot_y + math.sin(t) * math.radians(15.0) * intensity
-            obj.keyframe_insert(data_path="rotation_euler", index=1)
-            
-    elif preset_type == "WALK":
-        if obj.type == 'ARMATURE':
-            leg_l = obj.pose.bones.get("Leg.L")
-            leg_r = obj.pose.bones.get("Leg.R")
-            arm_l = obj.pose.bones.get("Arm.L")
-            arm_r = obj.pose.bones.get("Arm.R")
-            
-            for frame in range(start_frame, end_frame + 1):
-                bpy.context.scene.frame_set(frame)
-                t = (frame - start_frame) * 0.15 * speed
-                
-                if leg_l:
-                    leg_l.rotation_mode = 'XYZ'
-                    leg_l.rotation_euler.x = math.sin(t) * math.radians(20.0) * intensity
-                    leg_l.keyframe_insert(data_path="rotation_euler", index=0)
-                if leg_r:
-                    leg_r.rotation_mode = 'XYZ'
-                    leg_r.rotation_euler.x = -math.sin(t) * math.radians(20.0) * intensity
-                    leg_r.keyframe_insert(data_path="rotation_euler", index=0)
-                    
-                if arm_l:
-                    arm_l.rotation_mode = 'XYZ'
-                    arm_l.rotation_euler.x = -math.sin(t) * math.radians(15.0) * intensity
-                    arm_l.keyframe_insert(data_path="rotation_euler", index=0)
-                if arm_r:
-                    arm_r.rotation_mode = 'XYZ'
-                    arm_r.rotation_euler.x = math.sin(t) * math.radians(15.0) * intensity
-                    arm_r.keyframe_insert(data_path="rotation_euler", index=0)
-        else:
-            base_y = obj.location.y
-            for frame in range(start_frame, end_frame + 1):
-                bpy.context.scene.frame_set(frame)
-                t = (frame - start_frame) * 0.1 * speed
-                obj.location.y = base_y + t * intensity
-                obj.location.z = abs(math.sin(t * 2)) * 0.2 * intensity
-                obj.keyframe_insert(data_path="location", index=1)
-                obj.keyframe_insert(data_path="location", index=2)
-                
+        return {"base_z": float(obj.location.z)}
+    if preset_type == "WAVE":
+        return {"base_rot_y": float(obj.rotation_euler.y)}
+    if obj.type == "ARMATURE":
+        bases: dict[str, float] = {}
+        for bone_name in armature_bones:
+            bone = obj.pose.bones[bone_name]
+            if bone.rotation_mode == "XYZ":
+                bases[bone_name] = float(bone.rotation_euler.x)
+            elif bone.rotation_mode == "QUATERNION":
+                bases[bone_name] = float(bone.rotation_quaternion.to_euler("XYZ").x)
+            elif bone.rotation_mode == "AXIS_ANGLE":
+                angle, x, y, z = bone.rotation_axis_angle
+                from mathutils import Quaternion
+                quat = Quaternion((x, y, z), angle) if (x or y or z) else Quaternion()
+                bases[bone_name] = float(quat.to_euler("XYZ").x)
+            else:
+                bases[bone_name] = float(bone.rotation_euler.x)
+        return {"bone_rotation_x": bases}
+    return {"base_y": float(obj.location.y), "base_z": float(obj.location.z)}
+
+
+def _prepare_preset_action(
+    obj: Any, preset_type: str, channels: list[tuple[str, int]]
+) -> dict[str, Any]:
+    animation = obj.animation_data or obj.animation_data_create()
+    existing = getattr(animation, "action", None)
+    warnings: list[str] = []
+    original_action_name = None
+    original_preserved = False
+    original_fake_user = False
+    source_shared_with: list[str] = []
+    reused = False
+    if existing is None:
+        action = bpy.data.actions.new(f"{obj.name}_PresetAction")
+        action["mcp:preset_owner"] = obj.name
+        animation.action = action
     else:
-        raise CommandError("InvalidPresetType", f"Animation preset '{preset_type}' is not supported.")
-        
+        users = [name for name in _action_object_users(obj) if name != obj.name]
+        owner = existing.get("mcp:preset_owner") if hasattr(existing, "get") else None
+        if owner == obj.name and not users:
+            action = existing
+            reused = True
+        else:
+            original_action_name = existing.name
+            source_shared_with = users
+            old_slot = getattr(animation, "action_slot", None)
+            old_slot_ident = _slot_identity(old_slot)
+            existing.use_fake_user = True
+            original_preserved = True
+            original_fake_user = True
+            action = existing.copy()
+            action.name = f"{obj.name}_PresetAction"
+            action.use_fake_user = False
+            action["mcp:preset_owner"] = obj.name
+            animation.action = action
+            if hasattr(animation, "action_slot"):
+                if getattr(animation, "action_slot", None) is None and hasattr(action, "slots"):
+                    slots = list(action.slots)
+                    chosen = None
+                    for slot in slots:
+                        if old_slot_ident and _slot_identity(slot) == old_slot_ident:
+                            chosen = slot
+                            break
+                    if chosen is None:
+                        for slot in slots:
+                            if slot.target_id_type == "OBJECT" and slot.name == obj.name:
+                                chosen = slot
+                                break
+                    if chosen is None and slots:
+                        chosen = slots[0]
+                    if chosen is not None:
+                        animation.action_slot = chosen
+    owned_before: set[tuple[str, int]] = set()
+    try:
+        raw_marker = action.get("mcp:preset_channels", "[]")
+        parsed = json.loads(raw_marker) if isinstance(raw_marker, str) else raw_marker
+        if isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, list) and len(item) == 2:
+                    owned_before.add((str(item[0]), int(item[1])))
+    except Exception:
+        owned_before = set()
+    desired = _preset_channels(channels)
+    to_remove = desired | (owned_before if reused else set())
+    replaced: list[str] = []
+    for fc in list(_get_fcurves(obj)):
+        key = (fc.data_path, int(fc.array_index))
+        if key not in to_remove:
+            continue
+        if len(fc.keyframe_points) and not (reused and key in owned_before):
+            replaced.append(f"{fc.data_path}[{fc.array_index}]")
+        _remove_fcurve_from_object(obj, fc)
+    if replaced:
+        warnings.append(
+            "Preset replaced existing channel(s): "
+            + ", ".join(sorted(replaced))
+            + (f"; original action '{original_action_name}' was preserved with fake_user."
+               if original_action_name else ".")
+        )
+    if original_action_name:
+        warnings.append(
+            f"Original action '{original_action_name}' preserved with fake_user; "
+            f"object now uses '{action.name}'."
+        )
+    if source_shared_with:
+        warnings.append(
+            f"Original action '{original_action_name}' is shared with {source_shared_with}; "
+            "those objects keep the original action unchanged."
+        )
+    action["mcp:preset_owner"] = obj.name
+    action["mcp:preset_channels"] = json.dumps(
+        [[path, int(index)] for path, index in sorted(desired)]
+    )
     return {
+        "action": action,
+        "reused": reused,
+        "original_action": original_action_name,
+        "original_preserved": original_preserved,
+        "original_fake_user": original_fake_user,
+        "source_shared_with": source_shared_with,
+        "replaced_channels": sorted(replaced),
+        "warnings": warnings,
+        "owned_before": sorted(owned_before),
+    }
+
+
+def apply_animation_preset(params: dict[str, Any]) -> dict[str, Any]:
+    obj = _object(params.get("object_name"))
+    raw_preset = params.get("preset_type", "BOUNCE")
+    if raw_preset is None:
+        raw_preset = "BOUNCE"
+    if not isinstance(raw_preset, str) or raw_preset.upper() not in {"BOUNCE", "WAVE", "WALK"}:
+        raise CommandError("InvalidParams", "preset_type must be BOUNCE, WAVE, or WALK.", 400)
+    preset_type = raw_preset.upper()
+    raw_start = params.get("start_frame", 1)
+    raw_end = params.get("end_frame", 100)
+    start_frame = _require_int_value(1 if raw_start is None else raw_start, "start_frame", minimum=0)
+    end_frame = _require_int_value(100 if raw_end is None else raw_end, "end_frame", minimum=0)
+    if end_frame <= start_frame:
+        raise CommandError("InvalidParams", "end_frame must be greater than start_frame.", 400)
+    speed = params.get("speed", 1.0)
+    intensity = params.get("intensity", 1.0)
+    if speed is None:
+        speed = 1.0
+    if intensity is None:
+        intensity = 1.0
+    if (
+        isinstance(speed, bool)
+        or not isinstance(speed, int | float)
+        or not math.isfinite(float(speed))
+        or float(speed) <= 0.0
+    ):
+        raise CommandError("InvalidParams", "speed must be a finite number > 0.", 400)
+    if (
+        isinstance(intensity, bool)
+        or not isinstance(intensity, int | float)
+        or not math.isfinite(float(intensity))
+        or float(intensity) < 0.0
+    ):
+        raise CommandError("InvalidParams", "intensity must be a finite number >= 0.", 400)
+    speed = float(speed)
+    intensity = float(intensity)
+    armature_bones: list[str] = []
+    if preset_type == "WALK" and obj.type == "ARMATURE":
+        armature_bones = [
+            bone_name for bone_name in ("Leg.L", "Leg.R", "Arm.L", "Arm.R")
+            if bone_name in obj.pose.bones
+        ]
+        if not armature_bones:
+            raise CommandError(
+                "InvalidParams",
+                "WALK requires compatible armature bones Leg.L, Leg.R, Arm.L, or Arm.R; "
+                f"armature '{obj.name}' has {[bone.name for bone in obj.pose.bones]}.",
+                400,
+            )
+    if preset_type == "BOUNCE":
+        channels = [("location", 2)]
+    elif preset_type == "WAVE":
+        channels = [("rotation_euler", 1)]
+    elif obj.type == "ARMATURE":
+        channels = [
+            (f'pose.bones["{bone_name}"].rotation_euler', 0) for bone_name in armature_bones
+        ]
+    else:
+        channels = [("location", 1), ("location", 2)]
+    scene = bpy.context.scene
+    old_frame = scene.frame_current
+    base: dict[str, Any] = {}
+    prep: dict[str, Any] = {}
+    keyed_frames: list[int] = []
+    try:
+        scene.frame_set(start_frame)
+        base = _read_preset_base(obj, preset_type, armature_bones)
+        prep = _prepare_preset_action(obj, preset_type, channels)
+        for frame in range(start_frame, end_frame + 1):
+            scene.frame_set(frame)
+            t = (frame - start_frame) * 0.1 * speed
+            if preset_type == "BOUNCE":
+                obj.location.z = base["base_z"] + abs(math.sin(t)) * intensity
+                obj.keyframe_insert(data_path="location", index=2, frame=frame)
+            elif preset_type == "WAVE":
+                t_wave = (frame - start_frame) * 0.15 * speed
+                obj.rotation_euler.y = (
+                    base["base_rot_y"]
+                    + math.sin(t_wave) * math.radians(15.0) * intensity
+                )
+                obj.keyframe_insert(data_path="rotation_euler", index=1, frame=frame)
+            elif obj.type == "ARMATURE":
+                t_walk = (frame - start_frame) * 0.15 * speed
+                for bone_name in armature_bones:
+                    bone = obj.pose.bones[bone_name]
+                    bone.rotation_mode = "XYZ"
+                    base_x = base["bone_rotation_x"].get(bone_name, 0.0)
+                    if bone_name.startswith("Leg"):
+                        sign = 1.0 if bone_name.endswith(".L") else -1.0
+                        angle = base_x + sign * math.sin(t_walk) * math.radians(20.0) * intensity
+                    else:
+                        sign = -1.0 if bone_name.endswith(".L") else 1.0
+                        angle = base_x + sign * math.sin(t_walk) * math.radians(15.0) * intensity
+                    bone.rotation_euler.x = angle
+                    obj.keyframe_insert(
+                        data_path=f'pose.bones["{bone_name}"].rotation_euler',
+                        index=0,
+                        frame=frame,
+                    )
+            else:
+                t_mesh = (frame - start_frame) * 0.1 * speed
+                obj.location.y = base["base_y"] + t_mesh * intensity
+                obj.location.z = base["base_z"] + abs(math.sin(t_mesh * 2.0)) * 0.2 * intensity
+                obj.keyframe_insert(data_path="location", index=1, frame=frame)
+                obj.keyframe_insert(data_path="location", index=2, frame=frame)
+            keyed_frames.append(frame)
+        for fc in _get_fcurves(obj):
+            key = (fc.data_path, int(fc.array_index))
+            if key not in _preset_channels(channels):
+                continue
+            for kp in fc.keyframe_points:
+                if start_frame <= kp.co.x <= end_frame:
+                    kp.interpolation = "LINEAR"
+            fc.update()
+    finally:
+        scene.frame_set(old_frame)
+    action = prep.get("action")
+    shared = _shared_action_fields(obj)
+    warnings = list(prep.get("warnings", [])) + list(shared.get("warnings", []))
+    response = {
         "object_name": obj.name,
         "preset_type": preset_type,
-        "frames_keyed": end_frame - start_frame + 1
+        "start_frame": start_frame,
+        "end_frame": end_frame,
+        "speed": speed,
+        "intensity": intensity,
+        "action": action.name if action else None,
+        "action_reused": prep.get("reused", False),
+        "original_action": prep.get("original_action"),
+        "original_action_preserved": prep.get("original_preserved", False),
+        "original_action_fake_user": prep.get("original_fake_user", False),
+        "source_action_shared_with": prep.get("source_shared_with", []),
+        "replaced_channels": prep.get("replaced_channels", []),
+        "base_values": base,
+        "keyed_channels": [[path, index] for path, index in channels],
+        "keyed_frames": keyed_frames,
+        "frame_restored": scene.frame_current == old_frame,
+        "warnings": warnings,
     }
+    response.update(shared)
+    response["warnings"] = warnings
+    if prep.get("source_shared_with"):
+        response["affected_objects"] = sorted(set(
+            list(response.get("affected_objects", [])) + list(prep["source_shared_with"])
+        ))
+        response["shared_action"] = True
+    return response
 
 
 HANDLERS: dict[str, Handler] = {
