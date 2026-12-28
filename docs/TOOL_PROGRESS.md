@@ -96,19 +96,19 @@ Entorno de verificación de referencia: Windows 11, Blender 5.3.1, Python 3.12,
 | 6 | `setup_advanced_pbr_material` | `materials` | mejorada | `L6_setup_advanced_pbr_material`, `test_lote6_*` | Atómico ante archivo/color/rango inválidos; triple BOX projection/blend, Mapping scale/rotation/translation, Normal Map strength, color_tint Mix, fallback metallic/roughness solo sin mapa; repetir reconstruye sin duplicar; sin datos sobrantes en error. |
 | 6 | `enable_nodes` | `materials` | mejorada | `L6_enable_nodes`, `test_lote6_*` | `reset_tree=true` reconstruye Principled BSDF + Material Output enlazados; `reset_tree=false` preserva nodos del usuario incluso sin Principled; Blender 5.3 mantiene node materials activos aunque enable=false (documentado); valida booleanos y usuarios. |
 | 6 | `get_material_info` | `materials` | mejorada | `L6_get_material_info`, `test_lote6_*` | Devuelve nodos, `links` solo si include_node_links (from/to nodos y sockets), `users/used_by/user_count/material_users` solo si include_users, valores Principled reales y has_principled; material sin Principled no rompe; consulta preserva contexto. |
-| 7 | `create_pbr_material` | `material_pro` | pendiente |  |  |
-| 7 | `create_toon_material` | `material_pro` | pendiente |  |  |
-| 7 | `create_procedural_material` | `material_pro` | pendiente |  |  |
-| 7 | `add_edge_wear` | `material_pro` | pendiente |  |  |
-| 7 | `assign_material_by_name` | `material_pro` | pendiente |  |  |
-| 7 | `create_decal` | `material_pro` | pendiente |  |  |
-| 7 | `add_outline_modifier` | `material_pro` | pendiente |  |  |
-| 7 | `apply_material_variation` | `material_pro` | pendiente |  |  |
-| 7 | `unwrap_uv` | `uv` | pendiente |  |  |
-| 7 | `pack_uvs` | `uv` | pendiente |  |  |
-| 7 | `scale_uvs` | `uv` | pendiente |  |  |
-| 7 | `select_uv_island` | `uv` | pendiente |  |  |
-| 7 | `export_uv_layout` | `uv` | pendiente |  |  |
+| 7 | `create_pbr_material` | `material_pro` | mejorada | `MP_create_pbr_material`, `test_lote7_*` | Acepta `base_color`/`diffuse`/`albedo`, `normal`, `roughness`, `metallic`, `emission`, `displacement`, `alpha` (y alias) o rechaza claves desconocidas enumerando válidas; mapas de color sRGB y datos Non-Color; Normal Map, Emission y Displacement reales; sin duplicar nodos/materiales/imágenes al repetir; avisa nodos de usuario con frase. |
+| 7 | `create_toon_material` | `material_pro` | mejorada | `MP_create_toon_material`, `test_lote7_*` | Diffuse→ShaderToRGB→ColorRamp CONSTANT→Principled Base Color; `levels` controla el número exacto de paradas y `shadow_color`/`base_color` sus colores; repetir reconstruye sin duplicar y avisa nodos de usuario. |
+| 7 | `create_procedural_material` | `material_pro` | mejorada | `MP_create_procedural_material`, `test_lote7_*` | Cada pattern (noise, marble, brushed_metal, concrete, plastic) crea un árbol distinto; `scale` afecta Mapping, `strength` afecta Bump, colores afectan ColorRamp; repetible y con avisos de nodos de usuario. |
+| 7 | `add_edge_wear` | `material_pro` | mejorada | `MP_add_edge_wear`, `test_lote7_*` | Ajuste real Geometry Pointiness→ColorRamp→Mix→Base Color; repetir actualiza sin encadenar ni duplicar nodos; preserva nodos de usuario; material sin Principled da `ShaderNodeError` claro sin cambios. |
+| 7 | `assign_material_by_name` | `material_pro` | mejorada | `MP_assign_material_by_name`, `test_lote7_*` | Atómico: valida todos los objetos/material antes de modificar; reemplaza ranuras y asigna todas las caras a slot 0; informa malla compartida/affected_objects; sin duplicar ranuras al repetir. |
+| 7 | `create_decal` | `material_pro` | mejorada | `MP_create_decal`, `test_lote7_*` | Plane/texto/color/imagen reales; imagen sRGB enlazada a Base Color; `target_object` padre conserva posición y orientación mundial aunque esté girado; reutiliza material/objeto al repetir sin acumular; la imagen ausente no crea material/objeto; avisos de nodos de usuario. |
+| 7 | `add_outline_modifier` | `material_pro` | mejorada | `MP_add_outline_modifier`, `test_lote7_*` | Solidify invertido por objeto con `thickness`, `use_flip_normals=True`, `material_offset` a ranura de contorno y material único por color; no altera material principal ni caras; repetir no duplica modifiers/ranuras/materiales; informa malla compartida. |
+| 7 | `apply_material_variation` | `material_pro` | mejorada | `MP_apply_material_variation`, `test_lote7_*` | Copia/variación por objeto con `hue_shift` HSV real en Base Color/diffuse_color y `roughness_jitter` determinista en Principled; material original intacto; reutiliza materiales de variación al repetir; informa malla compartida. |
+| 7 | `unwrap_uv` | `uv` | mejorada | `UV_unwrap_uv`, `test_lote7_*` | SMART/ANGLE_BASED/CONFORMAL/CUBE/CYLINDER/SPHERE generan coordenadas reales (finitas y distintas); `selected_only` respeta caras seleccionadas; usa `uv_map` pedido o activo, crea `UVMap` si no hay capas y restaura la capa activa previa cuando se pidió `uv_map`; valida malla vacía/no malla/oculta y devuelve afectados compartidos. |
+| 7 | `pack_uvs` | `uv` | mejorada | `UV_pack_uvs`, `test_lote7_*` | `margin`, `rotate` y `scale` reales con `pack_islands`; UVs quedan dentro de 0..1; respeta `uv_map` sin tocar otras capas y restaura capa activa; errores UVMapNotFound/MissingUV/EmptyMesh/etc. sin cambios; informa malla compartida. |
+| 7 | `scale_uvs` | `uv` | mejorada | `UV_scale_uvs`, `test_lote7_*` | Escala exacta alrededor de `pivot` en UV pedida/activa, conserva otras capas y capa activa; valida escala no nula, malla vacía/UV y errores sin cambios; informa afectados por malla compartida. |
+| 7 | `select_uv_island` | `uv` | mejorada | `UV_select_uv_island`, `test_lote7_*` | Usa capa pedida/activa, `extend` acumula selección y devuelve `selected_faces` real acumulado; rechaza ambos índices; errores EmptyMesh/UVMapNotFound/nonmesh/out-of-range; conserva modo OBJECT; mantiene comportamiento de activar `uv_map` pedido. |
+| 7 | `export_uv_layout` | `uv` | mejorada | `UV_export_uv_layout`, `test_lote7_*` | Usa `uv_map` real (SVGs de capas distintas difieren) y restaura capa activa; SVG y EPS generan archivo no vacío; PNG en background devuelve `UVExportFailed` proponiendo SVG/EPS sin dejar archivo vacío; valida modo/tamaño/opacidad/directorio y errores sin archivo. |
 | 8 | `get_scene_info` | `scene` | pendiente |  |  |
 | 8 | `set_scene_property` | `scene` | pendiente |  |  |
 | 8 | `set_unit_system` | `scene` | pendiente |  |  |
@@ -276,3 +276,16 @@ Entorno de verificación de referencia: Windows 11, Blender 5.3.1, Python 3.12,
 - Tests existentes modificados: los 5 tests del lote 6 enumerados arriba (expectativas hex sRGB→lineal); `tests/blender_smoke.py` también recibió `L6_fix_*`. Ningún test previo al lote 6 fue modificado.
 - Compatibilidad: probado solo en Blender 5.3.1; no se ejecutó en 3.6.
 - Límites: en Blender 5.3 `Material.use_nodes` siempre queda True; `create_material(use_nodes=false)` devuelve InvalidParams claro y `enable_nodes(enable=false)` no puede desactivar realmente los nodos (documentado; reset_tree sí funciona). Hex se interpreta como sRGB→lineal directo (alpha sin conversión); tuplas RGB/RGBA son lineales 0..1 y NaN/inf se rechazan. `delete_material` en uso elimina el material y avisa usuarios, dejando objetos/mallas. `setup_pbr_material` conserva nodos de usuario no generados; `setup_advanced_pbr_material` reconstruye su árbol de forma determinista y atómica avisando nodos de usuario reemplazados. No se tocaron tests previos al lote 6 ni `server/bridge.py`; cambios sin commit.
+
+## Lote 7 final (material_pro y UV)
+- Parte A: `create_glass_material`, `create_emission_material` y `setup_advanced_pbr_material` devuelven en `warnings` frases que indican que el nodo de usuario se eliminó al reconstruir el material (`removed_user_nodes` conserva la lista de nombres); material nuevo o repetido por la misma herramienta no genera aviso.
+- `blender_smoke.py` completo en Blender 5.3.1: **155 OK, 0 FALLA**, salida 0 (29.15 s); repetido junto a `pytest -q` en paralelo: **155 OK** y `PYTEST_EXIT=0`.
+- `pytest -q`: **250 passed** (sin skip ni xfail; 3 tests de esquema nuevos en `tests/test_material_pro_uv_contracts_l7.py`).
+- `ruff check tests/blender_smoke.py tests/test_material_pro_uv_contracts_l7.py`: limpio.
+- `ruff check --select F821 blender_addon server`: 0.
+- `ruff check --statistics blender_addon/executor.py blender_addon/handlers.py blender_addon/server.py`: **101** (máximo permitido).
+- `build_registry(strict=True)`: 168 herramientas.
+- `ai_mcp_bridge.zip`: regenerado con `blender_addon` completo; los 5 archivos idénticos byte a byte y sin `__pycache__`.
+- Tests existentes modificados: ninguno previo al lote 7; se adaptó `L6_fix_user_node_warnings` (lote 6) al formato de frases en `warnings`.
+- Compatibilidad: probado solo en Blender 5.3.1; no se ejecutó en 3.6.
+- Límites: `create_pbr_material`/`create_toon_material`/`create_procedural_material`/`create_decal` reconstruyen su árbol de nodos de forma determinista y avisan en `warnings` con frases si había nodos de usuario; `add_edge_wear` preserva nodos de usuario y no requiere reconstruir. `apply_material_variation` varía el color de forma HSV y la rugosidad de forma determinista (offset acotado 0..1); si el material original no tiene Principled solo varía `diffuse_color`. `unwrap_uv` sin capas UV crea `UVMap`; el resto de herramientas UV requieren capa existente (`MissingUV`/`UVMapNotFound`). PNG de `export_uv_layout` no se pudo ejecutar en `--background` (falla por falta de GPU): se devuelve `UVExportFailed` proponiendo SVG/EPS sin archivo vacío; SVG y EPS sí se probaron. `pack_uvs` usa los parámetros reales `margin`/`rotate`/`scale` de `pack_islands`. `create_panel_seam` y límites del lote 6 siguen vigentes. Quedan en `handlers.py` definiciones antiguas renombradas `_legacy_*` sin uso (no registradas); no afectan el comportamiento. Cambios sin commit; lote 8 no iniciado.

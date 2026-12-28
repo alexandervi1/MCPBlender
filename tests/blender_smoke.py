@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import sys
 import tempfile
 import threading
@@ -10844,6 +10845,17 @@ def case_l6_fix_hex_srgb_linear() -> None:
         raise AssertionError("numeric world color was converted")
 
 
+def assert_removed_node_warning(result: dict[str, Any], node_name: str, label: str) -> None:
+    """Assert warnings explain that a user node was removed during a rebuild."""
+    warnings = result.get("warnings", [])
+    if not isinstance(warnings, list) or not any(
+        node_name in str(warning)
+        and any(term in str(warning).lower() for term in ("removed", "rebuilt", "reconstruct"))
+        for warning in warnings
+    ):
+        raise AssertionError(f"{label} user node phrase warning missing: {warnings}")
+
+
 def case_l6_fix_user_node_warnings() -> None:
     """Rebuilds warn about user nodes in glass/emission/advanced and not on new/repeat."""
     fresh_scene()
@@ -10859,8 +10871,7 @@ def case_l6_fix_user_node_warnings() -> None:
         call("create_glass_material", {"material_name": "FixGlass", "color": "#ffffff"}),
         "glass user",
     )
-    if "GlassUser" not in glass.get("warnings", []):
-        raise AssertionError(f"glass user node warning missing: {glass}")
+    assert_removed_node_warning(glass, "GlassUser", "glass")
     if glass_mat.node_tree.nodes.get("GlassUser") is not None:
         raise AssertionError("glass rebuild kept user node")
     glass = assert_ok(
@@ -10887,8 +10898,7 @@ def case_l6_fix_user_node_warnings() -> None:
         ),
         "emission user",
     )
-    if "EmitUser" not in emission.get("warnings", []):
-        raise AssertionError(f"emission user node warning missing: {emission}")
+    assert_removed_node_warning(emission, "EmitUser", "emission")
     if emit_mat.node_tree.nodes.get("EmitUser") is not None:
         raise AssertionError("emission rebuild kept user node")
     emission = assert_ok(
@@ -10918,8 +10928,7 @@ def case_l6_fix_user_node_warnings() -> None:
         ),
         "advanced user",
     )
-    if "AdvUser" not in advanced.get("warnings", []):
-        raise AssertionError(f"advanced user node warning missing: {advanced}")
+    assert_removed_node_warning(advanced, "AdvUser", "advanced")
     if adv_mat.node_tree.nodes.get("AdvUser") is not None:
         raise AssertionError("advanced rebuild kept user node")
     advanced = assert_ok(
@@ -10937,8 +10946,7 @@ def case_l6_fix_user_node_warnings() -> None:
         call("create_glass_material", {"material_name": "FixGlassRaw", "color": "#ffffff"}),
         "glass existing raw",
     )
-    if "RawUser" not in glass.get("warnings", []):
-        raise AssertionError(f"existing raw material user warning missing: {glass}")
+    assert_removed_node_warning(glass, "RawUser", "glass existing raw")
 
 
 def case_l6_fix_slot_material_slots() -> None:
@@ -11000,6 +11008,1629 @@ def case_l6_fix_slot_material_slots() -> None:
                 raise AssertionError(f"touching slot unexpectedly warned: {warnings}")
             if not touching and not warnings:
                 raise AssertionError("miss slot did not warn")
+
+
+def principled_inputs(obj_material: Any) -> dict[str, float]:
+    """Return selected Principled numeric inputs."""
+    bsdf = principled_node(obj_material)
+    return {
+        "metallic": bsdf.inputs["Metallic"].default_value,
+        "roughness": bsdf.inputs["Roughness"].default_value,
+        "alpha": bsdf.inputs["Alpha"].default_value,
+    }
+
+
+def case_mp_create_pbr_material() -> None:
+    """PBR material supports channel maps, colorspaces, idempotence and warnings."""
+    fresh_scene()
+    png = write_png("mp_pbr.png")
+    paths = {
+        key: write_png(f"mp_pbr_{key}.png")
+        for key in (
+            "base_color",
+            "normal",
+            "roughness",
+            "metallic",
+            "emission",
+            "displacement",
+            "alpha",
+        )
+    }
+    res = assert_ok(
+        call(
+            "create_pbr_material",
+            {
+                "name": "PBRMain",
+                "base_color": "#808080",
+                "metallic": 0.3,
+                "roughness": 0.4,
+                "specular": 0.6,
+                "alpha": 0.7,
+                "normal_strength": 1.4,
+                "texture_paths": paths,
+            },
+        ),
+        "create pbr material",
+    )
+    material = bpy.data.materials.get("PBRMain")
+    if material is None:
+        raise AssertionError(f"PBR material missing: {res}")
+    bsdf = principled_node(material)
+    if bsdf is None:
+        raise AssertionError("PBR Principled BSDF missing")
+    if not near(bsdf.inputs["Base Color"].default_value[:3], hex_rgb_linear("#808080"), 1e-3):
+        raise AssertionError("PBR Base Color mismatch")
+    if abs(bsdf.inputs["Metallic"].default_value - 0.3) > 1e-4:
+        raise AssertionError("PBR metallic mismatch")
+    if abs(bsdf.inputs["Roughness"].default_value - 0.4) > 1e-4:
+        raise AssertionError("PBR roughness mismatch")
+    if abs(bsdf.inputs["Specular IOR Level"].default_value - 0.6) > 1e-4:
+        raise AssertionError("PBR specular mismatch")
+    if abs(bsdf.inputs["Alpha"].default_value - 0.7) > 1e-4:
+        raise AssertionError("PBR alpha mismatch")
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    image_nodes = [node for node in nodes if node.bl_idname == "ShaderNodeTexImage"]
+    if len(image_nodes) != 7:
+        raise AssertionError(f"PBR expected 7 texture nodes, got {len(image_nodes)}")
+    emission_links = [link for link in links if link.to_socket == bsdf.inputs["Emission Color"]]
+    if not emission_links:
+        raise AssertionError("PBR emission map not linked to Emission Color")
+    alpha_links = [link for link in links if link.to_socket == bsdf.inputs["Alpha"]]
+    if not alpha_links:
+        raise AssertionError("PBR alpha map not linked to Alpha")
+    normal_nodes = [node for node in nodes if node.bl_idname == "ShaderNodeNormalMap"]
+    if len(normal_nodes) != 1 or abs(normal_nodes[0].inputs["Strength"].default_value - 1.4) > 1e-4:
+        raise AssertionError("PBR Normal Map strength mismatch")
+    displacement_nodes = [node for node in nodes if node.bl_idname == "ShaderNodeDisplacement"]
+    output = next(node for node in nodes if node.bl_idname == "ShaderNodeOutputMaterial")
+    if len(displacement_nodes) != 1 or not any(
+        link.from_node == displacement_nodes[0] and link.to_socket == output.inputs["Displacement"]
+        for link in links
+    ):
+        raise AssertionError("PBR displacement node not linked to Output Displacement")
+    colorspaces = {node.name: node.image.colorspace_settings.name for node in image_nodes}
+    if not any("emission" in key.lower() and value == "sRGB" for key, value in colorspaces.items()):
+        raise AssertionError(f"PBR emission colorspace mismatch: {colorspaces}")
+    for key in ("normal", "roughness", "metallic", "displacement", "alpha"):
+        if not any(
+            key in name.lower() and value == "Non-Color"
+            for name, value in colorspaces.items()
+        ):
+            raise AssertionError(f"PBR {key} colorspace mismatch: {colorspaces}")
+    if res.get("warnings"):
+        raise AssertionError(f"new PBR material should not warn: {res}")
+    node_count = len(nodes)
+    material_count = len(bpy.data.materials)
+    image_count = len(bpy.data.images)
+    assert_ok(
+        call(
+            "create_pbr_material",
+            {
+                "name": "PBRMain",
+                "base_color": "#808080",
+                "metallic": 0.3,
+                "roughness": 0.4,
+                "specular": 0.6,
+                "alpha": 0.7,
+                "normal_strength": 1.4,
+                "texture_paths": paths,
+            },
+        ),
+        "repeat pbr material",
+    )
+    if (
+        len(bpy.data.materials) != material_count
+        or len(material.node_tree.nodes) != node_count
+        or len(bpy.data.images) != image_count
+    ):
+        raise AssertionError("repeating create_pbr_material accumulated data")
+    material.node_tree.nodes.new("ShaderNodeValue").name = "UserPBR"
+    repeat = assert_ok(
+        call(
+            "create_pbr_material",
+            {
+                "name": "PBRMain",
+                "base_color": "#808080",
+                "texture_paths": {"base_color": png},
+            },
+        ),
+        "pbr user node rebuild",
+    )
+    assert_removed_node_warning(repeat, "UserPBR", "pbr")
+    if material.node_tree.nodes.get("UserPBR") is not None:
+        raise AssertionError("PBR rebuild kept user node")
+    before_mats = len(bpy.data.materials)
+    err = assert_error(
+        call(
+            "create_pbr_material",
+            {"name": "BadKeyPBR", "texture_paths": {"bogus": png}},
+        ),
+        "InvalidParams",
+        "pbr invalid texture key",
+    )
+    message = str(err.get("message", "")).lower()
+    for term in ("emission", "displacement", "alpha", "base_color", "normal"):
+        if term not in message:
+            raise AssertionError(f"PBR invalid key error missing {term}: {message}")
+    if "BadKeyPBR" in bpy.data.materials or len(bpy.data.materials) != before_mats:
+        raise AssertionError("invalid PBR key created material")
+    image_count = len(bpy.data.images)
+    err = assert_error(
+        call(
+            "create_pbr_material",
+            {"name": "MissingPBR", "texture_paths": {"normal": "C:/no/such/file.png"}},
+        ),
+        "FileNotFound",
+        "pbr missing file",
+    )
+    if "MissingPBR" in bpy.data.materials or len(bpy.data.images) != image_count:
+        raise AssertionError("missing PBR file left data")
+    before_bsdf = principled_inputs(material)
+    assert_error(
+        call("create_pbr_material", {"name": "PBRMain", "metallic": 2.0}),
+        "InvalidParams",
+        "pbr range invalid",
+    )
+    if principled_inputs(material) != before_bsdf:
+        raise AssertionError("invalid PBR params changed existing material")
+
+
+def case_mp_create_toon_material() -> None:
+    """Toon levels and shadow_color drive a real ColorRamp; repeats do not accumulate."""
+    fresh_scene()
+    res = assert_ok(
+        call(
+            "create_toon_material",
+            {
+                "name": "ToonA",
+                "base_color": "#ff0000",
+                "shadow_color": "#000080",
+                "levels": 4,
+                "roughness": 0.3,
+            },
+        ),
+        "create toon A",
+    )
+    material = bpy.data.materials["ToonA"]
+    nodes = material.node_tree.nodes
+    ramp_nodes = [node for node in nodes if node.bl_idname == "ShaderNodeValToRGB"]
+    if len(ramp_nodes) != 1:
+        raise AssertionError("toon ColorRamp missing")
+    if not any(node.bl_idname == "ShaderNodeShaderToRGB" for node in nodes):
+        raise AssertionError("toon ShaderToRGB missing")
+    if not any(node.bl_idname == "ShaderNodeBsdfDiffuse" for node in nodes):
+        raise AssertionError("toon Diffuse shader missing")
+    ramp = ramp_nodes[0].color_ramp
+    if ramp.interpolation != "CONSTANT":
+        raise AssertionError("toon ramp should use CONSTANT interpolation")
+    if len(ramp.elements) != 4:
+        raise AssertionError(f"toon levels not applied: {len(ramp.elements)}")
+    if not near(ramp.elements[0].color[:3], hex_rgb_linear("#000080"), 1e-3):
+        raise AssertionError("toon first ramp color mismatch")
+    if not near(ramp.elements[-1].color[:3], hex_rgb_linear("#ff0000"), 1e-3):
+        raise AssertionError("toon last ramp color mismatch")
+    bsdf = principled_node(material)
+    if abs(bsdf.inputs["Roughness"].default_value - 0.3) > 1e-4:
+        raise AssertionError("toon roughness mismatch")
+    if res.get("warnings"):
+        raise AssertionError(f"new toon material should not warn: {res}")
+    assert_ok(
+        call(
+            "create_toon_material",
+            {
+                "name": "ToonB",
+                "base_color": "#ffffff",
+                "shadow_color": "#00ff00",
+                "levels": 2,
+            },
+        ),
+        "create toon B",
+    )
+    ramp_b = next(
+        node for node in bpy.data.materials["ToonB"].node_tree.nodes
+        if node.bl_idname == "ShaderNodeValToRGB"
+    ).color_ramp
+    if len(ramp_b.elements) != 2:
+        raise AssertionError("toon levels=2 mismatch")
+    if not near(ramp_b.elements[0].color[:3], hex_rgb_linear("#00ff00"), 1e-3):
+        raise AssertionError("toon shadow_color not applied")
+    node_count = len(nodes)
+    material_count = len(bpy.data.materials)
+    assert_ok(
+        call(
+            "create_toon_material",
+            {
+                "name": "ToonA",
+                "base_color": "#ff0000",
+                "shadow_color": "#000080",
+                "levels": 4,
+                "roughness": 0.3,
+            },
+        ),
+        "repeat toon A",
+    )
+    if len(nodes) != node_count or len(bpy.data.materials) != material_count:
+        raise AssertionError("repeating toon material accumulated data")
+    material.node_tree.nodes.new("ShaderNodeValue").name = "ToonUser"
+    repeat = assert_ok(
+        call("create_toon_material", {"name": "ToonA", "base_color": "#ff0000"}),
+        "toon user rebuild",
+    )
+    assert_removed_node_warning(repeat, "ToonUser", "toon")
+    assert_error(
+        call("create_toon_material", {"name": "BadToon", "base_color": "bad-color"}),
+        "InvalidColor",
+        "toon invalid color",
+    )
+    assert_error(
+        call(
+            "create_toon_material",
+            {"name": "BadToon", "base_color": "#ffffff", "levels": 1},
+        ),
+        "InvalidParams",
+        "toon invalid levels",
+    )
+    if "BadToon" in bpy.data.materials:
+        raise AssertionError("invalid toon material was created")
+
+
+def case_mp_create_procedural_material() -> None:
+    """Procedural patterns create distinct trees and strength/scale change nodes."""
+    fresh_scene()
+    patterns = ["noise", "marble", "brushed_metal", "concrete", "plastic"]
+    signatures = []
+    for pattern in patterns:
+        res = assert_ok(
+            call(
+                "create_procedural_material",
+                {
+                    "name": f"Proc_{pattern}",
+                    "base_color": "#ff8800",
+                    "secondary_color": "#002244",
+                    "pattern": pattern,
+                    "scale": 12.0,
+                    "strength": 0.35,
+                },
+            ),
+            f"create {pattern}",
+        )
+        material = bpy.data.materials[f"Proc_{pattern}"]
+        nodes = material.node_tree.nodes
+        ids = tuple(sorted(node.bl_idname for node in nodes))
+        mapping_scales = tuple(
+            tuple(round(float(value), 4) for value in node.inputs["Scale"].default_value)
+            for node in nodes
+            if node.bl_idname == "ShaderNodeMapping"
+        )
+        signatures.append((ids, mapping_scales))
+        if not res.get("pattern"):
+            raise AssertionError("procedural response missing pattern")
+        bumps = [node for node in nodes if node.bl_idname == "ShaderNodeBump"]
+        if len(bumps) != 1 or abs(bumps[0].inputs["Strength"].default_value - 0.35) > 1e-4:
+            raise AssertionError(f"{pattern} Bump strength missing: {res}")
+        if not any(node.bl_idname == "ShaderNodeValToRGB" for node in nodes):
+            raise AssertionError(f"{pattern} color ramp missing")
+        if not near(material.diffuse_color[:3], hex_rgb_linear("#ff8800"), 1e-2):
+            raise AssertionError(f"{pattern} base color mismatch")
+    unique_signatures = {tuple(sorted(str(part) for part in signature)) for signature in signatures}
+    if len(unique_signatures) < 5:
+        raise AssertionError(f"procedural patterns share trees: {unique_signatures}")
+    assert_ok(
+        call(
+            "create_procedural_material",
+            {
+                "name": "ProcLow",
+                "base_color": "#808080",
+                "pattern": "noise",
+                "scale": 6.0,
+                "strength": 0.0,
+            },
+        ),
+        "proc low",
+    )
+    low_bump = next(
+        node for node in bpy.data.materials["ProcLow"].node_tree.nodes
+        if node.bl_idname == "ShaderNodeBump"
+    )
+    high_bump = next(
+        node for node in bpy.data.materials["Proc_noise"].node_tree.nodes
+        if node.bl_idname == "ShaderNodeBump"
+    )
+    if abs(low_bump.inputs["Strength"].default_value) > 1e-5:
+        raise AssertionError("procedural strength=0 not applied")
+    if abs(high_bump.inputs["Strength"].default_value - 0.35) > 1e-4:
+        raise AssertionError("procedural strength=.35 not applied")
+    material = bpy.data.materials["Proc_noise"]
+    node_count = len(material.node_tree.nodes)
+    material_count = len(bpy.data.materials)
+    assert_ok(
+        call(
+            "create_procedural_material",
+            {
+                "name": "Proc_noise",
+                "base_color": "#ff8800",
+                "secondary_color": "#002244",
+                "pattern": "noise",
+                "scale": 12.0,
+                "strength": 0.35,
+            },
+        ),
+        "repeat proc noise",
+    )
+    if len(material.node_tree.nodes) != node_count or len(bpy.data.materials) != material_count:
+        raise AssertionError("repeating procedural material accumulated data")
+    material.node_tree.nodes.new("ShaderNodeValue").name = "ProcUser"
+    repeat = assert_ok(
+        call("create_procedural_material", {"name": "Proc_noise", "base_color": "#ff8800"}),
+        "proc user rebuild",
+    )
+    assert_removed_node_warning(repeat, "ProcUser", "procedural")
+    assert_error(
+        call(
+            "create_procedural_material",
+            {"name": "BadProc", "base_color": "#ffffff", "pattern": "unknown"},
+        ),
+        "InvalidParams",
+        "procedural bad pattern",
+    )
+    assert_error(
+        call(
+            "create_procedural_material",
+            {"name": "BadProc", "base_color": "#ffffff", "strength": -1.0},
+        ),
+        "InvalidParams",
+        "procedural negative strength",
+    )
+    if "BadProc" in bpy.data.materials:
+        raise AssertionError("invalid procedural material was created")
+
+
+def case_mp_add_edge_wear() -> None:
+    """Edge wear is repeatable, preserves user nodes and errors cleanly without Principled."""
+    fresh_scene()
+    material = raw_material("WearMat")
+    bsdf = principled_node(material)
+    bsdf.inputs["Base Color"].default_value = (0.2, 0.4, 0.6, 1.0)
+    material.node_tree.nodes.new("ShaderNodeValue").name = "KeepUser"
+    assert_ok(
+        call("add_edge_wear", {"material_name": "WearMat", "amount": 0.4, "color": "#808080"}),
+        "edge wear first",
+    )
+    nodes = material.node_tree.nodes
+    mix = nodes.get("MCP_Mix")
+    ramp = nodes.get("MCP_ColorRamp")
+    geom = nodes.get("MCP_Geometry")
+    if mix is None or ramp is None or geom is None:
+        raise AssertionError("edge wear nodes missing")
+    if nodes.get("KeepUser") is None:
+        raise AssertionError("edge wear removed user node")
+    if not near(mix.inputs[7].default_value[:3], hex_rgb_linear("#808080"), 1e-3):
+        raise AssertionError("edge wear mix color mismatch")
+    if abs(ramp.color_ramp.elements[1].position - 0.56) > 1e-4:
+        raise AssertionError("edge wear ramp amount mismatch")
+    if not near(mix.inputs[6].default_value[:3], (0.2, 0.4, 0.6), 1e-3):
+        raise AssertionError("edge wear base color input mismatch")
+    node_count = len(nodes)
+    assert_ok(
+        call("add_edge_wear", {"material_name": "WearMat", "amount": 0.1, "color": "#ff0000"}),
+        "edge wear repeat",
+    )
+    mix_count = len([node for node in nodes if node.name.startswith("MCP_Mix")])
+    if len(nodes) != node_count or mix_count != 1:
+        raise AssertionError("repeating edge wear accumulated nodes")
+    mix = nodes.get("MCP_Mix")
+    ramp = nodes.get("MCP_ColorRamp")
+    if mix is None or ramp is None:
+        raise AssertionError("edge wear nodes missing after repeat")
+    if abs(ramp.color_ramp.elements[1].position - 0.59) > 1e-4:
+        raise AssertionError("edge wear repeat did not update amount")
+    if not near(mix.inputs[7].default_value[:3], hex_rgb_linear("#ff0000"), 1e-3):
+        raise AssertionError("edge wear repeat did not update color")
+    if not near(mix.inputs[6].default_value[:3], (0.2, 0.4, 0.6), 1e-3):
+        raise AssertionError("repeating edge wear chained base color")
+    no_prin = raw_material("WearNoPrin")
+    no_prin.node_tree.nodes.clear()
+    no_prin.node_tree.nodes.new("ShaderNodeValue").name = "Only"
+    before_keys = set(no_prin.keys())
+    err = assert_error(
+        call("add_edge_wear", {"material_name": "WearNoPrin", "amount": 0.2}),
+        "ShaderNodeError",
+        "edge wear no principled",
+    )
+    if "principled" not in str(err.get("message", "")).lower():
+        raise AssertionError(f"edge wear error unclear: {err}")
+    if [node.name for node in no_prin.node_tree.nodes] != ["Only"] or set(no_prin.keys()) != (
+        before_keys
+    ):
+        raise AssertionError("edge wear changed material without Principled")
+    assert_error(
+        call("add_edge_wear", {"material_name": "WearMat", "color": "bad-color"}),
+        "InvalidColor",
+        "edge wear bad color",
+    )
+    assert_error(
+        call("add_edge_wear", {"material_name": "MissingWear"}),
+        "MaterialNotFound",
+        "edge wear missing material",
+    )
+def case_mp_assign_material_by_name() -> None:
+    """assign_material_by_name is atomic, reports shared meshes and updates all faces."""
+    fresh_scene()
+    first = create_primitive_object("AssignA", "cube", (2.0, 2.0, 2.0))
+    second = create_primitive_object("AssignB", "cube", (2.0, 2.0, 2.0))
+    material_a = bpy.data.materials.new("AssignOldA")
+    material_b = bpy.data.materials.new("AssignOldB")
+    material_new = bpy.data.materials.new("AssignNew")
+    first.data.materials.append(material_a)
+    first.data.materials.append(material_b)
+    for polygon in first.data.polygons:
+        polygon.material_index = 1
+    res = assert_ok(
+        call(
+            "assign_material_by_name",
+            {"objects": ["AssignA", "AssignB"], "material_name": "AssignNew"},
+        ),
+        "assign material by name",
+    )
+    for obj in (first, second):
+        slots = [slot.material for slot in obj.material_slots]
+        if slots != [material_new]:
+            raise AssertionError(f"{obj.name} slots mismatch: {slots}")
+        if obj.type == "MESH" and any(poly.material_index != 0 for poly in obj.data.polygons):
+            raise AssertionError(f"{obj.name} face indices not reset")
+    if [entry.get("name") for entry in res.get("objects", [])] != ["AssignA", "AssignB"]:
+        raise AssertionError(f"assign response mismatch: {res}")
+    assert_ok(
+        call(
+            "assign_material_by_name",
+            {"objects": ["AssignA"], "material_name": "AssignNew"},
+        ),
+        "repeat assign",
+    )
+    if len(first.material_slots) != 1:
+        raise AssertionError("repeat assign accumulated slots")
+    fresh_scene()
+    shared = create_primitive_object("AssignX", "cube", (2.0, 2.0, 2.0))
+    shared_other = bpy.data.objects.new("AssignY", shared.data)
+    bpy.context.scene.collection.objects.link(shared_other)
+    shared_material = bpy.data.materials.new("AssignSharedMat")
+    shared_res = assert_ok(
+        call(
+            "assign_material_by_name",
+            {"objects": ["AssignX"], "material_name": "AssignSharedMat"},
+        ),
+        "assign shared",
+    )
+    if not shared_res.get("shared_mesh") or set(shared_res.get("affected_objects", [])) != {
+        "AssignX",
+        "AssignY",
+    }:
+        raise AssertionError(f"shared assign info missing: {shared_res}")
+    if not any(slot.material == shared_material for slot in shared_other.material_slots):
+        raise AssertionError("shared mesh did not receive assigned material")
+    fresh_scene()
+    good = create_primitive_object("AssignGood", "cube", (2.0, 2.0, 2.0))
+    good_material = bpy.data.materials.new("AssignNew")
+    assert_ok(
+        call("assign_material_by_name", {"objects": ["AssignGood"], "material_name": "AssignNew"}),
+        "assign good first",
+    )
+    good_slots = [
+        slot.material.name if slot.material else None for slot in good.material_slots
+    ]
+    assert_error(
+        call(
+            "assign_material_by_name",
+            {"objects": ["AssignGood", "MissingAssignObject"], "material_name": "AssignNew"},
+        ),
+        "ObjectNotFound",
+        "assign missing object",
+    )
+    current_good_slots = [
+        slot.material.name if slot.material else None for slot in good.material_slots
+    ]
+    if current_good_slots != good_slots:
+        raise AssertionError("failed assign changed earlier object")
+    if good_material is None:
+        raise AssertionError("active material missing")
+    assert_ok(
+        call("create_light", {"name": "AssignLamp", "light_type": "POINT"}),
+        "assign lamp",
+    )
+    assert_error(
+        call(
+            "assign_material_by_name",
+            {"objects": ["AssignLamp"], "material_name": "AssignNew"},
+        ),
+        "InvalidObjectType",
+        "assign nonmesh",
+    )
+    assert_error(
+        call("assign_material_by_name", {"objects": [], "material_name": "AssignNew"}),
+        "InvalidParams",
+        "assign empty objects",
+    )
+
+
+def case_mp_create_decal() -> None:
+    """Decal handles image, text and plain forms, rotated parents and repeat cleanup."""
+    fresh_scene()
+    target = create_primitive_object("DecalTarget", "cube", (2.0, 2.0, 2.0))
+    target.location = (2.0, 0.0, 1.0)
+    target.rotation_euler = (0.2, 0.3, 0.5)
+    target.scale = (1.0, 1.5, 1.0)
+    bpy.context.view_layer.update()
+    png = write_png("mp_decal.png")
+    image_res = assert_ok(
+        call(
+            "create_decal",
+            {
+                "name": "DecalImg",
+                "target_object": "DecalTarget",
+                "location": [3.0, -2.0, 4.0],
+                "size": [0.8, 0.4],
+                "color": "#808080",
+                "image_path": png,
+            },
+        ),
+        "decal image",
+    )
+    decal = bpy.data.objects["DecalImg"]
+    if decal.type != "MESH" or decal.get("mcp:role") != "decal":
+        raise AssertionError("image decal object mismatch")
+    bpy.context.view_layer.update()
+    if not near(decal.matrix_world.translation, (3.0, -2.0, 4.0)):
+        raise AssertionError("image decal world location mismatch")
+    if not near(list(decal.matrix_world.to_euler()), (0.0, 0.0, 0.0), 1e-3):
+        raise AssertionError("image decal orientation was skewed by rotated target")
+    decal_bounds = world_bounds(decal)
+    if (
+        abs(decal_bounds["dimensions"][0] - 0.8) > 0.05
+        or abs(decal_bounds["dimensions"][1] - 0.4) > 0.05
+    ):
+        raise AssertionError(f"image decal dimensions mismatch: {decal_bounds}")
+    decal_material = decal.data.materials[0] if decal.data.materials else None
+    if decal_material is None or principled_node(decal_material) is None:
+        raise AssertionError("image decal material missing")
+    image_nodes = [
+        node for node in decal_material.node_tree.nodes if node.bl_idname == "ShaderNodeTexImage"
+    ]
+    if len(image_nodes) != 1 or image_nodes[0].image is None:
+        raise AssertionError("image decal texture node missing")
+    if image_nodes[0].image.colorspace_settings.name != "sRGB":
+        raise AssertionError("image decal texture colorspace mismatch")
+    if not any(
+        link.from_node == image_nodes[0]
+        and link.to_socket == principled_node(decal_material).inputs["Base Color"]
+        for link in decal_material.node_tree.links
+    ):
+        raise AssertionError("image decal texture not linked to Base Color")
+    if not near(decal_material.diffuse_color[:3], hex_rgb_linear("#808080"), 1e-3):
+        raise AssertionError("decal color mismatch")
+    if image_res.get("warnings"):
+        raise AssertionError(f"new decal material should not warn: {image_res}")
+    text_res = assert_ok(
+        call(
+            "create_decal",
+            {
+                "name": "DecalText",
+                "target_object": "DecalTarget",
+                "text": "HELLO",
+                "location": [1.0, 2.0, 3.0],
+                "size": [1.0, 0.5],
+                "color": "#ff0000",
+            },
+        ),
+        "decal text",
+    )
+    text_obj = bpy.data.objects["DecalText"]
+    if text_obj.type != "FONT" or text_obj.data.body != "HELLO":
+        raise AssertionError("text decal object mismatch")
+    if not near(text_obj.matrix_world.translation, (1.0, 2.0, 3.0)):
+        raise AssertionError("text decal world location mismatch")
+    if not near(list(text_obj.matrix_world.to_euler()), (0.0, 0.0, 0.0), 1e-3):
+        raise AssertionError("text decal orientation mismatch")
+    if not text_obj.data.materials:
+        raise AssertionError("text decal material missing")
+    if not near(text_obj.data.materials[0].diffuse_color[:3], hex_rgb_linear("#ff0000"), 1e-3):
+        raise AssertionError("text decal color mismatch")
+    if text_res.get("warnings"):
+        raise AssertionError(f"new text decal should not warn: {text_res}")
+    assert_ok(
+        call(
+            "create_decal",
+            {
+                "name": "DecalPlain",
+                "location": [0.0, 0.0, 0.0],
+                "size": [0.5, 0.25],
+                "color": "#00ff00",
+            },
+        ),
+        "decal plain",
+    )
+    plain = bpy.data.objects["DecalPlain"]
+    if plain.type != "MESH" or plain.get("mcp:role") != "decal":
+        raise AssertionError("plain decal object mismatch")
+    plain_bounds = world_bounds(plain)
+    if (
+        abs(plain_bounds["dimensions"][0] - 0.5) > 0.03
+        or abs(plain_bounds["dimensions"][1] - 0.25) > 0.03
+    ):
+        raise AssertionError(f"plain decal dimensions mismatch: {plain_bounds}")
+    plain_material = plain.data.materials[0]
+    if not near(plain_material.diffuse_color[:3], hex_rgb_linear("#00ff00"), 1e-3):
+        raise AssertionError("plain decal color mismatch")
+    plain_node_count = len(plain_material.node_tree.nodes)
+    material_count = len(bpy.data.materials)
+    object_count = len(bpy.data.objects)
+    assert_ok(
+        call(
+            "create_decal",
+            {
+                "name": "DecalPlain",
+                "location": [0.0, 0.0, 0.0],
+                "size": [0.5, 0.25],
+                "color": "#00ff00",
+            },
+        ),
+        "repeat plain decal",
+    )
+    if (
+        len(bpy.data.materials) != material_count
+        or len(bpy.data.objects) != object_count
+        or len(plain.data.materials[0].node_tree.nodes) != plain_node_count
+    ):
+        raise AssertionError("repeating decal accumulated objects/materials/nodes")
+    plain.data.materials[0].node_tree.nodes.new("ShaderNodeValue").name = "DecalUser"
+    repeat = assert_ok(
+        call(
+            "create_decal",
+            {
+                "name": "DecalPlain",
+                "location": [0.0, 0.0, 0.0],
+                "size": [0.5, 0.25],
+                "color": "#00ff00",
+            },
+        ),
+        "decal user rebuild",
+    )
+    assert_removed_node_warning(repeat, "DecalUser", "decal")
+    fresh_scene()
+    before_materials = len(bpy.data.materials)
+    before_objects = len(bpy.data.objects)
+    assert_error(
+        call(
+            "create_decal",
+            {"name": "DecalBadImg", "image_path": "C:/no/such/decal.png"},
+        ),
+        "FileNotFound",
+        "decal missing image",
+    )
+    if len(bpy.data.materials) != before_materials or len(bpy.data.objects) != before_objects:
+        raise AssertionError("missing decal image left material/object")
+    assert_error(
+        call("create_decal", {"name": "DecalBadTarget", "target_object": "MissingDecalTarget"}),
+        "ObjectNotFound",
+        "decal missing target",
+    )
+    if len(bpy.data.materials) != before_materials or len(bpy.data.objects) != before_objects:
+        raise AssertionError("missing decal target left material/object")
+    assert_error(
+        call("create_decal", {"name": "DecalBadColor", "color": "bad-color"}),
+        "InvalidColor",
+        "decal bad color",
+    )
+    assert_error(
+        call("create_decal", {"name": "DecalBadSize", "size": [0.0, 0.4]}),
+        "InvalidParams",
+        "decal bad size",
+    )
+    if "DecalBadSize" in bpy.data.objects or "DecalBadSize_Material" in bpy.data.materials:
+        raise AssertionError("invalid decal size left data")
+
+
+def case_mp_add_outline_modifier() -> None:
+    """Outline modifier is repeatable, colors stay per call and main material is untouched."""
+    fresh_scene()
+    first = create_primitive_object("OutlineA", "cube", (2.0, 2.0, 2.0))
+    second = create_primitive_object("OutlineB", "cube", (2.0, 2.0, 2.0))
+    main_material = bpy.data.materials.new("OutlineMain")
+    main_material.use_nodes = True
+    main_bsdf = principled_node(main_material)
+    main_bsdf.inputs["Base Color"].default_value = (0.1, 0.2, 0.3, 1.0)
+    main_before = (
+        tuple(main_material.diffuse_color),
+        tuple(main_bsdf.inputs["Base Color"].default_value),
+        len(main_material.node_tree.nodes),
+    )
+    first.data.materials.append(main_material)
+    first.data.materials.append(bpy.data.materials.new("OutlineSecondSlot"))
+    for polygon in first.data.polygons:
+        polygon.material_index = 1
+    res = assert_ok(
+        call(
+            "add_outline_modifier",
+            {
+                "objects": ["OutlineA", "OutlineB"],
+                "thickness": 0.05,
+                "edge_color": "#808080",
+            },
+        ),
+        "outline first",
+    )
+    outline_material = bpy.data.materials[res["material"]]
+    if not near(outline_material.diffuse_color[:3], hex_rgb_linear("#808080"), 1e-3):
+        raise AssertionError("outline material color mismatch")
+    slot_names_a = [slot.material.name if slot.material else None for slot in first.material_slots]
+    if slot_names_a[-1] != outline_material.name or slot_names_a[0] != "OutlineMain":
+        raise AssertionError(f"outline slot order mismatch: {slot_names_a}")
+    if [slot.material.name if slot.material else None for slot in second.material_slots] != [
+        outline_material.name
+    ]:
+        raise AssertionError("outline material missing on second object")
+    modifiers = [modifier for modifier in first.modifiers if modifier.type == "SOLIDIFY"]
+    if len(modifiers) != 1 or modifiers[0].name != "MCP_Toon_Outline":
+        raise AssertionError("outline modifier missing/duplicated")
+    modifier = modifiers[0]
+    if (
+        abs(modifier.thickness - 0.05) > 1e-4
+        or not modifier.use_flip_normals
+        or modifier.material_offset != len(slot_names_a) - 1
+    ):
+        raise AssertionError(
+            f"outline modifier settings mismatch: thickness={modifier.thickness} "
+            f"flip={modifier.use_flip_normals} offset={modifier.material_offset}"
+        )
+    if (
+        tuple(main_material.diffuse_color),
+        tuple(main_bsdf.inputs["Base Color"].default_value),
+        len(main_material.node_tree.nodes),
+    ) != main_before:
+        raise AssertionError("outline changed main material")
+    if any(poly.material_index != 1 for poly in first.data.polygons):
+        raise AssertionError("outline changed target face material indices")
+    third = create_primitive_object("OutlineC", "cube", (2.0, 2.0, 2.0))
+    second_res = assert_ok(
+        call(
+            "add_outline_modifier",
+            {"objects": ["OutlineC"], "thickness": 0.1, "edge_color": "#ff0000"},
+        ),
+        "outline second color",
+    )
+    second_outline = bpy.data.materials[second_res["material"]]
+    if second_outline is outline_material:
+        raise AssertionError("different outline colors reused the same material")
+    if not near(second_outline.diffuse_color[:3], hex_rgb_linear("#ff0000"), 1e-3):
+        raise AssertionError("second outline color mismatch")
+    if not near(outline_material.diffuse_color[:3], hex_rgb_linear("#808080"), 1e-3):
+        raise AssertionError("second outline changed first outline material")
+    if abs(third.modifiers["MCP_Toon_Outline"].thickness - 0.1) > 1e-4:
+        raise AssertionError("second outline thickness mismatch")
+    modifier_count = len(first.modifiers)
+    material_count = len(bpy.data.materials)
+    assert_ok(
+        call(
+            "add_outline_modifier",
+            {
+                "objects": ["OutlineA", "OutlineB"],
+                "thickness": 0.03,
+                "edge_color": "#808080",
+            },
+        ),
+        "outline repeat",
+    )
+    if len(first.modifiers) != modifier_count or len(bpy.data.materials) != material_count:
+        raise AssertionError("repeating outline accumulated modifiers/materials")
+    if len(first.material_slots) != len(slot_names_a):
+        raise AssertionError("repeating outline duplicated material slots")
+    if abs(first.modifiers["MCP_Toon_Outline"].thickness - 0.03) > 1e-4:
+        raise AssertionError("repeating outline did not update thickness")
+    fresh_scene()
+    shared = create_primitive_object("OutlineX", "cube", (2.0, 2.0, 2.0))
+    shared_other = bpy.data.objects.new("OutlineY", shared.data)
+    bpy.context.scene.collection.objects.link(shared_other)
+    shared_res = assert_ok(
+        call("add_outline_modifier", {"objects": ["OutlineX"], "thickness": 0.02}),
+        "outline shared",
+    )
+    if not shared_res.get("shared_mesh") or set(shared_res.get("affected_objects", [])) != {
+        "OutlineX",
+        "OutlineY",
+    }:
+        raise AssertionError(f"outline shared info missing: {shared_res}")
+    if not shared_other.data.materials or shared_other.modifiers:
+        raise AssertionError("outline shared mesh/material/mode mismatch")
+    fresh_scene()
+    good = create_primitive_object("OutlineGood", "cube", (2.0, 2.0, 2.0))
+    before_objects = len(bpy.data.objects)
+    assert_error(
+        call(
+            "add_outline_modifier",
+            {"objects": ["OutlineGood", "MissingOutlineObject"], "thickness": 0.02},
+        ),
+        "ObjectNotFound",
+        "outline missing object",
+    )
+    if good.modifiers or len(bpy.data.objects) != before_objects:
+        raise AssertionError("failed outline changed earlier object")
+    assert_ok(call("create_light", {"name": "OutlineLamp", "light_type": "POINT"}), "outline lamp")
+    assert_error(
+        call("add_outline_modifier", {"objects": ["OutlineLamp"], "thickness": 0.02}),
+        "InvalidObjectType",
+        "outline nonmesh",
+    )
+    assert_error(
+        call("add_outline_modifier", {"objects": ["OutlineGood"], "thickness": 0}),
+        "InvalidParams",
+        "outline zero thickness",
+    )
+    assert_error(
+        call(
+            "add_outline_modifier",
+            {"objects": ["OutlineGood"], "thickness": 0.02, "edge_color": "bad-color"},
+        ),
+        "InvalidColor",
+        "outline bad color",
+    )
+    assert_error(
+        call("add_outline_modifier", {"objects": [], "thickness": 0.02}),
+        "InvalidParams",
+        "outline empty objects",
+    )
+
+
+def case_mp_apply_material_variation() -> None:
+    """Variations change hue/roughness per object, preserve source and repeat idempotently."""
+    fresh_scene()
+    assert_ok(
+        call(
+            "create_material",
+            {
+                "material_name": "VarSource",
+                "base_color": "#ff0000",
+                "metallic": 0.2,
+                "roughness": 0.4,
+                "specular": 0.5,
+            },
+        ),
+        "create variation source",
+    )
+    source = bpy.data.materials["VarSource"]
+    source_bsdf = principled_node(source)
+    source_snapshot = (
+        tuple(source.diffuse_color),
+        tuple(source_bsdf.inputs["Base Color"].default_value),
+        source_bsdf.inputs["Roughness"].default_value,
+        len(source.node_tree.nodes),
+    )
+    first = create_primitive_object("VariationA", "cube", (1.0, 1.0, 1.0))
+    second = create_primitive_object("VariationB", "cube", (1.0, 1.0, 1.0))
+    res = assert_ok(
+        call(
+            "apply_material_variation",
+            {
+                "objects": ["VariationA", "VariationB"],
+                "source_material": "VarSource",
+                "variation_prefix": "VarX",
+                "hue_shift": 0.2,
+                "roughness_jitter": 0.1,
+            },
+        ),
+        "material variation",
+    )
+    entries = res.get("objects", [])
+    if [entry.get("object") for entry in entries] != ["VariationA", "VariationB"]:
+        raise AssertionError(f"variation objects mismatch: {res}")
+    material_a = first.material_slots[0].material
+    material_b = second.material_slots[0].material
+    if material_a is None or material_b is None or material_a is source or material_b is source:
+        raise AssertionError("variation materials not assigned")
+    if material_a is material_b:
+        raise AssertionError("objects share the same variation material")
+    if not material_a.name.startswith("VarX_001_") or not material_b.name.startswith("VarX_002_"):
+        raise AssertionError(f"variation names mismatch: {material_a.name}, {material_b.name}")
+    roughness_a = principled_node(material_a).inputs["Roughness"].default_value
+    roughness_b = principled_node(material_b).inputs["Roughness"].default_value
+    if abs(roughness_a - 0.4) < 1e-4 or abs(roughness_b - 0.4) < 1e-4:
+        raise AssertionError("roughness_jitter not applied")
+    if not (0.3 <= roughness_a <= 0.5 and 0.3 <= roughness_b <= 0.5):
+        raise AssertionError(f"roughness jitter out of range: {roughness_a}, {roughness_b}")
+    if abs(roughness_a - roughness_b) < 1e-4:
+        raise AssertionError("roughness_jitter did not vary per object")
+    color_a = principled_node(material_a).inputs["Base Color"].default_value[:3]
+    color_b = principled_node(material_b).inputs["Base Color"].default_value[:3]
+    if not near(color_a, color_b, 1e-3) or near(color_a, source.diffuse_color[:3], 1e-3):
+        raise AssertionError("hue_shift not applied or inconsistent across objects")
+    if (
+        tuple(source.diffuse_color),
+        tuple(source_bsdf.inputs["Base Color"].default_value),
+        source_bsdf.inputs["Roughness"].default_value,
+        len(source.node_tree.nodes),
+    ) != source_snapshot:
+        raise AssertionError("material variation changed the source material")
+    material_count = len(bpy.data.materials)
+    node_count = len(material_a.node_tree.nodes)
+    assert_ok(
+        call(
+            "apply_material_variation",
+            {
+                "objects": ["VariationA", "VariationB"],
+                "source_material": "VarSource",
+                "variation_prefix": "VarX",
+                "hue_shift": 0.2,
+                "roughness_jitter": 0.1,
+            },
+        ),
+        "repeat material variation",
+    )
+    if len(bpy.data.materials) != material_count or len(material_a.node_tree.nodes) != node_count:
+        raise AssertionError("repeating variation accumulated materials/nodes")
+    if (
+        first.material_slots[0].material is not material_a
+        or second.material_slots[0].material is not material_b
+        or abs(principled_node(material_a).inputs["Roughness"].default_value - roughness_a) > 1e-4
+        or abs(principled_node(material_b).inputs["Roughness"].default_value - roughness_b) > 1e-4
+    ):
+        raise AssertionError("repeating variation drifted roughness/material assignment")
+    fresh_scene()
+    source2 = bpy.data.materials.new("VarSource2")
+    source2.use_nodes = True
+    shared = create_primitive_object("VarXObj", "cube", (1.0, 1.0, 1.0))
+    shared_other = bpy.data.objects.new("VarYObj", shared.data)
+    bpy.context.scene.collection.objects.link(shared_other)
+    shared_res = assert_ok(
+        call(
+            "apply_material_variation",
+            {
+                "objects": ["VarXObj"],
+                "source_material": "VarSource2",
+                "variation_prefix": "VarS",
+                "hue_shift": 0.1,
+            },
+        ),
+        "variation shared",
+    )
+    if not shared_res.get("shared_mesh") or set(shared_res.get("affected_objects", [])) != {
+        "VarXObj",
+        "VarYObj",
+    }:
+        raise AssertionError(f"variation shared info missing: {shared_res}")
+    if shared_other.material_slots[0].material is not shared.material_slots[0].material:
+        raise AssertionError("shared mesh did not receive variation material")
+    fresh_scene()
+    raw_no_prin = raw_material("VarNoPrin")
+    raw_no_prin.node_tree.nodes.clear()
+    raw_no_prin.node_tree.nodes.new("ShaderNodeValue")
+    target = create_primitive_object("VarNoPrinObj", "cube", (1.0, 1.0, 1.0))
+    assert_ok(
+        call(
+            "apply_material_variation",
+            {
+                "objects": ["VarNoPrinObj"],
+                "source_material": "VarNoPrin",
+                "hue_shift": 0.1,
+                "roughness_jitter": 0.05,
+            },
+        ),
+        "variation no principled",
+    )
+    if target.material_slots[0].material is None:
+        raise AssertionError("variation no-principled material missing")
+    good = create_primitive_object("VarGood", "cube", (1.0, 1.0, 1.0))
+    material_count = len(bpy.data.materials)
+    assert_error(
+        call(
+            "apply_material_variation",
+            {"objects": ["VarGood", "MissingVarObj"], "source_material": "VarNoPrin"},
+        ),
+        "ObjectNotFound",
+        "variation missing object",
+    )
+    if len(bpy.data.materials) != material_count or good.material_slots:
+        raise AssertionError("failed variation left data")
+    assert_ok(call("create_light", {"name": "VarLamp", "light_type": "POINT"}), "variation lamp")
+    assert_error(
+        call("apply_material_variation", {"objects": ["VarLamp"], "source_material": "VarNoPrin"}),
+        "InvalidObjectType",
+        "variation nonmesh",
+    )
+    assert_error(
+        call("apply_material_variation", {"objects": [], "source_material": "VarNoPrin"}),
+        "InvalidParams",
+        "variation empty objects",
+    )
+    assert_error(
+        call(
+            "apply_material_variation",
+            {"objects": ["VarGood"], "source_material": "VarNoPrin", "roughness_jitter": -0.1},
+        ),
+        "InvalidParams",
+        "variation bad jitter",
+    )
+    assert_error(
+        call(
+            "apply_material_variation",
+            {"objects": ["VarGood"], "source_material": "MissingVarSource"},
+        ),
+        "MaterialNotFound",
+        "variation missing source",
+    )
+
+
+def make_uv_object(
+    name: str,
+    layers: tuple[str, ...] = ("UVMap", "UV2"),
+    active: str | None = "UV2",
+    offset: float = 0.0,
+) -> Any:
+    """Create a cube mesh with deterministic per-layer UV coordinates."""
+    obj = create_primitive_object(name, "cube", (2.0, 2.0, 2.0))
+    mesh = obj.data
+    for layer_index, layer_name in enumerate(layers):
+        layer = mesh.uv_layers.new(name=layer_name)
+        for loop_index in range(len(mesh.loops)):
+            u = ((loop_index * 7 + layer_index * 3) % 11) / 11.0 + offset
+            v = ((loop_index * 5 + layer_index * 2) % 13) / 13.0 + offset
+            layer.data[loop_index].uv = (u, v)
+    if active is not None and mesh.uv_layers.get(active) is not None:
+        mesh.uv_layers.active = mesh.uv_layers[active]
+    mesh.update()
+    return obj
+
+
+def uv_layer_coords(obj: Any, layer_name: str) -> list[tuple[float, float]]:
+    """Read all loop UV coordinates from a named layer."""
+    layer = obj.data.uv_layers.get(layer_name)
+    if layer is None:
+        raise AssertionError(f"UV layer {layer_name} missing on {obj.name}")
+    return [
+        (round(layer.data[loop_index].uv.x, 6), round(layer.data[loop_index].uv.y, 6))
+        for loop_index in range(len(obj.data.loops))
+    ]
+
+
+def case_uv_unwrap_uv() -> None:
+    """unwrap_uv supports every method, selected_only, layer selection and validation."""
+    fresh_scene()
+    methods = ["SMART", "ANGLE_BASED", "CONFORMAL", "CUBE", "CYLINDER", "SPHERE"]
+    signatures: list[tuple[tuple[float, float], ...]] = []
+    for method in methods:
+        name = f"Unwrap_{method}"
+        obj = create_primitive_object(name, "cube", (2.0, 2.0, 2.0))
+        res = assert_ok(
+            call(
+                "unwrap_uv",
+                {
+                    "object_name": name,
+                    "method": method,
+                    "uv_map": f"UV_{method}",
+                    "angle_limit": 60.0,
+                    "island_margin": 0.02,
+                    "area_weight": 0.0,
+                    "correct_aspect": True,
+                },
+            ),
+            f"unwrap {method}",
+        )
+        layer_name = f"UV_{method}"
+        if res.get("uv_map") != layer_name or obj.data.uv_layers.get(layer_name) is None:
+            raise AssertionError(f"unwrap {method} requested UV layer missing: {res}")
+        coords = uv_layer_coords(obj, layer_name)
+        if not coords or any(not math.isfinite(coord) for uv in coords for coord in uv):
+            raise AssertionError(f"unwrap {method} produced invalid UVs")
+        if len({uv for uv in coords}) < 2:
+            raise AssertionError(f"unwrap {method} UVs are degenerate")
+        signatures.append(tuple(coords[:12]))
+    if len(set(signatures)) < 4:
+        raise AssertionError(
+            f"UV methods produced too few distinct results: {len(set(signatures))}"
+        )
+    selected_obj = make_uv_object("UnwrapSelected", active="UVMap")
+    for layer in selected_obj.data.uv_layers:
+        for loop in layer.data:
+            loop.uv = (0.5, 0.5)
+    assert_ok(
+        call(
+            "select_mesh_elements",
+            {"name": "UnwrapSelected", "element_type": "face", "mode": "indices", "indices": [0]},
+        ),
+        "select face for unwrap",
+    )
+    face0_loops = list(selected_obj.data.polygons[0].loop_indices)
+    assert_ok(
+        call(
+            "unwrap_uv",
+            {"object_name": "UnwrapSelected", "method": "SMART", "selected_only": True},
+        ),
+        "unwrap selected only",
+    )
+    selected_coords = uv_layer_coords(selected_obj, "UVMap")
+    if any(selected_coords[index] == (0.5, 0.5) for index in face0_loops):
+        raise AssertionError("selected_only did not unwrap selected face")
+    other_loops = [
+        index for index in range(len(selected_obj.data.loops)) if index not in face0_loops
+    ]
+    if any(selected_coords[index] != (0.5, 0.5) for index in other_loops):
+        raise AssertionError("selected_only changed unselected face UVs")
+    multi = make_uv_object("UnwrapMulti", active="UV2")
+    uv_map_before = uv_layer_coords(multi, "UVMap")
+    uv2_before = uv_layer_coords(multi, "UV2")
+    assert_ok(
+        call("unwrap_uv", {"object_name": "UnwrapMulti", "method": "SMART"}),
+        "unwrap active layer",
+    )
+    if multi.data.uv_layers.active.name != "UV2":
+        raise AssertionError("unwrap changed active UV layer when uv_map was omitted")
+    if uv_layer_coords(multi, "UV2") == uv2_before:
+        raise AssertionError("unwrap did not modify active UV2 layer")
+    if uv_layer_coords(multi, "UVMap") != uv_map_before:
+        raise AssertionError("unwrap modified non-active UVMap layer")
+    assert_ok(
+        call(
+            "unwrap_uv",
+            {"object_name": "UnwrapMulti", "method": "CUBE", "uv_map": "UVMap"},
+        ),
+        "unwrap requested layer",
+    )
+    if uv_layer_coords(multi, "UVMap") == uv_map_before:
+        raise AssertionError("unwrap uv_map requested layer not modified")
+    if uv_layer_coords(multi, "UV2") == uv2_before:
+        raise AssertionError("unwrap modified wrong layer")
+    if multi.data.uv_layers.active.name != "UV2":
+        raise AssertionError("unwrap requested layer did not restore previous active layer")
+    empty = create_empty_mesh_object("UnwrapEmpty")
+    assert_error(
+        call("unwrap_uv", {"object_name": "UnwrapEmpty"}),
+        "EmptyMesh",
+        "unwrap empty",
+    )
+    assert_ok(call("create_light", {"name": "UnwrapLamp", "light_type": "POINT"}), "unwrap lamp")
+    assert_error(
+        call("unwrap_uv", {"object_name": "UnwrapLamp"}),
+        "InvalidObjectType",
+        "unwrap nonmesh",
+    )
+    assert_error(
+        call("unwrap_uv", {"object_name": "UnwrapMulti", "method": "BAD"}),
+        "InvalidParams",
+        "unwrap bad method",
+    )
+    assert_error(
+        call("unwrap_uv", {"object_name": "UnwrapMulti", "angle_limit": 100}),
+        "InvalidParams",
+        "unwrap bad angle",
+    )
+    if empty.data.uv_layers:
+        raise AssertionError("unwrap empty mesh left UV layers")
+
+
+def case_uv_pack_uvs() -> None:
+    """pack_uvs fits requested layer into 0..1, honors margin/options and errors clearly."""
+    fresh_scene()
+    obj = make_uv_object("PackObj", active="UV2", offset=2.0)
+    uv_map_before = uv_layer_coords(obj, "UVMap")
+    res = assert_ok(
+        call(
+            "pack_uvs",
+            {
+                "object_name": "PackObj",
+                "margin": 0.02,
+                "rotate": True,
+                "scale": True,
+            },
+        ),
+        "pack active uv",
+    )
+    packed = uv_layer_coords(obj, "UV2")
+    if any(coord < -1e-4 or coord > 1.0001 for uv in packed for coord in uv):
+        raise AssertionError(f"packed UVs outside 0..1: {packed[:6]}")
+    if uv_layer_coords(obj, "UVMap") != uv_map_before:
+        raise AssertionError("pack_uvs modified non-active UV layer")
+    if obj.data.uv_layers.active.name != "UV2":
+        raise AssertionError("pack_uvs changed active layer when uv_map was omitted")
+    if res.get("uv_map") != "UV2" or res.get("packed") is not True:
+        raise AssertionError(f"pack response mismatch: {res}")
+    for key in ("margin", "rotate", "scale"):
+        if key not in res:
+            raise AssertionError(f"pack response missing {key}: {res}")
+    tight = make_uv_object("PackTight", active="UV2", offset=2.0)
+    loose = make_uv_object("PackLoose", active="UV2", offset=2.0)
+    assert_ok(call("pack_uvs", {"object_name": "PackTight", "margin": 0.01}), "pack tight")
+    assert_ok(call("pack_uvs", {"object_name": "PackLoose", "margin": 0.2}), "pack loose")
+    if uv_layer_coords(tight, "UV2") == uv_layer_coords(loose, "UV2"):
+        raise AssertionError("pack_uvs margin not observable")
+    no_rotate = make_uv_object("PackNoRotate", active="UV2", offset=2.0)
+    assert_ok(
+        call(
+            "pack_uvs",
+            {"object_name": "PackNoRotate", "rotate": False, "scale": True},
+        ),
+        "pack no rotate",
+    )
+    no_rotate_coords = uv_layer_coords(no_rotate, "UV2")
+    if any(coord < -1e-4 or coord > 1.0001 for uv in no_rotate_coords for coord in uv):
+        raise AssertionError("pack rotate=False produced UVs outside 0..1")
+    requested = make_uv_object("PackRequested", active="UV2", offset=2.0)
+    uv2_before = uv_layer_coords(requested, "UV2")
+    assert_ok(
+        call(
+            "pack_uvs",
+            {
+                "object_name": "PackRequested",
+                "uv_map": "UVMap",
+                "margin": 0.03,
+                "rotate": False,
+                "scale": True,
+            },
+        ),
+        "pack requested uv",
+    )
+    if uv_layer_coords(requested, "UV2") != uv2_before:
+        raise AssertionError("pack_uvs with uv_map modified other layer")
+    if any(
+        coord < -1e-4 or coord > 1.0001
+        for uv in uv_layer_coords(requested, "UVMap")
+        for coord in uv
+    ):
+        raise AssertionError("pack_uvs requested layer outside 0..1")
+    if requested.data.uv_layers.active.name != "UV2":
+        raise AssertionError("pack_uvs requested layer did not restore previous active layer")
+    before = uv_layer_coords(requested, "UVMap")
+    assert_error(
+        call("pack_uvs", {"object_name": "PackRequested", "uv_map": "Nope"}),
+        "UVMapNotFound",
+        "pack missing uv map",
+    )
+    if uv_layer_coords(requested, "UVMap") != before:
+        raise AssertionError("failed pack changed UVs")
+    no_uv = create_primitive_object("PackNoUV", "cube", (2.0, 2.0, 2.0))
+    assert_error(
+        call("pack_uvs", {"object_name": "PackNoUV"}),
+        "MissingUV",
+        "pack no uv",
+    )
+    create_empty_mesh_object("PackEmpty")
+    assert_error(
+        call("pack_uvs", {"object_name": "PackEmpty"}),
+        "EmptyMesh",
+        "pack empty",
+    )
+    assert_ok(call("create_light", {"name": "PackLamp", "light_type": "POINT"}), "pack lamp")
+    assert_error(
+        call("pack_uvs", {"object_name": "PackLamp"}),
+        "InvalidObjectType",
+        "pack nonmesh",
+    )
+    assert_error(
+        call("pack_uvs", {"object_name": "PackRequested", "margin": -0.1}),
+        "InvalidParams",
+        "pack bad margin",
+    )
+    if no_uv.data.uv_layers:
+        raise AssertionError("pack no uv created layer")
+
+
+def case_uv_scale_uvs() -> None:
+    """scale_uvs scales the requested layer around pivot, preserves active and reports shared."""
+    fresh_scene()
+    obj = make_uv_object("ScaleObj", active="UV2")
+    uv_map_before = uv_layer_coords(obj, "UVMap")
+    uv2_before = uv_layer_coords(obj, "UV2")
+    res = assert_ok(
+        call(
+            "scale_uvs",
+            {
+                "object_name": "ScaleObj",
+                "scale": [2.0, 0.5],
+                "pivot": [0.5, 0.5],
+            },
+        ),
+        "scale uv",
+    )
+    uv2_after = uv_layer_coords(obj, "UV2")
+    expected = [
+        (0.5 + (u - 0.5) * 2.0, 0.5 + (v - 0.5) * 0.5) for u, v in uv2_before
+    ]
+    if any(
+        not near(actual, target, 1e-4)
+        for actual, target in zip(uv2_after, expected, strict=True)
+    ):
+        raise AssertionError(f"scale_uvs coordinates mismatch: {uv2_after[:3]} != {expected[:3]}")
+    if uv_layer_coords(obj, "UVMap") != uv_map_before:
+        raise AssertionError("scale_uvs modified non-active layer")
+    if obj.data.uv_layers.active.name != "UV2":
+        raise AssertionError("scale_uvs changed active layer when uv_map omitted")
+    if res.get("uv_map") != "UV2" or res.get("changed_loops") != len(obj.data.loops):
+        raise AssertionError(f"scale response mismatch: {res}")
+    assert_ok(
+        call(
+            "scale_uvs",
+            {
+                "object_name": "ScaleObj",
+                "scale": [0.5, 0.5],
+                "pivot": [0.0, 0.0],
+                "uv_map": "UVMap",
+            },
+        ),
+        "scale requested layer",
+    )
+    uv_map_after = uv_layer_coords(obj, "UVMap")
+    expected_map = [(u * 0.5, v * 0.5) for u, v in uv_map_before]
+    if any(
+        not near(actual, target, 1e-4)
+        for actual, target in zip(uv_map_after, expected_map, strict=True)
+    ):
+        raise AssertionError("scale_uvs requested layer coordinates mismatch")
+    if uv_layer_coords(obj, "UV2") != uv2_after:
+        raise AssertionError("scale_uvs uv_map modified other layer")
+    if obj.data.uv_layers.active.name != "UV2":
+        raise AssertionError("scale_uvs requested layer changed active layer")
+    assert_error(
+        call("scale_uvs", {"object_name": "ScaleObj", "scale": [1.0, 1.0], "uv_map": "Nope"}),
+        "UVMapNotFound",
+        "scale missing uv map",
+    )
+    if uv_layer_coords(obj, "UVMap") != uv_map_after:
+        raise AssertionError("failed scale changed UVs")
+    fresh_scene()
+    shared = make_uv_object("ScaleShared", active="UVMap")
+    other = bpy.data.objects.new("ScaleSharedOther", shared.data)
+    bpy.context.scene.collection.objects.link(other)
+    before_shared = uv_layer_coords(shared, "UVMap")
+    shared_res = assert_ok(
+        call("scale_uvs", {"object_name": "ScaleShared", "scale": [1.5, 1.5]}),
+        "scale shared",
+    )
+    if not shared_res.get("shared_mesh") or set(shared_res.get("affected_objects", [])) != {
+        "ScaleShared",
+        "ScaleSharedOther",
+    }:
+        raise AssertionError(f"scale shared info missing: {shared_res}")
+    if uv_layer_coords(other, "UVMap") == before_shared:
+        raise AssertionError("shared mesh UV change not visible on other object")
+    create_primitive_object("ScaleNoUV", "cube", (2.0, 2.0, 2.0))
+    assert_error(
+        call("scale_uvs", {"object_name": "ScaleNoUV", "scale": [1.0, 1.0]}),
+        "MissingUV",
+        "scale no uv",
+    )
+    create_empty_mesh_object("ScaleEmpty")
+    assert_error(
+        call("scale_uvs", {"object_name": "ScaleEmpty", "scale": [1.0, 1.0]}),
+        "EmptyMesh",
+        "scale empty",
+    )
+    assert_ok(call("create_light", {"name": "ScaleLamp", "light_type": "POINT"}), "scale lamp")
+    assert_error(
+        call("scale_uvs", {"object_name": "ScaleLamp", "scale": [1.0, 1.0]}),
+        "InvalidObjectType",
+        "scale nonmesh",
+    )
+    assert_error(
+        call("scale_uvs", {"object_name": "ScaleShared", "scale": [0.0, 1.0]}),
+        "InvalidParams",
+        "scale zero",
+    )
+
+
+def case_uv_select_uv_island() -> None:
+    """select_uv_island uses requested/active layer, extend, clear errors and restores mode."""
+    fresh_scene()
+    obj = make_uv_object("SelectObj", active="UV2")
+    res = assert_ok(
+        call("select_uv_island", {"object_name": "SelectObj", "face_index": 0}),
+        "select active uv face",
+    )
+    if res.get("uv_map") != "UV2" or res.get("selected_faces") != [0]:
+        raise AssertionError(f"select active island mismatch: {res}")
+    if obj.data.uv_layers.active.name != "UV2" or bpy.context.object.mode != "OBJECT":
+        raise AssertionError("select_uv_island changed active layer/mode")
+    res = assert_ok(
+        call(
+            "select_uv_island",
+            {"object_name": "SelectObj", "face_index": 1, "extend": True},
+        ),
+        "extend uv island",
+    )
+    if sorted(res.get("selected_faces", [])) != [0, 1]:
+        raise AssertionError(f"extend selection mismatch: {res}")
+    res = assert_ok(
+        call(
+            "select_uv_island",
+            {"object_name": "SelectObj", "uv_map": "UVMap", "face_index": 2},
+        ),
+        "select requested uv island",
+    )
+    if res.get("uv_map") != "UVMap" or res.get("selected_faces") != [2]:
+        raise AssertionError(f"select requested island mismatch: {res}")
+    if obj.data.uv_layers.active.name != "UVMap":
+        raise AssertionError("select_uv_island uv_map did not activate requested layer")
+    assert_error(
+        call(
+            "select_uv_island",
+            {"object_name": "SelectObj", "face_index": 0, "island_index": 0},
+        ),
+        "InvalidParams",
+        "select both indices",
+    )
+    assert_error(
+        call("select_uv_island", {"object_name": "SelectObj", "island_index": 99}),
+        "InvalidParams",
+        "select island range",
+    )
+    assert_error(
+        call("select_uv_island", {"object_name": "SelectObj", "uv_map": "Nope", "face_index": 0}),
+        "UVMapNotFound",
+        "select missing uv map",
+    )
+    create_empty_mesh_object("SelectEmpty")
+    assert_error(
+        call("select_uv_island", {"object_name": "SelectEmpty", "face_index": 0}),
+        "EmptyMesh",
+        "select empty",
+    )
+    no_uv = create_primitive_object("SelectNoUV", "cube", (2.0, 2.0, 2.0))
+    assert_error(
+        call("select_uv_island", {"object_name": "SelectNoUV", "face_index": 0}),
+        "UVMapNotFound",
+        "select no uv",
+    )
+    assert_ok(call("create_light", {"name": "SelectLamp", "light_type": "POINT"}), "select lamp")
+    assert_error(
+        call("select_uv_island", {"object_name": "SelectLamp", "face_index": 0}),
+        "InvalidObjectType",
+        "select nonmesh",
+    )
+    if no_uv.data.uv_layers:
+        raise AssertionError("select no uv created layer")
+
+
+def case_uv_export_uv_layout() -> None:
+    """export_uv_layout honors uv_map, SVG/EPS, PNG background fallback and errors."""
+    fresh_scene()
+    obj = make_uv_object("ExportObj", active="UV2")
+    svg_main = TEMP_DIR / "export_uv_map.svg"
+    svg_active = TEMP_DIR / "export_uv_active.svg"
+    res_map = assert_ok(
+        call(
+            "export_uv_layout",
+            {
+                "object_name": "ExportObj",
+                "output_path": str(svg_main),
+                "size": [128, 128],
+                "opacity": 0.2,
+                "mode": "SVG",
+                "uv_map": "UVMap",
+            },
+        ),
+        "export uv map layer",
+    )
+    if not svg_main.exists() or svg_main.stat().st_size == 0:
+        raise AssertionError("SVG uv layout not written")
+    if res_map.get("uv_map") != "UVMap" or res_map.get("mode") != "SVG":
+        raise AssertionError(f"export uv_map response mismatch: {res_map}")
+    if obj.data.uv_layers.active.name != "UV2":
+        raise AssertionError("export_uv_layout changed active UV layer")
+    assert_ok(
+        call(
+            "export_uv_layout",
+            {
+                "object_name": "ExportObj",
+                "output_path": str(svg_active),
+                "size": [128, 128],
+                "opacity": 0.2,
+                "mode": "SVG",
+                "uv_map": "UV2",
+            },
+        ),
+        "export uv active layer",
+    )
+    if svg_main.read_bytes() == svg_active.read_bytes():
+        raise AssertionError("export_uv_layout ignored uv_map (same SVG for different layers)")
+    eps_path = TEMP_DIR / "export_uv_layout.eps"
+    assert_ok(
+        call(
+            "export_uv_layout",
+            {
+                "object_name": "ExportObj",
+                "output_path": str(eps_path),
+                "size": [128, 128],
+                "mode": "EPS",
+                "uv_map": "UVMap",
+            },
+        ),
+        "export uv eps",
+    )
+    if not eps_path.exists() or eps_path.stat().st_size == 0:
+        raise AssertionError("EPS uv layout not written")
+    png_path = TEMP_DIR / "export_uv_layout.png"
+    png_error = assert_error(
+        call(
+            "export_uv_layout",
+            {
+                "object_name": "ExportObj",
+                "output_path": str(png_path),
+                "size": [128, 128],
+                "mode": "PNG",
+            },
+        ),
+        "UVExportFailed",
+        "export uv png background",
+    )
+    png_message = str(png_error.get("message", "")).lower()
+    if "png" not in png_message or "svg" not in png_message:
+        raise AssertionError(f"PNG error does not suggest SVG: {png_message}")
+    if not any(term in png_message for term in ("background", "gpu")):
+        raise AssertionError(f"PNG error missing background/GPU cause: {png_message}")
+    if png_path.exists() and png_path.stat().st_size != 0:
+        raise AssertionError("failed PNG export left non-empty file")
+    assert_error(
+        call(
+            "export_uv_layout",
+            {
+                "object_name": "ExportObj",
+                "output_path": str(TEMP_DIR / "bad.xyz"),
+                "mode": "PDF",
+            },
+        ),
+        "InvalidParams",
+        "export bad mode",
+    )
+    assert_error(
+        call(
+            "export_uv_layout",
+            {
+                "object_name": "ExportObj",
+                "output_path": str(TEMP_DIR / "missing_map.svg"),
+                "mode": "SVG",
+                "uv_map": "Nope",
+            },
+        ),
+        "UVMapNotFound",
+        "export missing uv map",
+    )
+    if (TEMP_DIR / "missing_map.svg").exists():
+        raise AssertionError("failed export left file")
+    create_primitive_object("ExportNoUV", "cube", (2.0, 2.0, 2.0))
+    assert_error(
+        call(
+            "export_uv_layout",
+            {
+                "object_name": "ExportNoUV",
+                "output_path": str(TEMP_DIR / "no_uv.svg"),
+                "mode": "SVG",
+            },
+        ),
+        "MissingUV",
+        "export no uv",
+    )
+    create_empty_mesh_object("ExportEmpty")
+    assert_error(
+        call(
+            "export_uv_layout",
+            {
+                "object_name": "ExportEmpty",
+                "output_path": str(TEMP_DIR / "empty.svg"),
+                "mode": "SVG",
+            },
+        ),
+        "EmptyMesh",
+        "export empty",
+    )
+    assert_ok(call("create_light", {"name": "ExportLamp", "light_type": "POINT"}), "export lamp")
+    assert_error(
+        call(
+            "export_uv_layout",
+            {
+                "object_name": "ExportLamp",
+                "output_path": str(TEMP_DIR / "lamp.svg"),
+                "mode": "SVG",
+            },
+        ),
+        "InvalidObjectType",
+        "export nonmesh",
+    )
 
 
 CASES: list[tuple[str, Callable[[], None]]] = [
@@ -11145,6 +12776,19 @@ CASES: list[tuple[str, Callable[[], None]]] = [
     ("L6_fix_hex_srgb_linear", case_l6_fix_hex_srgb_linear),
     ("L6_fix_user_node_warnings", case_l6_fix_user_node_warnings),
     ("L6_fix_slot_material_slots", case_l6_fix_slot_material_slots),
+    ("MP_create_pbr_material", case_mp_create_pbr_material),
+    ("MP_create_toon_material", case_mp_create_toon_material),
+    ("MP_create_procedural_material", case_mp_create_procedural_material),
+    ("MP_add_edge_wear", case_mp_add_edge_wear),
+    ("MP_assign_material_by_name", case_mp_assign_material_by_name),
+    ("MP_create_decal", case_mp_create_decal),
+    ("MP_add_outline_modifier", case_mp_add_outline_modifier),
+    ("MP_apply_material_variation", case_mp_apply_material_variation),
+    ("UV_unwrap_uv", case_uv_unwrap_uv),
+    ("UV_pack_uvs", case_uv_pack_uvs),
+    ("UV_scale_uvs", case_uv_scale_uvs),
+    ("UV_select_uv_island", case_uv_select_uv_island),
+    ("UV_export_uv_layout", case_uv_export_uv_layout),
 ]
 
 

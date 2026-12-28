@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import colorsys
 import contextlib
 import ctypes
 import functools
@@ -2050,6 +2051,15 @@ def _tool_node_names(material: Any, key: str) -> set[str]:
     return {str(item) for item in values}
 
 
+def _user_node_warning_messages(node_names: list[str]) -> list[str]:
+    """Build human-readable warnings for user nodes removed by a rebuild."""
+    return [
+        f"User node '{node_name}' was not created by this tool and was removed when "
+        "rebuilding the material."
+        for node_name in node_names
+    ]
+
+
 def _material_user_nodes(material: Any, key: str) -> list[str]:
     """Return existing node names not created by this tool (baseline defaults excluded)."""
     if material is None or material.node_tree is None:
@@ -2734,11 +2744,12 @@ def create_emission_material(params: dict[str, Any]) -> dict[str, Any]:
     strength = _require_number(params.get("strength", 1.0), "strength", minimum=0.0)
     tool_key = "mcp_tool_nodes_create_emission_material"
     existing_material = bpy.data.materials.get(name)
-    warnings = (
+    user_nodes = (
         _material_user_nodes(existing_material, tool_key)
         if existing_material is not None
         else []
     )
+    warnings = _user_node_warning_messages(user_nodes)
     material = existing_material or bpy.data.materials.new(name)
     material.use_nodes = True
     material.diffuse_color = rgba
@@ -2767,6 +2778,7 @@ def create_emission_material(params: dict[str, Any]) -> dict[str, Any]:
         "emission_node": emission.name,
         "principled_node": bsdf.name,
         "warnings": warnings,
+        "removed_user_nodes": user_nodes,
     }
     response.update(_material_usage_fields(material))
     return response
@@ -2789,11 +2801,12 @@ def create_glass_material(params: dict[str, Any]) -> dict[str, Any]:
     )
     tool_key = "mcp_tool_nodes_create_glass_material"
     existing_material = bpy.data.materials.get(name)
-    warnings = (
+    user_nodes = (
         _material_user_nodes(existing_material, tool_key)
         if existing_material is not None
         else []
     )
+    warnings = _user_node_warning_messages(user_nodes)
     material = existing_material or bpy.data.materials.new(name)
     material.use_nodes = True
     material.diffuse_color = rgba
@@ -2827,6 +2840,7 @@ def create_glass_material(params: dict[str, Any]) -> dict[str, Any]:
         "use_nodes": material.use_nodes,
         "nodes": [node.name for node in nodes],
         "warnings": warnings,
+        "removed_user_nodes": user_nodes,
     }
     response.update(_material_usage_fields(material))
     return response
@@ -6376,7 +6390,7 @@ def add_support_loops(params: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def create_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
+def _legacy_create_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
     """Create a PBR material with optional texture nodes."""
     material = bpy.data.materials.new(params["name"])
     material.use_nodes = True
@@ -6435,7 +6449,7 @@ def create_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
     return {"name": material.name, "base_color": list(material.diffuse_color), "use_nodes": material.use_nodes}
 
 
-def create_toon_material(params: dict[str, Any]) -> dict[str, Any]:
+def _legacy_create_toon_material(params: dict[str, Any]) -> dict[str, Any]:
     """Create a toon material using shader-to-RGB style nodes when available."""
     material = bpy.data.materials.new(params["name"])
     material.diffuse_color = _hex_or_rgba(params["base_color"])
@@ -6453,7 +6467,7 @@ def create_toon_material(params: dict[str, Any]) -> dict[str, Any]:
     return {"name": material.name, "style": "toon", "levels": params.get("levels", 3)}
 
 
-def create_procedural_material(params: dict[str, Any]) -> dict[str, Any]:
+def _legacy_create_procedural_material(params: dict[str, Any]) -> dict[str, Any]:
     """Create a procedural noise-based material."""
     base_color = _hex_or_rgba(params["base_color"])
     secondary_raw = params.get("secondary_color")
@@ -6487,7 +6501,7 @@ def create_procedural_material(params: dict[str, Any]) -> dict[str, Any]:
     return {"name": material.name, "pattern": params.get("pattern", "noise")}
 
 
-def add_edge_wear(params: dict[str, Any]) -> dict[str, Any]:
+def _legacy_add_edge_wear(params: dict[str, Any]) -> dict[str, Any]:
     """Store edge-wear settings and add a real edge-wear shader node setup."""
     material = _material(params["material_name"])
     amount = params.get("amount", 0.2)
@@ -6563,7 +6577,7 @@ def add_edge_wear(params: dict[str, Any]) -> dict[str, Any]:
     return {"material_name": material.name, "edge_wear_amount": amount, "edge_wear_color": color_val}
 
 
-def assign_material_by_name(params: dict[str, Any]) -> dict[str, Any]:
+def _legacy_assign_material_by_name(params: dict[str, Any]) -> dict[str, Any]:
     """Assign one material to multiple objects."""
     material = _material(params["material_name"])
     updated = []
@@ -6576,7 +6590,7 @@ def assign_material_by_name(params: dict[str, Any]) -> dict[str, Any]:
     return {"material_name": material.name, "objects": updated}
 
 
-def create_decal(params: dict[str, Any]) -> dict[str, Any]:
+def _legacy_create_decal(params: dict[str, Any]) -> dict[str, Any]:
     """Create a simple decal plane or text object."""
     material = bpy.data.materials.new(f"{params['name']}_Material")
     material.diffuse_color = _hex_or_rgba(params.get("color", "#ffffff"))
@@ -6611,7 +6625,7 @@ def create_decal(params: dict[str, Any]) -> dict[str, Any]:
     return _object_summary(obj)
 
 
-def add_outline_modifier(params: dict[str, Any]) -> dict[str, Any]:
+def _legacy_add_outline_modifier(params: dict[str, Any]) -> dict[str, Any]:
     """Add an outline material and solidify modifier."""
     outline_material = bpy.data.materials.get("MCP_Outline_Material") or bpy.data.materials.new("MCP_Outline_Material")
     outline_material.diffuse_color = _hex_or_rgba(params.get("edge_color", "#000000"))
@@ -6627,7 +6641,7 @@ def add_outline_modifier(params: dict[str, Any]) -> dict[str, Any]:
     return {"objects": updated, "material": outline_material.name}
 
 
-def apply_material_variation(params: dict[str, Any]) -> dict[str, Any]:
+def _legacy_apply_material_variation(params: dict[str, Any]) -> dict[str, Any]:
     """Duplicate a source material and assign variations."""
     source = _material(params["source_material"])
     updated = []
@@ -6643,6 +6657,992 @@ def apply_material_variation(params: dict[str, Any]) -> dict[str, Any]:
         obj.data.materials.append(material)
         updated.append({"object": obj.name, "material": material.name})
     return {"objects": updated}
+
+
+def _begin_material_rebuild(
+    name: str, tool_key: str
+) -> tuple[Any, Any, Any, list[str], list[str]]:
+    """Reuse/create a material, clear nodes and collect user-node warnings."""
+    existing = bpy.data.materials.get(name)
+    user_nodes = _material_user_nodes(existing, tool_key) if existing is not None else []
+    warnings = _user_node_warning_messages(user_nodes)
+    material = existing or bpy.data.materials.new(name)
+    material.use_nodes = True
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    nodes.clear()
+    return material, nodes, links, warnings, user_nodes
+
+
+def _material_finish_response(
+    response: dict[str, Any],
+    material: Any,
+    warnings: list[str] | None = None,
+    user_nodes: list[str] | None = None,
+) -> dict[str, Any]:
+    """Attach shared-material usage details and optional rebuild warnings."""
+    response.update(_material_usage_fields(material))
+    if warnings is not None:
+        response["warnings"] = warnings
+        response["removed_user_nodes"] = user_nodes or []
+    return response
+
+
+_PBR_TEXTURE_KEYS = {
+    "base_color",
+    "basecolor",
+    "albedo",
+    "diffuse",
+    "diffuse_map",
+    "color",
+    "normal",
+    "normal_map",
+    "normalmap",
+    "roughness",
+    "roughness_map",
+    "metallic",
+    "metallic_map",
+    "metalness",
+    "emission",
+    "emission_map",
+    "emission_color",
+    "displacement",
+    "displacement_map",
+    "height",
+    "height_map",
+    "alpha",
+    "alpha_map",
+    "opacity",
+    "opacity_map",
+}
+_PBR_TEXTURE_CANONICAL = {
+    "base_color": "base_color",
+    "basecolor": "base_color",
+    "albedo": "base_color",
+    "diffuse": "base_color",
+    "diffuse_map": "base_color",
+    "color": "base_color",
+    "normal": "normal",
+    "normal_map": "normal",
+    "normalmap": "normal",
+    "roughness": "roughness",
+    "roughness_map": "roughness",
+    "metallic": "metallic",
+    "metallic_map": "metallic",
+    "metalness": "metallic",
+    "emission": "emission",
+    "emission_map": "emission",
+    "emission_color": "emission",
+    "displacement": "displacement",
+    "displacement_map": "displacement",
+    "height": "displacement",
+    "height_map": "displacement",
+    "alpha": "alpha",
+    "alpha_map": "alpha",
+    "opacity": "alpha",
+    "opacity_map": "alpha",
+}
+
+
+def _validate_pbr_texture_paths(raw: Any) -> dict[str, str]:
+    """Validate texture_paths keys and existing files before touching the material."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise CommandError("InvalidParams", "texture_paths must be an object/dict.", 400)
+    valid_list = sorted(_PBR_TEXTURE_KEYS)
+    result: dict[str, str] = {}
+    for key, path in raw.items():
+        normalized = str(key).strip().lower().replace(" ", "_").replace("-", "_")
+        if normalized not in _PBR_TEXTURE_KEYS:
+            raise CommandError(
+                "InvalidParams",
+                f"Unknown texture_paths key '{key}'. Valid keys include base_color, diffuse, "
+                f"albedo, normal, normal_map, roughness, metallic, emission, displacement, "
+                f"height, alpha and opacity (plus *_map aliases): {valid_list}.",
+                400,
+            )
+        canonical = _PBR_TEXTURE_CANONICAL[normalized]
+        _require_existing_file(path, f"{canonical} texture")
+        result[canonical] = str(path)
+    return result
+
+
+def _pbr_channel_images(
+    loaded_images: dict[str, Any], colorspace_map: dict[str, str]
+) -> dict[str, Any]:
+    """Give channels sharing one image distinct datablocks when colorspaces differ."""
+    groups: dict[int, list[str]] = {}
+    for key, image in loaded_images.items():
+        groups.setdefault(image.as_pointer(), []).append(key)
+    channel_images: dict[str, Any] = {}
+    for keys in groups.values():
+        base_image = loaded_images[keys[0]]
+        distinct = {colorspace_map[key] for key in keys}
+        if len(distinct) == 1:
+            only = next(iter(distinct))
+            base_image.colorspace_settings.name = only
+            for key in keys:
+                channel_images[key] = base_image
+            continue
+        preferred = "sRGB" if "sRGB" in distinct else sorted(distinct)[0]
+        base_image.colorspace_settings.name = preferred
+        candidates = {preferred: base_image}
+        for colorspace in sorted(distinct - {preferred}):
+            suffix = colorspace.replace(" ", "_").replace("-", "_")
+            copy_name = f"{base_image.name}__{suffix}"
+            copy = bpy.data.images.get(copy_name)
+            if copy is None:
+                copy = base_image.copy()
+                copy.name = copy_name
+            copy.colorspace_settings.name = colorspace
+            candidates[colorspace] = copy
+        for key in keys:
+            channel_images[key] = candidates[colorspace_map[key]]
+    return channel_images
+
+
+def _material_image_texture(
+    nodes: Any,
+    links: Any,
+    node_name: str,
+    image: Any,
+    colorspace: str,
+) -> Any:
+    """Create a deterministic image texture node with validated colorspace."""
+    texture = nodes.new("ShaderNodeTexImage")
+    texture.name = node_name
+    texture.image = image
+    texture.image.colorspace_settings.name = colorspace
+    return texture
+
+
+def _write_principled_value(bsdf: Any, socket_name: str, value: Any) -> None:
+    """Set a Principled input only when present in this Blender version."""
+    if socket_name in bsdf.inputs:
+        bsdf.inputs[socket_name].default_value = value
+
+
+def create_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
+    """Create/update an idempotent PBR material with validated channel maps."""
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    base_rgba, has_alpha = _parse_color(params.get("base_color", "#ffffff"))
+    alpha = (
+        _require_number(params["alpha"], "alpha", minimum=0.0, maximum=1.0)
+        if "alpha" in params and params["alpha"] is not None
+        else (base_rgba[3] if has_alpha else 1.0)
+    )
+    metallic = _require_number(params.get("metallic", 0.0), "metallic", minimum=0.0, maximum=1.0)
+    roughness = _require_number(params.get("roughness", 0.5), "roughness", minimum=0.0, maximum=1.0)
+    specular = _require_number(params.get("specular", 0.5), "specular", minimum=0.0, maximum=1.0)
+    normal_strength = _require_number(
+        params.get("normal_strength", 1.0), "normal_strength", minimum=0.0
+    )
+    paths = _validate_pbr_texture_paths(params.get("texture_paths", {}))
+    loaded_images: dict[str, Any] = {}
+    for key, path in paths.items():
+        loaded_images[key] = _load_image_checked(path, f"{key} texture")
+    rgba = (base_rgba[0], base_rgba[1], base_rgba[2], alpha)
+    tool_key = "mcp_tool_nodes_create_pbr_material"
+    material, nodes, links, warnings, user_nodes = _begin_material_rebuild(name, tool_key)
+    material.diffuse_color = rgba
+    output = nodes.new("ShaderNodeOutputMaterial")
+    output.name = "Material Output"
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.name = "Principled BSDF"
+    links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    _write_principled_value(bsdf, "Base Color", rgba)
+    _write_principled_value(bsdf, "Metallic", metallic)
+    _write_principled_value(bsdf, "Roughness", roughness)
+    _write_principled_value(bsdf, "Alpha", alpha)
+    _write_principled_value(bsdf, "Specular IOR Level", specular)
+    _write_principled_value(bsdf, "Specular", specular)
+    created_nodes: dict[str, str] = {}
+    colorspace_map = {
+        "base_color": "sRGB",
+        "normal": "Non-Color",
+        "roughness": "Non-Color",
+        "metallic": "Non-Color",
+        "emission": "sRGB",
+        "displacement": "Non-Color",
+        "alpha": "Non-Color",
+    }
+    channel_images = _pbr_channel_images(loaded_images, colorspace_map)
+    for key in (
+        "base_color",
+        "roughness",
+        "metallic",
+        "emission",
+        "displacement",
+        "alpha",
+        "normal",
+    ):
+        if key not in loaded_images:
+            continue
+        texture = _material_image_texture(
+            nodes,
+            links,
+            f"{key.replace('_', ' ').title()} Texture",
+            channel_images[key],
+            colorspace_map[key],
+        )
+        created_nodes[key] = texture.name
+        if key == "normal":
+            normal_node = nodes.new("ShaderNodeNormalMap")
+            normal_node.name = "Normal Map"
+            normal_node.inputs["Strength"].default_value = normal_strength
+            links.new(texture.outputs["Color"], normal_node.inputs["Color"])
+            if "Normal" in bsdf.inputs:
+                links.new(normal_node.outputs["Normal"], bsdf.inputs["Normal"])
+        elif key == "displacement":
+            displacement_node = nodes.new("ShaderNodeDisplacement")
+            displacement_node.name = "Displacement"
+            links.new(texture.outputs["Color"], displacement_node.inputs["Height"])
+            if "Displacement" in output.inputs:
+                links.new(
+                    displacement_node.outputs["Displacement"],
+                    output.inputs["Displacement"],
+                )
+        elif key == "emission":
+            _write_principled_value(bsdf, "Emission Strength", 1.0)
+            if "Emission Color" in bsdf.inputs:
+                links.new(texture.outputs["Color"], bsdf.inputs["Emission Color"])
+        elif key == "alpha":
+            if "Alpha" in bsdf.inputs:
+                links.new(texture.outputs["Color"], bsdf.inputs["Alpha"])
+        elif key == "base_color":
+            links.new(texture.outputs["Color"], bsdf.inputs["Base Color"])
+        elif key == "roughness":
+            links.new(texture.outputs["Color"], bsdf.inputs["Roughness"])
+        elif key == "metallic":
+            links.new(texture.outputs["Color"], bsdf.inputs["Metallic"])
+    _store_tool_nodes(material, tool_key)
+    response: dict[str, Any] = {
+        "name": material.name,
+        "material_name": material.name,
+        "base_color": list(rgba),
+        "metallic": metallic,
+        "roughness": roughness,
+        "specular": specular,
+        "alpha": alpha,
+        "normal_strength": normal_strength,
+        "texture_paths": paths,
+        "texture_nodes": created_nodes,
+        "nodes": [node.name for node in nodes],
+        "node_count": len(nodes),
+    }
+    return _material_finish_response(response, material, warnings, user_nodes)
+
+
+def create_toon_material(params: dict[str, Any]) -> dict[str, Any]:
+    """Create/update a toon material with a real stepped ColorRamp."""
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    base_rgba, _ = _parse_color(params["base_color"])
+    shadow_raw = params.get("shadow_color")
+    if shadow_raw is None:
+        shadow_rgba = (
+            base_rgba[0] * 0.25,
+            base_rgba[1] * 0.25,
+            base_rgba[2] * 0.25,
+            1.0,
+        )
+    else:
+        shadow_rgba, _ = _parse_color(shadow_raw)
+    levels = _require_integer(params.get("levels", 3), "levels", minimum=2)
+    if levels > 8:
+        raise CommandError("InvalidParams", "levels must be between 2 and 8.", 400)
+    roughness = _require_number(
+        params.get("roughness", 0.55), "roughness", minimum=0.0, maximum=1.0
+    )
+    tool_key = "mcp_tool_nodes_create_toon_material"
+    material, nodes, links, warnings, user_nodes = _begin_material_rebuild(name, tool_key)
+    material.diffuse_color = base_rgba
+    output = nodes.new("ShaderNodeOutputMaterial")
+    output.name = "Material Output"
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.name = "Principled BSDF"
+    diffuse = nodes.new("ShaderNodeBsdfDiffuse")
+    diffuse.name = "Toon Diffuse"
+    shader_to_rgb = nodes.new("ShaderNodeShaderToRGB")
+    shader_to_rgb.name = "Toon ShaderToRGB"
+    ramp_node = nodes.new("ShaderNodeValToRGB")
+    ramp_node.name = "Toon Ramp"
+    links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    links.new(diffuse.outputs["BSDF"], shader_to_rgb.inputs["Shader"])
+    links.new(shader_to_rgb.outputs["Color"], ramp_node.inputs["Fac"])
+    links.new(ramp_node.outputs["Color"], bsdf.inputs["Base Color"])
+    _write_principled_value(bsdf, "Roughness", roughness)
+    ramp = ramp_node.color_ramp
+    ramp.interpolation = "CONSTANT"
+    while len(ramp.elements) > 2:
+        ramp.elements.remove(ramp.elements[-1])
+    positions = [index / (levels - 1) for index in range(levels)]
+    while len(ramp.elements) < levels:
+        ramp.elements.new(positions[len(ramp.elements)])
+    for index, element in enumerate(ramp.elements):
+        t = index / (levels - 1)
+        element.position = positions[index]
+        element.color = (
+            shadow_rgba[0] + (base_rgba[0] - shadow_rgba[0]) * t,
+            shadow_rgba[1] + (base_rgba[1] - shadow_rgba[1]) * t,
+            shadow_rgba[2] + (base_rgba[2] - shadow_rgba[2]) * t,
+            1.0,
+        )
+    material["mcp:material_style"] = "toon"
+    material["mcp:toon_levels"] = levels
+    material["mcp:shadow_color"] = json.dumps(list(shadow_rgba))
+    _store_tool_nodes(material, tool_key)
+    response: dict[str, Any] = {
+        "name": material.name,
+        "material_name": material.name,
+        "style": "toon",
+        "base_color": list(base_rgba),
+        "shadow_color": list(shadow_rgba),
+        "levels": levels,
+        "ramp_steps": len(ramp.elements),
+        "roughness": roughness,
+        "nodes": [node.name for node in nodes],
+        "node_count": len(nodes),
+    }
+    return _material_finish_response(response, material, warnings, user_nodes)
+
+
+def create_procedural_material(params: dict[str, Any]) -> dict[str, Any]:
+    """Create/update a procedural material; each pattern builds a distinct tree."""
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    base_rgba, _ = _parse_color(params["base_color"])
+    secondary_raw = params.get("secondary_color")
+    if secondary_raw is None:
+        secondary_rgba = (
+            base_rgba[0] * 0.25,
+            base_rgba[1] * 0.25,
+            base_rgba[2] * 0.25,
+            1.0,
+        )
+    else:
+        secondary_rgba, _ = _parse_color(secondary_raw)
+    pattern = params.get("pattern", "noise")
+    valid_patterns = ("noise", "marble", "brushed_metal", "concrete", "plastic")
+    if not isinstance(pattern, str) or pattern not in valid_patterns:
+        raise CommandError(
+            "InvalidParams",
+            f"pattern must be one of {list(valid_patterns)}; got {pattern!r}.",
+            400,
+        )
+    scale = _require_number(params.get("scale", 18.0), "scale", positive=True)
+    strength = _require_number(params.get("strength", 0.25), "strength", minimum=0.0)
+    tool_key = "mcp_tool_nodes_create_procedural_material"
+    material, nodes, links, warnings, user_nodes = _begin_material_rebuild(name, tool_key)
+    material.diffuse_color = base_rgba
+    output = nodes.new("ShaderNodeOutputMaterial")
+    output.name = "Material Output"
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.name = "Principled BSDF"
+    links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    _write_principled_value(bsdf, "Base Color", base_rgba)
+    _write_principled_value(bsdf, "Roughness", 0.65)
+    tex_coord = nodes.new("ShaderNodeTexCoord")
+    tex_coord.name = "Proc Coord"
+    mapping = nodes.new("ShaderNodeMapping")
+    mapping.name = "Proc Mapping"
+    links.new(tex_coord.outputs["Object"], mapping.inputs["Vector"])
+    if pattern == "brushed_metal":
+        mapping.inputs["Scale"].default_value = (scale * 0.05, scale * 4.0, scale * 0.05)
+        texture = nodes.new("ShaderNodeTexNoise")
+        texture.name = "Proc Brushed Noise"
+        _write_principled_value(bsdf, "Metallic", 0.85)
+        _write_principled_value(bsdf, "Roughness", 0.3)
+    elif pattern == "marble":
+        mapping.inputs["Scale"].default_value = (scale, scale, scale)
+        texture = nodes.new("ShaderNodeTexWave")
+        texture.name = "Proc Marble Wave"
+        texture.wave_type = "BANDS"
+        texture.bands_direction = "DIAGONAL"
+        if "Distortion" in texture.inputs:
+            texture.inputs["Distortion"].default_value = 4.0
+        _write_principled_value(bsdf, "Roughness", 0.35)
+    elif pattern == "concrete":
+        mapping.inputs["Scale"].default_value = (scale, scale, scale)
+        texture = nodes.new("ShaderNodeTexVoronoi")
+        texture.name = "Proc Concrete Voronoi"
+        texture.feature = "F1"
+        _write_principled_value(bsdf, "Roughness", 0.85)
+    elif pattern == "plastic":
+        mapping.inputs["Scale"].default_value = (scale, scale, scale)
+        texture = nodes.new("ShaderNodeLayerWeight")
+        texture.name = "Proc Plastic Fresnel"
+        if "Blend" in texture.inputs:
+            texture.inputs["Blend"].default_value = 0.35
+        _write_principled_value(bsdf, "Roughness", 0.2)
+    else:
+        mapping.inputs["Scale"].default_value = (scale, scale, scale)
+        texture = nodes.new("ShaderNodeTexNoise")
+        texture.name = "Proc Noise"
+        if "Detail" in texture.inputs:
+            texture.inputs["Detail"].default_value = 8.0
+        _write_principled_value(bsdf, "Roughness", 0.65)
+    if "Vector" in texture.inputs:
+        links.new(mapping.outputs["Vector"], texture.inputs["Vector"])
+    if pattern == "plastic":
+        height_socket = texture.outputs["Facing"]
+    elif "Fac" in texture.outputs:
+        height_socket = texture.outputs["Fac"]
+    else:
+        height_socket = texture.outputs["Color"]
+    ramp_node = nodes.new("ShaderNodeValToRGB")
+    ramp_node.name = "Proc ColorRamp"
+    ramp = ramp_node.color_ramp
+    ramp.elements[0].position = 0.25
+    ramp.elements[0].color = secondary_rgba
+    ramp.elements[1].position = 0.75
+    ramp.elements[1].color = base_rgba
+    links.new(height_socket, ramp_node.inputs["Fac"])
+    links.new(ramp_node.outputs["Color"], bsdf.inputs["Base Color"])
+    bump = nodes.new("ShaderNodeBump")
+    bump.name = "Proc Bump"
+    bump.inputs["Strength"].default_value = strength
+    links.new(height_socket, bump.inputs["Height"])
+    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    material["mcp:procedural_pattern"] = pattern
+    material["mcp:procedural_strength"] = strength
+    _store_tool_nodes(material, tool_key)
+    response: dict[str, Any] = {
+        "name": material.name,
+        "material_name": material.name,
+        "pattern": pattern,
+        "scale": scale,
+        "strength": strength,
+        "base_color": list(base_rgba),
+        "secondary_color": list(secondary_rgba),
+        "nodes": [node.name for node in nodes],
+        "node_count": len(nodes),
+    }
+    return _material_finish_response(response, material, warnings, user_nodes)
+
+
+def add_edge_wear(params: dict[str, Any]) -> dict[str, Any]:
+    """Add/replace edge-wear nodes without chaining or touching user nodes."""
+    material = _material(params["material_name"])
+    amount = _require_number(params.get("amount", 0.2), "amount", minimum=0.0, maximum=1.0)
+    color_val = params.get("color", "#d8d0b8")
+    wear_rgba, _ = _parse_color(color_val)
+    bsdf = _principled_node(material)
+    if bsdf is None:
+        raise CommandError(
+            "ShaderNodeError",
+            f"Principled BSDF node not found in material '{material.name}'; "
+            "add_edge_wear requires a Principled BSDF material.",
+            400,
+        )
+    material.use_nodes = True
+    nt = material.node_tree
+    nodes = nt.nodes
+    links = nt.links
+    base_color_input = bsdf.inputs.get("Base Color")
+    if base_color_input is None:
+        raise CommandError(
+            "ShaderNodeError",
+            f"Principled BSDF in '{material.name}' has no Base Color input.",
+            400,
+        )
+    old_mix = nodes.get("MCP_Mix")
+    source_socket = None
+    source_color = tuple(base_color_input.default_value)
+    if old_mix is not None and any(
+        link.from_node == old_mix and link.to_socket == base_color_input
+        for link in links
+    ):
+        source_color = tuple(old_mix.inputs[6].default_value)
+        source_link = next(
+            (
+                link
+                for link in links
+                if link.to_node == old_mix and link.to_socket == old_mix.inputs[6]
+            ),
+            None,
+        )
+        if source_link is not None:
+            source_socket = source_link.from_socket
+    else:
+        existing_link = next(
+            (link for link in links if link.to_socket == base_color_input),
+            None,
+        )
+        if existing_link is not None:
+            source_socket = existing_link.from_socket
+    for node in list(nodes):
+        if node.name in {"MCP_Geometry", "MCP_ColorRamp", "MCP_Mix"}:
+            nodes.remove(node)
+    for link in list(links):
+        if link.to_socket == base_color_input:
+            links.remove(link)
+    geom = nodes.new("ShaderNodeNewGeometry")
+    geom.name = "MCP_Geometry"
+    geom.label = "Edge Wear Geometry"
+    geom.location = (-600, 300)
+    ramp = nodes.new("ShaderNodeValToRGB")
+    ramp.name = "MCP_ColorRamp"
+    ramp.label = "Edge Wear Contrast"
+    ramp.location = (-400, 300)
+    ramp.color_ramp.elements[0].position = 0.5
+    ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    ramp.color_ramp.elements[1].position = max(0.501, min(0.9, 0.5 + (1.0 - amount) * 0.1))
+    ramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
+    mix = nodes.new("ShaderNodeMix")
+    mix.name = "MCP_Mix"
+    mix.label = "Edge Wear Mix"
+    mix.data_type = "RGBA"
+    mix.location = (-150, 300)
+    if source_socket is not None:
+        links.new(source_socket, mix.inputs[6])
+    else:
+        mix.inputs[6].default_value = source_color
+    mix.inputs[7].default_value = wear_rgba
+    links.new(geom.outputs["Pointiness"], ramp.inputs["Fac"])
+    links.new(ramp.outputs["Color"], mix.inputs[0])
+    links.new(mix.outputs[2], base_color_input)
+    material["mcp:edge_wear_amount"] = amount
+    material["mcp:edge_wear_color"] = json.dumps(list(wear_rgba))
+    response: dict[str, Any] = {
+        "material_name": material.name,
+        "edge_wear_amount": amount,
+        "edge_wear_color": color_val,
+        "edge_wear_rgba": list(wear_rgba),
+        "nodes": [geom.name, ramp.name, mix.name],
+    }
+    response.update(_material_usage_fields(material))
+    return response
+
+
+def _validate_material_assignment_objects(objects_raw: Any) -> list[Any]:
+    """Resolve and validate a non-empty list of material-bearing objects."""
+    if not isinstance(objects_raw, list | tuple) or not objects_raw:
+        raise CommandError(
+            "InvalidParams", "objects must be a non-empty list of object names.", 400
+        )
+    objects: list[Any] = []
+    seen: set[str] = set()
+    for name in objects_raw:
+        if not isinstance(name, str) or not name.strip():
+            raise CommandError("InvalidParams", "objects must contain non-empty strings.", 400)
+        if name in seen:
+            continue
+        seen.add(name)
+        obj = _object(name)
+        data = getattr(obj, "data", None)
+        if data is None or not hasattr(data, "materials"):
+            raise CommandError(
+                "InvalidObjectType",
+                f"Object '{obj.name}' ({obj.type}) does not support materials.",
+                400,
+            )
+        objects.append(obj)
+    return objects
+
+
+def _shared_data_names(obj: Any) -> list[str]:
+    """Return object names (including obj) sharing the same mesh data-block."""
+    data = getattr(obj, "data", None)
+    if data is None or obj.type != "MESH":
+        return [obj.name]
+    return sorted(
+        {
+            obj.name,
+            *(
+                other.name
+                for other in bpy.data.objects
+                if other is not obj
+                and other.type == obj.type
+                and getattr(other, "data", None) is data
+            ),
+        }
+    )
+
+
+def assign_material_by_name(params: dict[str, Any]) -> dict[str, Any]:
+    """Assign one material to multiple objects atomically and report shared meshes."""
+    material = _material(params["material_name"])
+    objects = _validate_material_assignment_objects(params.get("objects"))
+    entries = []
+    all_affected: set[str] = set()
+    for obj in objects:
+        data = obj.data
+        affected = _shared_data_names(obj)
+        all_affected.update(affected)
+        data.materials.clear()
+        data.materials.append(material)
+        if obj.type == "MESH":
+            for polygon in obj.data.polygons:
+                polygon.material_index = 0
+        entries.append(
+            {
+                "name": obj.name,
+                "material_index": 0,
+                "slots": [{"index": 0, "material": material.name}],
+                "assigned_face_count": len(obj.data.polygons)
+                if obj.type == "MESH"
+                else 0,
+                "shared_mesh": len(affected) > 1,
+                "affected_objects": affected,
+            }
+        )
+    response: dict[str, Any] = {
+        "material_name": material.name,
+        "objects": entries,
+        "shared_mesh": any(entry["shared_mesh"] for entry in entries),
+        "affected_objects": sorted(all_affected),
+    }
+    if response["shared_mesh"]:
+        response["warning"] = (
+            f"Assigning material '{material.name}' affects shared mesh data on "
+            f"{', '.join(sorted(all_affected))}."
+        )
+    return response
+
+
+def create_decal(params: dict[str, Any]) -> dict[str, Any]:
+    """Create/update an idempotent image, text or plain decal with world orientation."""
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    target_name = params.get("target_object")
+    target_obj = None
+    if target_name is not None:
+        if not isinstance(target_name, str) or not target_name.strip():
+            raise CommandError("InvalidParams", "target_object must be non-empty.", 400)
+        target_obj = _object(target_name)
+    image_path = params.get("image_path")
+    if image_path is not None and (not isinstance(image_path, str) or not image_path.strip()):
+        raise CommandError("InvalidParams", "image_path must be non-empty when provided.", 400)
+    text = params.get("text")
+    if text is not None and not isinstance(text, str):
+        raise CommandError("InvalidParams", "text must be a string when provided.", 400)
+    location = _parse_vector3(params.get("location", (0.0, 0.0, 0.0)), "location")
+    size_raw = params.get("size", (1.0, 0.35))
+    if not isinstance(size_raw, list | tuple) or len(size_raw) != 2:
+        raise CommandError("InvalidParams", "size must contain two dimensions (X/Y).", 400)
+    size_values = []
+    for component in size_raw:
+        if isinstance(component, bool) or not isinstance(component, int | float):
+            raise CommandError("InvalidParams", "size dimensions must be numbers.", 400)
+        number = float(component)
+        if not math.isfinite(number) or number <= 0:
+            raise CommandError(
+                "InvalidParams", "size dimensions must be positive finite numbers.", 400
+            )
+        size_values.append(number)
+    rgba, _ = _parse_color(params.get("color", "#ffffff"))
+    loaded_image = _load_image_checked(image_path, "Decal image") if image_path else None
+    material_name = f"{name}_Material"
+    tool_key = "mcp_tool_nodes_create_decal"
+    existing_material = bpy.data.materials.get(material_name)
+    user_nodes = _material_user_nodes(existing_material, tool_key) if existing_material else []
+    warnings = _user_node_warning_messages(user_nodes)
+    material = existing_material or bpy.data.materials.new(material_name)
+    material.use_nodes = True
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    nodes.clear()
+    material.diffuse_color = rgba
+    output = nodes.new("ShaderNodeOutputMaterial")
+    output.name = "Material Output"
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.name = "Principled BSDF"
+    links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    _write_principled_value(bsdf, "Base Color", rgba)
+    if loaded_image is not None:
+        texture = _material_image_texture(nodes, links, "Decal Texture", loaded_image, "sRGB")
+        links.new(texture.outputs["Color"], bsdf.inputs["Base Color"])
+    _store_tool_nodes(material, tool_key)
+    old_obj = bpy.data.objects.get(name)
+    reusable = (
+        old_obj
+        if old_obj is not None
+        and old_obj.get("mcp:role") == "decal"
+        and (
+            (text is not None and old_obj.type == "FONT")
+            or (text is None and old_obj.type == "MESH")
+        )
+        else None
+    )
+    if old_obj is not None and reusable is None and old_obj.get("mcp:role") == "decal":
+        old_data = old_obj.data
+        bpy.data.objects.remove(old_obj, do_unlink=True)
+        if old_data is not None and old_data.users == 0:
+            if isinstance(old_data, bpy.types.Mesh):
+                bpy.data.meshes.remove(old_data)
+            elif isinstance(old_data, bpy.types.Curve):
+                bpy.data.curves.remove(old_data)
+    if text is not None:
+        if reusable is not None:
+            obj = reusable
+            curve = obj.data
+            curve.body = text
+            curve.materials.clear()
+            curve.materials.append(material)
+            obj.location = location
+            obj.rotation_euler = (0.0, 0.0, 0.0)
+            obj.scale = (size_values[0], size_values[1], 1.0)
+        else:
+            curve = bpy.data.curves.new(name, "FONT")
+            curve.body = text
+            curve.align_x = "CENTER"
+            curve.align_y = "CENTER"
+            curve.materials.append(material)
+            obj = bpy.data.objects.new(name, curve)
+            (bpy.context.collection or bpy.context.scene.collection).objects.link(obj)
+            obj.location = location
+            obj.scale = (size_values[0], size_values[1], 1.0)
+    else:
+        mesh = bpy.data.meshes.new(f"{name}Mesh")
+        half_x = size_values[0] / 2.0
+        half_y = size_values[1] / 2.0
+        mesh.from_pydata(
+            [
+                (-half_x, -half_y, 0.0),
+                (half_x, -half_y, 0.0),
+                (half_x, half_y, 0.0),
+                (-half_x, half_y, 0.0),
+            ],
+            [],
+            [(0, 1, 2, 3)],
+        )
+        mesh.materials.append(material)
+        mesh.update()
+        if reusable is not None:
+            obj = reusable
+            old_data = obj.data
+            obj.data = mesh
+            if (
+                old_data is not None
+                and old_data.users == 0
+                and isinstance(old_data, bpy.types.Mesh)
+            ):
+                bpy.data.meshes.remove(old_data)
+            obj.rotation_euler = (0.0, 0.0, 0.0)
+            obj.scale = (1.0, 1.0, 1.0)
+            obj.location = location
+        else:
+            obj = bpy.data.objects.new(name, mesh)
+            (bpy.context.collection or bpy.context.scene.collection).objects.link(obj)
+            obj.location = location
+    if target_obj is not None:
+        _parent_keep_world_transform(obj, target_obj)
+    obj["mcp:role"] = "decal"
+    bpy.context.view_layer.update()
+    response: dict[str, Any] = {
+        **_object_summary(obj),
+        "object_name": obj.name,
+        "role": "decal",
+        "bounds": _bounds_for(obj),
+        "material_name": material.name,
+        "size": size_values,
+        "image_path": image_path,
+        "has_text": text is not None,
+        "text": text,
+        "node_count": len(nodes),
+    }
+    response.update(_material_usage_fields(material))
+    response["warnings"] = warnings
+    response["removed_user_nodes"] = user_nodes
+    return response
+
+
+def _outline_material_for_color(rgba: tuple[float, float, float, float]) -> Any:
+    """Reuse/create an outline material dedicated to one linear RGBA color."""
+    wanted = json.dumps(list(rgba))
+    existing_names = [
+        material.name
+        for material in bpy.data.materials
+        if material.name == "MCP_Outline_Material"
+        or material.name.startswith("MCP_Outline_Material.")
+    ]
+    for material_name in existing_names:
+        material = bpy.data.materials.get(material_name)
+        if material is None:
+            continue
+        if material.get("mcp:outline_color") == wanted and all(
+            abs(actual - expected) < 1e-4
+            for actual, expected in zip(material.diffuse_color, rgba, strict=False)
+        ):
+            return material
+    base_name = "MCP_Outline_Material"
+    name = base_name
+    suffix = 1
+    while bpy.data.materials.get(name) is not None:
+        name = f"{base_name}.{suffix:03d}"
+        suffix += 1
+    material = bpy.data.materials.new(name)
+    material.use_nodes = True
+    material.diffuse_color = rgba
+    bsdf = _principled_node(material)
+    if bsdf is not None:
+        _write_principled_value(bsdf, "Base Color", rgba)
+        _write_principled_value(bsdf, "Roughness", 1.0)
+        _write_principled_value(bsdf, "Specular IOR Level", 0.0)
+    if hasattr(material, "use_backface_culling"):
+        material.use_backface_culling = True
+    material["mcp:outline_color"] = wanted
+    return material
+
+
+def add_outline_modifier(params: dict[str, Any]) -> dict[str, Any]:
+    """Add/replace an inverted-hull Solidify outline without touching the main material."""
+    objects = _validate_material_assignment_objects(params.get("objects"))
+    thickness = _require_number(params.get("thickness", 0.025), "thickness", positive=True)
+    rgba, _ = _parse_color(params.get("edge_color", "#000000"))
+    outline_material = _outline_material_for_color(rgba)
+    updated = []
+    all_affected: set[str] = set()
+    shared_mesh = False
+    for obj in objects:
+        data = obj.data
+        affected = _shared_data_names(obj)
+        all_affected.update(affected)
+        if len(affected) > 1:
+            shared_mesh = True
+        existing_slot = next(
+            (
+                index
+                for index, slot in enumerate(data.materials)
+                if slot == outline_material
+            ),
+            None,
+        )
+        if existing_slot is None:
+            data.materials.append(outline_material)
+            existing_slot = len(obj.material_slots) - 1
+        for modifier in list(obj.modifiers):
+            if modifier.name == "MCP_Toon_Outline" or modifier.name.startswith(
+                "MCP_Toon_Outline."
+            ):
+                obj.modifiers.remove(modifier)
+        modifier = obj.modifiers.new("MCP_Toon_Outline", "SOLIDIFY")
+        modifier.thickness = thickness
+        modifier.offset = 1.0
+        modifier.use_flip_normals = True
+        modifier.material_offset = existing_slot
+        if hasattr(modifier, "material_offset_rim"):
+            modifier.material_offset_rim = existing_slot
+        updated.append(
+            {
+                "name": obj.name,
+                "modifier": modifier.name,
+                "material": outline_material.name,
+                "material_index": existing_slot,
+                "thickness": thickness,
+                "shared_mesh": len(affected) > 1,
+                "affected_objects": affected,
+            }
+        )
+    response: dict[str, Any] = {
+        "objects": updated,
+        "material": outline_material.name,
+        "edge_color": list(rgba),
+        "thickness": thickness,
+        "shared_mesh": shared_mesh,
+        "affected_objects": sorted(all_affected),
+    }
+    if shared_mesh:
+        response["warning"] = (
+            f"Outline material slots affect shared mesh data on "
+            f"{', '.join(sorted(all_affected))}; the Solidify modifier is per object."
+        )
+    return response
+
+
+def apply_material_variation(params: dict[str, Any]) -> dict[str, Any]:
+    """Create/reuse deterministic per-object variations without modifying the source."""
+    source = _material(params["source_material"])
+    objects = _validate_material_assignment_objects(params.get("objects"))
+    prefix = params.get("variation_prefix", "Var")
+    if not isinstance(prefix, str) or not prefix.strip():
+        raise CommandError("InvalidParams", "variation_prefix must be non-empty.", 400)
+    hue_shift = _require_number(params.get("hue_shift", 0.0), "hue_shift")
+    roughness_jitter = _require_number(
+        params.get("roughness_jitter", 0.05), "roughness_jitter", minimum=0.0, maximum=1.0
+    )
+    source_bsdf = _principled_node(source)
+    source_roughness = (
+        float(source_bsdf.inputs["Roughness"].default_value)
+        if source_bsdf is not None and "Roughness" in source_bsdf.inputs
+        else 0.5
+    )
+    offsets = (0.6, -0.6, 1.0, -1.0)
+    entries = []
+    all_affected: set[str] = set()
+    shared_mesh = False
+    warnings: list[str] = []
+    if source_bsdf is None:
+        warnings.append(
+            f"Source material '{source.name}' has no Principled BSDF; roughness_jitter "
+            "could not be applied to shader roughness."
+        )
+    for index, obj in enumerate(objects, 1):
+        material_name = f"{prefix}_{index:03d}_{source.name}"
+        existing = bpy.data.materials.get(material_name)
+        if existing is None or existing == source:
+            material = source.copy()
+            material.name = material_name
+        else:
+            material = existing
+            material.use_nodes = source.use_nodes
+        source_rgb = list(source.diffuse_color[:3])
+        hue, saturation, value = colorsys.rgb_to_hsv(
+            source_rgb[0], source_rgb[1], source_rgb[2]
+        )
+        new_rgb = colorsys.hsv_to_rgb((hue + hue_shift) % 1.0, saturation, value)
+        alpha = source.diffuse_color[3]
+        new_color = (new_rgb[0], new_rgb[1], new_rgb[2], alpha)
+        material.diffuse_color = new_color
+        roughness = max(
+            0.0,
+            min(1.0, source_roughness + roughness_jitter * offsets[(index - 1) % len(offsets)]),
+        )
+        bsdf = _principled_node(material)
+        if bsdf is not None:
+            _write_principled_value(bsdf, "Base Color", new_color)
+            _write_principled_value(bsdf, "Roughness", roughness)
+        material["mcp:variation_source"] = source.name
+        material["mcp:variation_index"] = index
+        affected = _shared_data_names(obj)
+        all_affected.update(affected)
+        if len(affected) > 1:
+            shared_mesh = True
+        obj.data.materials.clear()
+        obj.data.materials.append(material)
+        if obj.type == "MESH":
+            for polygon in obj.data.polygons:
+                polygon.material_index = 0
+        entries.append(
+            {
+                "object": obj.name,
+                "material": material.name,
+                "hue_shift": hue_shift,
+                "roughness": roughness,
+                "shared_mesh": len(affected) > 1,
+                "affected_objects": affected,
+            }
+        )
+    response: dict[str, Any] = {
+        "source_material": source.name,
+        "objects": entries,
+        "shared_mesh": shared_mesh,
+        "affected_objects": sorted(all_affected),
+        "warnings": warnings,
+    }
+    if shared_mesh:
+        response["warning"] = (
+            f"Material variation assignment affects shared mesh data on "
+            f"{', '.join(sorted(all_affected))}."
+        )
+    return response
 
 
 def _quality_objects(params: dict[str, Any]) -> list[bpy.types.Object]:
@@ -6986,7 +7986,7 @@ def set_color_management(params: dict[str, Any]) -> dict[str, Any]:
 
 
 @_restore_mode_after_call
-def unwrap_uv(params: dict[str, Any]) -> dict[str, Any]:
+def _legacy_unwrap_uv(params: dict[str, Any]) -> dict[str, Any]:
     obj = _object(params["object_name"])
     bpy.context.view_layer.objects.active = obj
     bpy.ops.object.mode_set(mode="OBJECT")
@@ -7019,7 +8019,7 @@ def unwrap_uv(params: dict[str, Any]) -> dict[str, Any]:
 
 
 @_restore_mode_after_call
-def pack_uvs(params: dict[str, Any]) -> dict[str, Any]:
+def _legacy_pack_uvs(params: dict[str, Any]) -> dict[str, Any]:
     obj = _object(params["object_name"])
     bpy.context.view_layer.objects.active = obj
     if params.get("uv_map"):
@@ -7041,7 +8041,7 @@ def pack_uvs(params: dict[str, Any]) -> dict[str, Any]:
 
 
 @_restore_mode_after_call
-def scale_uvs(params: dict[str, Any]) -> dict[str, Any]:
+def _legacy_scale_uvs(params: dict[str, Any]) -> dict[str, Any]:
     obj = _object(params["object_name"])
     bpy.context.view_layer.objects.active = obj
     if params.get("uv_map"):
@@ -7061,7 +8061,7 @@ def scale_uvs(params: dict[str, Any]) -> dict[str, Any]:
 
 
 @_restore_mode_after_call
-def select_uv_island(params: dict[str, Any]) -> dict[str, Any]:
+def _legacy_select_uv_island(params: dict[str, Any]) -> dict[str, Any]:
     obj = _object(params["object_name"])
     uv_map_name = params.get("uv_map")
     if uv_map_name:
@@ -7172,7 +8172,7 @@ def select_uv_island(params: dict[str, Any]) -> dict[str, Any]:
 
 
 @_restore_mode_after_call
-def export_uv_layout(params: dict[str, Any]) -> dict[str, Any]:
+def _legacy_export_uv_layout(params: dict[str, Any]) -> dict[str, Any]:
     obj = _object(params["object_name"])
     bpy.context.view_layer.objects.active = obj
     bpy.ops.object.mode_set(mode="EDIT")
@@ -7190,6 +8190,646 @@ def export_uv_layout(params: dict[str, Any]) -> dict[str, Any]:
         if current is not None and current.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
     return {"object_name": obj.name, "filepath": params["output_path"]}
+
+
+def _uv_require_mesh(
+    obj: Any,
+    operation: str,
+    *,
+    require_uv: bool = False,
+    allow_hidden: bool = False,
+) -> None:
+    """Validate a mesh object and optional UV layer requirement."""
+    if obj.type != "MESH":
+        raise CommandError(
+            "InvalidObjectType",
+            f"{operation} requires a MESH object; '{obj.name}' is {obj.type}.",
+            400,
+        )
+    if not allow_hidden:
+        _raise_if_hidden(obj, operation)
+    data = getattr(obj, "data", None)
+    if data is None or len(data.vertices) == 0:
+        raise CommandError(
+            "EmptyMesh",
+            f"Mesh object '{obj.name}' has no geometry for {operation}.",
+            400,
+        )
+    if require_uv and len(data.uv_layers) == 0:
+        raise CommandError(
+            "MissingUV",
+            f"Mesh '{obj.name}' has no UV map; create/unwrap UVs before {operation}.",
+            400,
+        )
+
+
+def _uv_layers_summary(obj: Any) -> list[str]:
+    """Return UV layer names in stack order."""
+    return [layer.name for layer in obj.data.uv_layers]
+
+
+def _uv_active_name(obj: Any) -> str | None:
+    """Return the active UV layer name when present."""
+    active = obj.data.uv_layers.active if obj.data is not None else None
+    return active.name if active is not None else None
+
+
+def _uv_restore_active(obj: Any, previous_name: str | None) -> None:
+    """Restore a previously active UV layer if it still exists."""
+    if previous_name is None:
+        return
+    layer = obj.data.uv_layers.get(previous_name)
+    if layer is not None:
+        obj.data.uv_layers.active = layer
+
+
+def _uv_get_layer(obj: Any, uv_map_name: Any, *, create: bool = False) -> Any:
+    """Resolve a requested UV layer or the active layer, with clear errors."""
+    if uv_map_name is not None:
+        if not isinstance(uv_map_name, str) or not uv_map_name.strip():
+            raise CommandError("InvalidParams", "uv_map must be a non-empty string.", 400)
+        layer = obj.data.uv_layers.get(uv_map_name)
+        if layer is None and create:
+            layer = obj.data.uv_layers.new(name=uv_map_name)
+        if layer is None:
+            available = _uv_layers_summary(obj)
+            raise CommandError(
+                "UVMapNotFound",
+                f"UV map '{uv_map_name}' does not exist on '{obj.name}'; "
+                f"available UV maps: {available}.",
+                404,
+            )
+        return layer
+    if len(obj.data.uv_layers) == 0:
+        raise CommandError(
+            "MissingUV",
+            f"Mesh '{obj.name}' has no UV map; create/unwrap UVs first.",
+            400,
+        )
+    active = obj.data.uv_layers.active
+    if active is None:
+        active = obj.data.uv_layers[0]
+        obj.data.uv_layers.active = active
+    return active
+
+
+def _uv_bounds(obj: Any, layer_name: str) -> dict[str, list[float]]:
+    """Return UV min/max bounds for a named layer."""
+    layer = obj.data.uv_layers.get(layer_name)
+    if layer is None or len(layer.data) == 0:
+        return {"min": [0.0, 0.0], "max": [0.0, 0.0]}
+    values_u = [value.uv.x for value in layer.data]
+    values_v = [value.uv.y for value in layer.data]
+    return {
+        "min": [min(values_u), min(values_v)],
+        "max": [max(values_u), max(values_v)],
+    }
+
+
+def _uv_shared_info(objects: list[Any]) -> tuple[bool, list[str], str | None]:
+    """Collect shared-mesh affected objects and an AI-readable warning."""
+    affected: set[str] = set()
+    for obj in objects:
+        affected.update(_shared_data_names(obj))
+    shared = any(len(_shared_data_names(obj)) > 1 for obj in objects)
+    warning = (
+        f"UV edits on shared mesh data affect {', '.join(sorted(affected))}."
+        if shared
+        else None
+    )
+    return shared, sorted(affected), warning
+
+
+def _uv_add_shared_fields(
+    response: dict[str, Any], shared: bool, affected: list[str], warning: str | None
+) -> dict[str, Any]:
+    """Attach shared-mesh metadata to a UV response."""
+    response["shared_mesh"] = shared
+    response["affected_objects"] = affected
+    if warning:
+        response["warning"] = warning
+    return response
+
+
+@_restore_mode_after_call
+def unwrap_uv(params: dict[str, Any]) -> dict[str, Any]:
+    """Unwrap/project UVs with method validation, selection and active-layer restoration."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name.strip():
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    _uv_require_mesh(obj, "unwrap_uv")
+    method_raw = params.get("method", "SMART")
+    if not isinstance(method_raw, str):
+        raise CommandError("InvalidParams", "method must be a string.", 400)
+    method = method_raw.upper()
+    valid_methods = ("SMART", "ANGLE_BASED", "CONFORMAL", "CUBE", "CYLINDER", "SPHERE")
+    if method not in valid_methods:
+        raise CommandError(
+            "InvalidParams",
+            f"method must be one of {list(valid_methods)}; got {method_raw!r}.",
+            400,
+        )
+    angle_limit = _require_number(
+        params.get("angle_limit", 66.0), "angle_limit", minimum=1.0, maximum=89.0
+    )
+    island_margin = _require_number(
+        params.get("island_margin", 0.03), "island_margin", minimum=0.0, maximum=1.0
+    )
+    area_weight = _require_number(
+        params.get("area_weight", 0.0), "area_weight", minimum=0.0, maximum=1.0
+    )
+    correct_aspect = params.get("correct_aspect", True)
+    selected_only = params.get("selected_only", False)
+    if not isinstance(correct_aspect, bool):
+        raise CommandError("InvalidParams", "correct_aspect must be a boolean.", 400)
+    if not isinstance(selected_only, bool):
+        raise CommandError("InvalidParams", "selected_only must be a boolean.", 400)
+    uv_map_name = params.get("uv_map")
+    if uv_map_name is not None and (not isinstance(uv_map_name, str) or not uv_map_name.strip()):
+        raise CommandError("InvalidParams", "uv_map must be non-empty when provided.", 400)
+    if selected_only and not any(polygon.select for polygon in obj.data.polygons):
+        raise CommandError(
+            "InvalidParams",
+            "selected_only=True requires at least one selected face on the mesh.",
+            400,
+        )
+    previous_active = _uv_active_name(obj)
+    if uv_map_name is not None:
+        layer = _uv_get_layer(obj, uv_map_name, create=True)
+        obj.data.uv_layers.active = layer
+    elif len(obj.data.uv_layers) == 0:
+        layer = obj.data.uv_layers.new(name="UVMap")
+        obj.data.uv_layers.active = layer
+    else:
+        layer = _uv_get_layer(obj, None)
+    layer_name = layer.name
+    previous_selection = list(bpy.context.selected_objects)
+    previous_object = bpy.context.view_layer.objects.active
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.ops.object.mode_set(mode="EDIT")
+        try:
+            if not selected_only:
+                bpy.ops.mesh.select_all(action="SELECT")
+            if method == "SMART":
+                result = bpy.ops.uv.smart_project(
+                    angle_limit=math.radians(angle_limit),
+                    island_margin=island_margin,
+                    area_weight=area_weight,
+                    correct_aspect=correct_aspect,
+                )
+            elif method == "CUBE":
+                result = bpy.ops.uv.cube_project(cube_size=1.0, correct_aspect=correct_aspect)
+            elif method == "CYLINDER":
+                result = bpy.ops.uv.cylinder_project(scale_to_bounds=False)
+            elif method == "SPHERE":
+                result = bpy.ops.uv.sphere_project(scale_to_bounds=False)
+            else:
+                result = bpy.ops.uv.unwrap(
+                    method=method,
+                    margin=island_margin,
+                    correct_aspect=correct_aspect,
+                )
+            if "FINISHED" not in result:
+                raise RuntimeError(f"UV operator returned {result}")
+        finally:
+            current = bpy.context.object
+            if current is not None and current.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+    except CommandError:
+        _uv_restore_active(obj, previous_active)
+        raise
+    except Exception as exc:
+        _uv_restore_active(obj, previous_active)
+        raise CommandError(
+            "UVUnwrapFailed",
+            f"unwrap_uv method {method} failed on '{obj.name}': {exc}",
+            400,
+        ) from exc
+    finally:
+        _restore_selection(previous_selection, previous_object or obj)
+    if uv_map_name is not None:
+        _uv_restore_active(obj, previous_active)
+    current_layer = obj.data.uv_layers.get(layer_name)
+    if current_layer is None:
+        raise CommandError(
+            "UVMapNotFound", f"UV map '{layer_name}' disappeared during unwrap_uv.", 404
+        )
+    shared, affected, warning = _uv_shared_info([obj])
+    response: dict[str, Any] = {
+        "object_name": obj.name,
+        "uv_map": layer_name,
+        "method": method,
+        "selected_only": selected_only,
+        "layers": _uv_layers_summary(obj),
+        "active_uv_layer": _uv_active_name(obj),
+        "loop_count": len(current_layer.data),
+        "uv_bounds": _uv_bounds(obj, layer_name),
+    }
+    return _uv_add_shared_fields(response, shared, affected, warning)
+
+
+@_restore_mode_after_call
+def pack_uvs(params: dict[str, Any]) -> dict[str, Any]:
+    """Pack UV islands into 0..1 with margin/rotate/scale and active-layer restoration."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name.strip():
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    _uv_require_mesh(obj, "pack_uvs", require_uv=True)
+    margin = _require_number(params.get("margin", 0.03), "margin", minimum=0.0, maximum=1.0)
+    rotate = params.get("rotate", True)
+    scale = params.get("scale", True)
+    if not isinstance(rotate, bool):
+        raise CommandError("InvalidParams", "rotate must be a boolean.", 400)
+    if not isinstance(scale, bool):
+        raise CommandError("InvalidParams", "scale must be a boolean.", 400)
+    uv_map_name = params.get("uv_map")
+    if uv_map_name is not None and (not isinstance(uv_map_name, str) or not uv_map_name.strip()):
+        raise CommandError("InvalidParams", "uv_map must be non-empty when provided.", 400)
+    previous_active = _uv_active_name(obj)
+    layer = _uv_get_layer(obj, uv_map_name)
+    layer_name = layer.name
+    if uv_map_name is not None:
+        obj.data.uv_layers.active = layer
+    previous_selection = list(bpy.context.selected_objects)
+    previous_object = bpy.context.view_layer.objects.active
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.ops.object.mode_set(mode="EDIT")
+        try:
+            bpy.ops.mesh.select_all(action="SELECT")
+            result = bpy.ops.uv.pack_islands(margin=margin, rotate=rotate, scale=scale)
+            if "FINISHED" not in result:
+                raise RuntimeError(f"UV operator returned {result}")
+        finally:
+            current = bpy.context.object
+            if current is not None and current.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+    except CommandError:
+        _uv_restore_active(obj, previous_active)
+        raise
+    except Exception as exc:
+        _uv_restore_active(obj, previous_active)
+        raise CommandError(
+            "UVPackFailed", f"pack_uvs failed on '{obj.name}': {exc}", 400
+        ) from exc
+    finally:
+        _restore_selection(previous_selection, previous_object or obj)
+    if uv_map_name is not None:
+        _uv_restore_active(obj, previous_active)
+    current_layer = obj.data.uv_layers.get(layer_name)
+    if current_layer is None:
+        raise CommandError(
+            "UVMapNotFound", f"UV map '{layer_name}' disappeared during pack_uvs.", 404
+        )
+    shared, affected, warning = _uv_shared_info([obj])
+    response: dict[str, Any] = {
+        "object_name": obj.name,
+        "uv_map": layer_name,
+        "packed": True,
+        "margin": margin,
+        "rotate": rotate,
+        "scale": scale,
+        "layers": _uv_layers_summary(obj),
+        "active_uv_layer": _uv_active_name(obj),
+        "loop_count": len(current_layer.data),
+        "uv_bounds": _uv_bounds(obj, layer_name),
+    }
+    return _uv_add_shared_fields(response, shared, affected, warning)
+
+
+@_restore_mode_after_call
+def scale_uvs(params: dict[str, Any]) -> dict[str, Any]:
+    """Scale one UV layer around a pivot without changing other layers or active state."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name.strip():
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    _uv_require_mesh(obj, "scale_uvs", require_uv=True, allow_hidden=True)
+    scale_raw = params.get("scale")
+    if not isinstance(scale_raw, list | tuple) or len(scale_raw) != 2:
+        raise CommandError("InvalidParams", "scale must contain two numbers (U/V).", 400)
+    scale_values = []
+    for component in scale_raw:
+        if isinstance(component, bool) or not isinstance(component, int | float):
+            raise CommandError("InvalidParams", "scale components must be numbers.", 400)
+        number = float(component)
+        if not math.isfinite(number) or number == 0.0:
+            raise CommandError("InvalidParams", "scale components must be finite non-zero.", 400)
+        scale_values.append(number)
+    pivot_raw = params.get("pivot", (0.5, 0.5))
+    if not isinstance(pivot_raw, list | tuple) or len(pivot_raw) != 2:
+        raise CommandError("InvalidParams", "pivot must contain two numbers (U/V).", 400)
+    pivot_values = []
+    for component in pivot_raw:
+        if isinstance(component, bool) or not isinstance(component, int | float):
+            raise CommandError("InvalidParams", "pivot components must be numbers.", 400)
+        number = float(component)
+        if not math.isfinite(number):
+            raise CommandError("InvalidParams", "pivot components must be finite.", 400)
+        pivot_values.append(number)
+    uv_map_name = params.get("uv_map")
+    if uv_map_name is not None and (not isinstance(uv_map_name, str) or not uv_map_name.strip()):
+        raise CommandError("InvalidParams", "uv_map must be non-empty when provided.", 400)
+    layer = _uv_get_layer(obj, uv_map_name)
+    for uv_data in layer.data:
+        uv_data.uv.x = pivot_values[0] + (uv_data.uv.x - pivot_values[0]) * scale_values[0]
+        uv_data.uv.y = pivot_values[1] + (uv_data.uv.y - pivot_values[1]) * scale_values[1]
+    obj.data.update()
+    shared, affected, warning = _uv_shared_info([obj])
+    response: dict[str, Any] = {
+        "object_name": obj.name,
+        "uv_map": layer.name,
+        "scaled": True,
+        "scale": scale_values,
+        "pivot": pivot_values,
+        "changed_loops": len(layer.data),
+        "layers": _uv_layers_summary(obj),
+        "active_uv_layer": _uv_active_name(obj),
+        "uv_bounds": _uv_bounds(obj, layer.name),
+    }
+    return _uv_add_shared_fields(response, shared, affected, warning)
+
+
+@_restore_mode_after_call
+def select_uv_island(params: dict[str, Any]) -> dict[str, Any]:
+    """Select a UV island by face/island index, extending or replacing mesh selection."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name.strip():
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    _uv_require_mesh(obj, "select_uv_island", require_uv=False)
+    uv_map_name = params.get("uv_map")
+    if uv_map_name is not None and (not isinstance(uv_map_name, str) or not uv_map_name.strip()):
+        raise CommandError("InvalidParams", "uv_map must be non-empty when provided.", 400)
+    if uv_map_name is None and len(obj.data.uv_layers) == 0:
+        raise CommandError(
+            "UVMapNotFound", f"No UV map is available on mesh '{obj.name}'.", 404
+        )
+    face_index = params.get("face_index")
+    island_index = params.get("island_index")
+    if face_index is None and island_index is None:
+        raise CommandError("InvalidParams", "Provide face_index or island_index.", 400)
+    if face_index is not None and island_index is not None:
+        raise CommandError(
+            "InvalidParams", "Provide face_index or island_index, not both.", 400
+        )
+    for label, value in (("face_index", face_index), ("island_index", island_index)):
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            raise CommandError(
+                "InvalidParams", f"{label} must be a non-negative integer.", 400
+            )
+    extend = params.get("extend", False)
+    if not isinstance(extend, bool):
+        raise CommandError("InvalidParams", "extend must be a boolean.", 400)
+    previous_active = _uv_active_name(obj)
+    if uv_map_name is not None:
+        layer = _uv_get_layer(obj, uv_map_name)
+        obj.data.uv_layers.active = layer
+    else:
+        layer = _uv_get_layer(obj, None)
+    layer_name = layer.name
+    previous_selection = list(bpy.context.selected_objects)
+    previous_object = bpy.context.view_layer.objects.active
+    target_faces: list[int] | None = None
+    selected_faces: list[int] = []
+    islands_count = 0
+    success = False
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.ops.object.mode_set(mode="EDIT")
+        try:
+            bm = bmesh.from_edit_mesh(obj.data)
+            bm.faces.ensure_lookup_table()
+            uv_layer = bm.loops.layers.uv.get(layer_name)
+            if uv_layer is None:
+                raise CommandError(
+                    "UVMapNotFound", f"UV map '{layer_name}' is unavailable in edit mesh.", 404
+                )
+            face_count = len(bm.faces)
+            if face_count == 0:
+                raise CommandError("EmptyMesh", f"Mesh '{obj.name}' has no faces.", 400)
+            parents = list(range(face_count))
+
+            def find(index: int) -> int:
+                while parents[index] != index:
+                    parents[index] = parents[parents[index]]
+                    index = parents[index]
+                return index
+
+            def union(first: int, second: int) -> None:
+                root_a = find(first)
+                root_b = find(second)
+                if root_a != root_b:
+                    parents[root_b] = root_a
+
+            edge_owner: dict[Any, int] = {}
+            for face in bm.faces:
+                for loop in face.loops:
+                    next_loop = loop.link_loop_next
+                    uv_a = loop[uv_layer].uv
+                    uv_b = next_loop[uv_layer].uv
+                    point_a = (loop.vert.index, round(uv_a.x, 6), round(uv_a.y, 6))
+                    point_b = (next_loop.vert.index, round(uv_b.x, 6), round(uv_b.y, 6))
+                    key = (point_a, point_b) if point_a <= point_b else (point_b, point_a)
+                    if key in edge_owner:
+                        union(face.index, edge_owner[key])
+                    else:
+                        edge_owner[key] = face.index
+            groups: dict[int, list[int]] = {}
+            for face in bm.faces:
+                groups.setdefault(find(face.index), []).append(face.index)
+            islands = sorted((sorted(indices) for indices in groups.values()), key=lambda i: i[0])
+            islands_count = len(islands)
+            if island_index is not None:
+                if not 0 <= island_index < len(islands):
+                    raise CommandError(
+                        "InvalidParams",
+                        f"UV island index {island_index} is out of range (0-{len(islands) - 1}).",
+                        400,
+                    )
+                target_faces = islands[island_index]
+            else:
+                if not 0 <= int(face_index) < face_count:
+                    raise CommandError(
+                        "InvalidParams",
+                        f"Face index {face_index} is out of range (0-{face_count - 1}).",
+                        400,
+                    )
+                target_faces = next(indices for indices in islands if face_index in indices)
+            if not extend:
+                for vert in bm.verts:
+                    vert.select = False
+                for edge in bm.edges:
+                    edge.select = False
+                for face in bm.faces:
+                    face.select = False
+            for index in target_faces:
+                face = bm.faces[index]
+                face.select = True
+                for vertex in face.verts:
+                    vertex.select = True
+                for edge in face.edges:
+                    edge.select = True
+            bmesh.update_edit_mesh(obj.data)
+            selected_faces = [face.index for face in bm.faces if face.select]
+        finally:
+            current = bpy.context.object
+            if current is not None and current.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+        success = True
+    finally:
+        if not success:
+            _uv_restore_active(obj, previous_active)
+        _restore_selection(previous_selection, previous_object or obj)
+    return {
+        "object_name": obj.name,
+        "selected": True,
+        "uv_map": layer_name,
+        "active_uv_layer": _uv_active_name(obj),
+        "face_index": face_index,
+        "island_index": island_index,
+        "extend": extend,
+        "selected_faces": selected_faces,
+        "islands": islands_count,
+    }
+
+
+@_restore_mode_after_call
+def export_uv_layout(params: dict[str, Any]) -> dict[str, Any]:
+    """Export UV layout SVG/EPS/PNG using requested UV layer and safe background errors."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name.strip():
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    _uv_require_mesh(obj, "export_uv_layout", require_uv=True)
+    output_raw = params.get("output_path")
+    if not isinstance(output_raw, str) or not output_raw.strip():
+        raise CommandError("InvalidParams", "output_path must be a non-empty file path.", 400)
+    output_path = bpy.path.abspath(output_raw)
+    parent_dir = os.path.dirname(output_path) or "."
+    if not os.path.isdir(parent_dir):
+        raise CommandError(
+            "FileNotFound",
+            f"Output directory '{parent_dir}' does not exist.",
+            404,
+        )
+    mode_raw = params.get("mode", "PNG")
+    if not isinstance(mode_raw, str) or mode_raw.upper() not in {"SVG", "EPS", "PNG"}:
+        raise CommandError(
+            "InvalidParams",
+            f"mode must be one of ['SVG', 'EPS', 'PNG']; got {mode_raw!r}.",
+            400,
+        )
+    mode = mode_raw.upper()
+    size_raw = params.get("size", (2048, 2048))
+    if not isinstance(size_raw, list | tuple) or len(size_raw) != 2:
+        raise CommandError("InvalidParams", "size must contain two positive integers.", 400)
+    size_values = []
+    for component in size_raw:
+        if isinstance(component, bool) or not isinstance(component, int) or component <= 0:
+            raise CommandError("InvalidParams", "size must contain positive integers.", 400)
+        size_values.append(component)
+    opacity = _require_number(params.get("opacity", 0.25), "opacity", minimum=0.0, maximum=1.0)
+    modified = params.get("modified", False)
+    if not isinstance(modified, bool):
+        raise CommandError("InvalidParams", "modified must be a boolean.", 400)
+    uv_map_name = params.get("uv_map")
+    if uv_map_name is not None and (not isinstance(uv_map_name, str) or not uv_map_name.strip()):
+        raise CommandError("InvalidParams", "uv_map must be non-empty when provided.", 400)
+    previous_active = _uv_active_name(obj)
+    layer = _uv_get_layer(obj, uv_map_name)
+    layer_name = layer.name
+    if mode == "PNG" and bpy.app.background:
+        raise CommandError(
+            "UVExportFailed",
+            "PNG export requires GPU drawing, which is unavailable in Blender background "
+            "mode; use mode='SVG' or mode='EPS' instead.",
+            400,
+        )
+    if uv_map_name is not None:
+        obj.data.uv_layers.active = layer
+    existed_before = os.path.exists(output_path)
+    previous_selection = list(bpy.context.selected_objects)
+    previous_object = bpy.context.view_layer.objects.active
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.ops.object.mode_set(mode="EDIT")
+        try:
+            bpy.ops.mesh.select_all(action="SELECT")
+            result = bpy.ops.uv.export_layout(
+                filepath=output_path,
+                size=tuple(size_values),
+                opacity=opacity,
+                mode=mode,
+                modified=modified,
+                check_existing=False,
+            )
+            if "FINISHED" not in result:
+                raise RuntimeError(f"UV operator returned {result}")
+        finally:
+            current = bpy.context.object
+            if current is not None and current.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+    except CommandError:
+        _uv_restore_active(obj, previous_active)
+        raise
+    except Exception as exc:
+        if os.path.exists(output_path) and (
+            not existed_before or os.path.getsize(output_path) == 0
+        ):
+            with contextlib.suppress(OSError):
+                os.remove(output_path)
+        _uv_restore_active(obj, previous_active)
+        suggestion = (
+            "PNG export requires GPU drawing unavailable in background mode; use mode='SVG' "
+            "or mode='EPS'."
+            if mode == "PNG"
+            else "Use mode='SVG' as a portable vector fallback."
+        )
+        raise CommandError(
+            "UVExportFailed",
+            f"export_uv_layout mode {mode} failed: {exc}. {suggestion}",
+            400,
+        ) from exc
+    finally:
+        _restore_selection(previous_selection, previous_object or obj)
+        if uv_map_name is not None:
+            _uv_restore_active(obj, previous_active)
+    if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+        if os.path.exists(output_path):
+            with contextlib.suppress(OSError):
+                os.remove(output_path)
+        raise CommandError(
+            "UVExportFailed",
+            f"export_uv_layout mode {mode} produced no output file; use mode='SVG' or "
+            "mode='EPS' instead.",
+            400,
+        )
+    return {
+        "object_name": obj.name,
+        "filepath": output_path,
+        "mode": mode,
+        "size": size_values,
+        "opacity": opacity,
+        "modified": modified,
+        "uv_map": layer_name,
+        "active_uv_layer": _uv_active_name(obj),
+        "layers": _uv_layers_summary(obj),
+        "file_size": os.path.getsize(output_path),
+    }
 
 
 def _ensure_node_group_io(node_group: Any) -> None:
@@ -7990,11 +9630,12 @@ def setup_advanced_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
                 "InvalidImage", f"Could not load {label} '{provided_maps[key]}': {exc}", 400
             ) from exc
     existing_material = bpy.data.materials.get(material_name)
-    warnings = (
+    user_nodes = (
         _material_user_nodes(existing_material, tool_key)
         if existing_material is not None
         else []
     )
+    warnings = _user_node_warning_messages(user_nodes)
     material = existing_material or bpy.data.materials.new(material_name)
     material.use_nodes = True
     nodes = material.node_tree.nodes
@@ -8055,6 +9696,7 @@ def setup_advanced_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
         "nodes_created": len(nodes),
         "nodes": [node.name for node in nodes],
         "warnings": warnings,
+        "removed_user_nodes": user_nodes,
     }
     response.update(_material_usage_fields(material))
     return response
