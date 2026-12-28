@@ -44,14 +44,27 @@ class CreatePrimitiveParams(ToolModel):
     )
     size: Vector3 = Field(
         (1.0, 1.0, 1.0),
-        description="XYZ bounding dimensions in meters (X/Y/Z axes, Z up); no component may be zero.",
+        description=(
+            "XYZ bounding dimensions in meters (X/Y/Z axes, Z up); no component may be zero. "
+            "For torus without radius/depth, world bounds match size exactly."
+        ),
     )
     radius: float | None = Field(
         None,
         gt=0.0,
-        description="Radius in meters for rounded/radial primitives; overrides size when provided without size.",
+        description=(
+            "Radius in meters for rounded/radial primitives; when provided, overrides radial "
+            "size. For torus it is the outer X/Y radius."
+        ),
     )
-    depth: float | None = Field(None, gt=0.0, description="Depth/height override in meters along local Z.")
+    depth: float | None = Field(
+        None,
+        gt=0.0,
+        description=(
+            "Depth/height override in meters along local Z; when provided, overrides size Z. "
+            "For torus it is the full vertical tube diameter."
+        ),
+    )
     bevel: float = Field(
         0.0,
         ge=0.0,
@@ -428,7 +441,8 @@ _SPECS: list[tuple[str, str, type[BaseModel]]] = [
         "create_primitive",
         "Create a configurable primitive (cube, box, plane, cylinder, cone, sphere, torus, wedge, capsule, pipe, panel, slab) "
         "with transform, optional bevel and metadata. Coordinates are world-space meters on X/Y/Z axes with Z up; "
-        "rotations are radians and the mesh origin is centered on its local bounds.",
+        "rotations are radians and the mesh origin is centered on its local bounds. Torus matches size by default; "
+        "explicit radius overrides radial dimensions (outer radius) and explicit depth overrides vertical size.",
         CreatePrimitiveParams,
     ),
     (

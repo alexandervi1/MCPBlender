@@ -66,23 +66,23 @@ Entorno de verificación de referencia: Windows 11, Blender 5.3.1, Python 3.12,
 | 4 | `setup_subdivision_modeling` | `modeling_core` | mejorada | `MC_setup_subdivision`, `test_lote4_*` | Crea Subdivision Surface editable (no aplicado) con levels/render_levels; crea pliegues reales por angle_limit (grados) y crease_weight en aristas afiladas/borde; conserva transform/geometría, valida oculto/malla vacía/compartida y parámetros. |
 | 4 | `remesh_for_sculpting` | `modeling_core` | mejorada | `MC_remesh_for_sculpting`, `test_lote4_*` | VOXEL y QUADRIFLOW destructivos (sin modificador): voxel_size real, target_faces/use_symmetry/preserve_sharp con propiedades `use_preserve_sharp` de Blender 5.3; conserva transform, valida tipo/oculto/vacío/compartido y parámetros; respuesta applied/editable/destructive y conteos reales. |
 | 4 | `create_lowpoly_asset` | `asset_pipeline` | mejorada | `MC_create_lowpoly_asset`, `test_lote4_*` | cargo_ship e industrial_cargo_ship diferenciados (gantry industrial), container_rows/tiers producen conteos distintos, include_crane/metadata/collection/scale/replace_existing reales; valida todos los parámetros antes de crear; objetos/materiales/parent/calidad reales y metadata coherente. |
-| 5 | `create_rounded_box` | `hard_surface_modeling` | pendiente |  |  |
-| 5 | `create_tapered_cylinder` | `hard_surface_modeling` | pendiente |  |  |
-| 5 | `create_capsule_segment` | `hard_surface_modeling` | pendiente |  |  |
-| 5 | `create_panel_seam` | `hard_surface_modeling` | pendiente |  |  |
-| 5 | `create_ring_joint` | `hard_surface_modeling` | pendiente |  |  |
-| 5 | `create_slot_cut` | `hard_surface_modeling` | pendiente |  |  |
-| 5 | `add_screw_array` | `hard_surface_modeling` | pendiente |  |  |
-| 5 | `add_vent_grille` | `hard_surface_modeling` | pendiente |  |  |
-| 5 | `apply_weighted_normals` | `hard_surface_modeling` | pendiente |  |  |
-| 5 | `add_support_loops` | `hard_surface_modeling` | pendiente |  |  |
-| 5 | `add_modifier` | `modifiers` | pendiente |  |  |
-| 5 | `set_modifier_property` | `modifiers` | pendiente |  |  |
-| 5 | `apply_modifier` | `modifiers` | pendiente |  |  |
-| 5 | `remove_modifier` | `modifiers` | pendiente |  |  |
-| 5 | `list_modifiers` | `modifiers` | pendiente |  |  |
-| 5 | `reorder_modifier` | `modifiers` | pendiente |  |  |
-| 5 | `apply_displacement_map` | `modifiers` | pendiente |  |  |
+| 5 | `create_rounded_box` | `hard_surface_modeling` | mejorada | `HS_create_rounded_box`, `test_lote5_*` | Valida material antes de crear, opera sobre el objeto realmente creado aunque el nombre colisione, aplica `bevel`/`segments` al modificador Bevel y conserva Weighted Normal, material y metadata; probados tamaño/ubicación globales y errores sin objetos. |
+| 5 | `create_tapered_cylinder` | `hard_surface_modeling` | mejorada | `HS_create_tapered_cylinder`, `test_lote5_*` | Valida radios/depth/vertices/bevel y material antes de crear; probados cono (radius_top=0), cambio de vértices, bevel editable, dimensiones globales y errores sin huérfanos. |
+| 5 | `create_capsule_segment` | `hard_surface_modeling` | mejorada | `HS_create_capsule_segment`, `B_missing_helpers_capsule_panel_ring`, `test_lote5_*` | Conserva las 3 partes Body/Cap_A/Cap_B, valida radio/longitud/axis y material antes de crear; probadas posiciones por eje X/Z, extensión total, material y errores sin partes. |
+| 5 | `create_panel_seam` | `hard_surface_modeling` | mejorada | `HS_create_panel_seam`, `B_parent_panel_seam_world`, `B_missing_helpers_capsule_panel_ring`, `test_lote5_*` | `seam_width` ya no se ignora: ajusta el grosor local Y (efectivo `size.y + seam_width - 0.02`); valida target/material/size/width antes de crear, conserva posición mundial bajo padre y 8 vértices. |
+| 5 | `create_ring_joint` | `hard_surface_modeling` | mejorada | `HS_create_ring_joint`, `B_missing_helpers_capsule_panel_ring`, `test_lote5_*` | Valida radios/ubicación/orientación y material antes de crear; probados geometría de toro, orientación, material, role/bounds reales y errores sin objeto. |
+| 5 | `create_slot_cut` | `hard_surface_modeling` | mejorada | `HS_create_slot_cut`, `B_missing_helpers_slot_screw_vent`, `test_lote5_*` | Aplica Boolean DIFFERENCE real (probado por volumen y vértices), `keep_cutter`/`apply` y eliminación del cortador; valida target/oculto/malla compartida/tamaño antes de crear el cutter, sin huérfanos. |
+| 5 | `add_screw_array` | `hard_surface_modeling` | mejorada | `HS_add_screw_array`, `B_missing_helpers_slot_screw_vent`, `test_lote5_*` | Valida todos los puntos/radio/depth/material antes de crear; probadas posiciones mundiales de cabezas/ranuras, número, tamaños, material y errores sin creación parcial. |
+| 5 | `add_vent_grille` | `hard_surface_modeling` | mejorada | `HS_add_vent_grille`, `B_missing_helpers_slot_screw_vent`, `test_lote5_*` | Valida nombre/ubicación/slat_count/slat_size/spacing/axis/material antes de crear; probadas posiciones por eje X/Y, cantidad, separación, tamaño, material y errores sin parciales. |
+| 5 | `apply_weighted_normals` | `hard_surface_modeling` | mejorada | `HS_apply_weighted_normals`, `test_lote5_*` | Resuelve y valida todos los objetos antes de añadir modificadores, con `keep_sharp` y `weight` reales; soporta malla compartida por objeto y rechaza listas vacías/objetos no malla sin parciales. |
+| 5 | `add_support_loops` | `hard_surface_modeling` | mejorada | `HS_add_support_loops`, `test_lote5_*` | Delega en `bevel_edges` con validación de `width` y `segments` (1..8); apply=false añade Bevel+Weighted Normal editables, apply=true aplica el bevel y conserva la malla resultante; probados oculto/compartida/errores. |
+| 5 | `add_modifier` | `modifiers` | mejorada | `MD_add_modifier`, `test_lote5_*` | Tipos válidos de Blender validados con lista de opciones; probados 16 tipos comunes, props iniciales y errores con rollback; tipos/props inválidos indican opciones válidas; inicializa raíz SKIN para evitar evaluación lenta. |
+| 5 | `set_modifier_property` | `modifiers` | mejorada | `MD_set_modifier_property`, `test_lote5_*` | Valida propiedad escribible, tipo/enum/rango/longitud de array con mensajes de opciones válidas y rollback; probados float/int/bool/enum/array y 16 tipos de modificador sin cambios parciales. |
+| 5 | `apply_modifier` | `modifiers` | mejorada | `MD_apply_modifier`, `test_lote5_*` | Compara geometría antes/después y devuelve conteos/bounds; `as_shapekey` y `keep_modifier` implementados; aplicar en índice no primero devuelve warning; probados shared/hidden/no-mesh/shapekey no deformante y errores. |
+| 5 | `remove_modifier` | `modifiers` | mejorada | `MD_remove_modifier`, `test_lote5_*` | Elimina un modificador concreto conservando geometría y los demás; respuesta con tipo eliminado y restantes; valida objeto/malla/modificador inexistente sin cambios. |
+| 5 | `list_modifiers` | `modifiers` | mejorada | `MD_list_modifiers`, `test_lote5_*` | `include_properties` ya no se ignora: true devuelve propiedades públicas serializables, false las omite; orden, tipo y read-only (preserva modo/selección/activo); probados lista vacía/no-malla/inexistente. |
+| 5 | `reorder_modifier` | `modifiers` | mejorada | `MD_reorder_modifier`, `test_lote5_*` | Soporta UP/DOWN/TOP/BOTTOM/INDEX con primero/último y valida índice fuera de rango con rango válido; esquema exige index solo para INDEX; respuesta con old_index/index/order; probados hidden/no-malla/inexistentes. |
+| 5 | `apply_displacement_map` | `modifiers` | mejorada | `MD_apply_displacement_map`, `test_lote5_*` | Probados los 7 tipos procedurales cambiando textura real; añadido modo IMAGE con `image_path`/`uv_map`/`texture_type=IMAGE`: archivo inexistente (`FileNotFound`), malla sin UV (`MissingUV`), UV inexistente y error sin textura/modificador; modifier Displace editable sin hornear. |
 | 6 | `create_material` | `materials` | pendiente |  |  |
 | 6 | `assign_material` | `materials` | pendiente |  |  |
 | 6 | `list_materials` | `materials` | pendiente |  |  |
@@ -242,3 +242,17 @@ Entorno de verificación de referencia: Windows 11, Blender 5.3.1, Python 3.12,
 - Tests existentes modificados: solo `S_execute_python_timeout_race` (autorizado en A1) para hacerlo adaptativo; ningún otro test existente modificado.
 - Compatibilidad: probado solo en Blender 5.3.1; no se ejecutó en 3.6.
 - Límites: `create_primitive` tipo cápsula se genera como una única malla (sin objetos de partes separadas); `boolean_operation` con apply=false conserva el cortador porque el modificador lo referencia; `remesh_for_sculpting` es destructivo y no deja modificador; `setup_subdivision_modeling` deja Subdivision Surface editable y conserva el transform; `create_lowpoly_asset` reutiliza materiales con el mismo nombre al repetir asset y `replace_existing=false` deja sufijos de Blender.
+## Lote 5 (Parte A + Parte B) finalizado
+- Herramientas del lote: las 10 de `hard_surface_modeling` y las 7 de `modifiers` (17).
+- Parte A: `create_primitive` con `torus` sin `radius`/`depth` ajusta exactamente `size` (escala el toro base); con `radius` (radio exterior) o `depth` (diámetro vertical) respeta la prioridad documentada en el esquema; test `MC_torus_size_and_priority` y `test_lote5_*`.
+- Correcciones funcionales principales: `seam_width` real; validación/material atómica en helpers hard-surface; `create_slot_cut` corta por volumen y sin huérfanos; `add_modifier`/`set_modifier_property` validan tipo/propiedad/enum/rango/arrays con opciones válidas y rollback; `apply_modifier` implementa `as_shapekey`, `keep_modifier`, comparación real y warning no-primero; `list_modifiers` implementa `include_properties`; `reorder_modifier` valida índice y devuelve orden; `apply_displacement_map` reemplaza texturas correctamente y añade modo imagen/UV con errores de archivo/UV.
+- Verificación final:
+  - `blender_smoke.py` completo en Blender 5.3.1: **123 OK, 0 FALLA, 123 casos**, salida 0, límite externo 60 s (25.31 s).
+  - `pytest -q`: **244 passed in 14.43s** (sin skip ni xfail).
+  - `ruff check tests/blender_smoke.py tests/test_hard_surface_modifiers_contracts.py`: limpio.
+  - `ruff check --select F821 blender_addon server`: 0.
+  - `ruff check --statistics blender_addon/executor.py blender_addon/handlers.py blender_addon/server.py`: **111** (baja de 115).
+  - `build_registry(strict=True)`: 168 herramientas.
+- Tests existentes modificados: ninguno. Nuevo archivo `tests/test_hard_surface_modifiers_contracts.py` (3 tests); casos nuevos en `tests/blender_smoke.py`.
+- Compatibilidad: probado solo en Blender 5.3.1; no se ejecutó en Blender 3.6 (se mantienen APIs/fallbacks estándar en lo tocado).
+- Límites: `create_panel_seam` usa `seam_width` como ajuste de grosor local Y alrededor del baseline 0.02 m (`Y = size.y + seam_width - 0.02`); `create_capsule_segment` crea 3 objetos Body/Cap_A/Cap_B; `create_slot_cut` con `apply=false` solo crea el cortador y no añade modificador Boolean al target; `apply_modifier` con `as_shapekey=true` solo admite modificadores deformantes (limitación de Blender; error claro); `add_modifier` inicializa una raíz SKIN para evitar la evaluación lenta de Blender; `apply_displacement_map` deja un Displace editable sin hornear y solo exige UV en modo imagen; las herramientas de operadores (`apply_modifier`, `reorder_modifier`) rechazan objetos ocultos con `ObjectHidden`, mientras las de propiedad (`add_modifier`, `remove_modifier`, `set_modifier_property`, `list_modifiers`) trabajan sobre ellos sin cambiar visibilidad.

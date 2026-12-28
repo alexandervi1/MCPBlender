@@ -2561,6 +2561,655 @@ def evaluate_expression(params: dict[str, Any]) -> dict[str, Any]:
         ) from exc
 
 
+def _modifier_type_names() -> list[str]:
+    """Return valid Blender modifier type identifiers."""
+    try:
+        return sorted(bpy.types.Modifier.bl_rna.properties["type"].enum_items.keys())
+    except Exception:
+        return [
+            "ARRAY",
+            "BEVEL",
+            "BOOLEAN",
+            "CURVE",
+            "DECIMATE",
+            "DISPLACE",
+            "LATTICE",
+            "MIRROR",
+            "REMESH",
+            "SCREW",
+            "SHRINKWRAP",
+            "SKIN",
+            "SOLIDIFY",
+            "SUBSURF",
+            "WAVE",
+            "WELD",
+        ]
+
+
+def _require_modifier_object(obj: Any, operation: str) -> None:
+    """Require an object type that owns a real modifier stack."""
+    supported = {
+        "MESH",
+        "CURVE",
+        "SURFACE",
+        "FONT",
+        "META",
+        "LATTICE",
+        "VOLUME",
+        "POINTCLOUD",
+        "GREASEPENCIL",
+        "CURVES",
+    }
+    if getattr(obj, "type", None) not in supported or not hasattr(obj, "modifiers"):
+        raise CommandError(
+            "InvalidObjectType",
+            f"{operation} requires a geometry object with modifiers; "
+            f"'{obj.name}' is {getattr(obj, 'type', 'UNKNOWN')}.",
+            400,
+        )
+
+
+def _modifier_valid_properties(modifier: Any) -> list[str]:
+    """List writable public property names on a modifier."""
+    names: list[str] = []
+    for key in modifier.bl_rna.properties.keys():
+        if key == "rna_type":
+            continue
+        prop = modifier.bl_rna.properties.get(key)
+        if prop is None or getattr(prop, "is_readonly", False):
+            continue
+        names.append(key)
+    return sorted(names)
+
+
+def _modifier_property_json(value: Any) -> Any:
+    """Convert a Blender property value to a JSON-compatible value."""
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    if hasattr(value, "__iter__") and not isinstance(value, bytes | bytearray | dict):
+        try:
+            return [_modifier_property_json(item) for item in value]
+        except Exception:
+            pass
+    if hasattr(value, "name"):
+        return value.name
+    return None
+
+
+def _modifier_value_error(
+    modifier: Any,
+    prop_name: str,
+    value: Any,
+    expected: str,
+    prop_type: Any,
+    prop_name_for_error: str,
+) -> CommandError:
+    """Build a consistent invalid-property error listing valid options."""
+    valid = _modifier_valid_properties(modifier)
+    details = f"Valid writable properties: {valid}."
+    if prop_type is not None and getattr(prop_type, "type", None) == "ENUM":
+        try:
+            options = [item.identifier for item in prop_type.enum_items]
+        except Exception:
+            options = []
+        if options:
+            details += f" Valid options: {options}."
+    return CommandError(
+        "InvalidParams",
+        f"Invalid value {value!r} for modifier '" + modifier.name + "' property '"
+        + prop_name_for_error + "': expected " + expected + ". " + details,
+        400,
+    )
+
+
+def _convert_modifier_value(
+    modifier: Any,
+    prop_name: str,
+    prop: Any,
+    value: Any,
+) -> Any:
+    """Validate and convert one modifier property value."""
+    prop_type = getattr(prop, "type", "")
+    is_array = bool(getattr(prop, "is_array", False))
+    array_len = int(getattr(prop, "array_length", 0) or 0)
+    enum_options: list[str] = []
+    if prop_type == "ENUM":
+        try:
+            enum_options = [item.identifier for item in prop.enum_items]
+        except Exception:
+            enum_options = []
+
+    def convert_scalar(raw: Any) -> Any:
+        if prop_type == "BOOLEAN":
+            if not isinstance(raw, bool):
+                raise _modifier_value_error(
+                    modifier, prop_name, raw, "boolean (bool)", None, prop_name
+                )
+            return raw
+        if prop_type == "INT":
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise _modifier_value_error(
+                    modifier, prop_name, raw, "integer (int)", None, prop_name
+                )
+            limits = [getattr(prop, "hard_min", None), getattr(prop, "soft_min", None)]
+            mins = [
+                limit for limit in limits if isinstance(limit, int | float) and limit > -1e20
+            ]
+            if mins and raw < max(mins):
+                raise _modifier_value_error(
+                    modifier, prop_name, raw, f"integer (int) >= {max(mins)}", None, prop_name
+                )
+            limits = [getattr(prop, "hard_max", None), getattr(prop, "soft_max", None)]
+            maxs = [limit for limit in limits if isinstance(limit, int | float) and limit < 1e20]
+            if maxs and raw > min(maxs):
+                raise _modifier_value_error(
+                    modifier, prop_name, raw, f"integer (int) <= {min(maxs)}", None, prop_name
+                )
+            return int(raw)
+        if prop_type == "FLOAT":
+            if isinstance(raw, bool) or not isinstance(raw, int | float):
+                raise _modifier_value_error(
+                    modifier, prop_name, raw, "number (float)", None, prop_name
+                )
+            number = float(raw)
+            if not math.isfinite(number):
+                raise _modifier_value_error(
+                    modifier, prop_name, raw, "finite number (float)", None, prop_name
+                )
+            limits = [getattr(prop, "hard_min", None), getattr(prop, "soft_min", None)]
+            mins = [
+                limit for limit in limits if isinstance(limit, int | float) and limit > -1e20
+            ]
+            if mins and number < max(mins):
+                raise _modifier_value_error(
+                    modifier, prop_name, raw, f"number (float) >= {max(mins)}", None, prop_name
+                )
+            limits = [getattr(prop, "hard_max", None), getattr(prop, "soft_max", None)]
+            maxs = [limit for limit in limits if isinstance(limit, int | float) and limit < 1e20]
+            if maxs and number > min(maxs):
+                raise _modifier_value_error(
+                    modifier, prop_name, raw, f"number (float) <= {min(maxs)}", None, prop_name
+                )
+            return number
+        if prop_type == "STRING":
+            if not isinstance(raw, str):
+                raise _modifier_value_error(
+                    modifier, prop_name, raw, "string (str)", None, prop_name
+                )
+            return raw
+        if prop_type == "ENUM":
+            if not isinstance(raw, str):
+                raise _modifier_value_error(
+                    modifier, prop_name, raw, f"enum string; valid options {enum_options}",
+                    prop, prop_name
+                )
+            if enum_options and raw not in enum_options:
+                raise _modifier_value_error(
+                    modifier, prop_name, raw, f"enum option {enum_options}", prop, prop_name
+                )
+            return raw
+        raise _modifier_value_error(
+            modifier, prop_name, raw, f"supported property type (got {prop_type})", None, prop_name
+        )
+
+    if is_array:
+        if not isinstance(value, list | tuple):
+            raise _modifier_value_error(
+                modifier, prop_name, value, f"array of length {array_len}", prop, prop_name
+            )
+        if len(value) != array_len:
+            raise _modifier_value_error(
+                modifier, prop_name, value, f"array of length {array_len} (got {len(value)})",
+                prop, prop_name
+            )
+        return [convert_scalar(item) for item in value]
+    if prop_type == "POINTER":
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise _modifier_value_error(
+                modifier, prop_name, value, "object/data-block name string or null", None, prop_name
+            )
+        fixed = getattr(prop, "fixed_type", None)
+        collections: list[Any] = []
+        if fixed == bpy.types.Object:
+            collections = [bpy.data.objects]
+        elif fixed == bpy.types.Texture:
+            collections = [bpy.data.textures]
+        elif fixed == bpy.types.Material:
+            collections = [bpy.data.materials]
+        elif fixed == bpy.types.Collection:
+            collections = [bpy.data.collections]
+        elif fixed == bpy.types.Image:
+            collections = [bpy.data.images]
+        else:
+            collections = [
+                bpy.data.objects,
+                bpy.data.textures,
+                bpy.data.materials,
+                bpy.data.collections,
+                bpy.data.images,
+            ]
+        for collection in collections:
+            candidate = collection.get(value)
+            if candidate is not None and (fixed is None or isinstance(candidate, fixed)):
+                return candidate
+        raise _modifier_value_error(
+            modifier, prop_name, value,
+            f"existing {getattr(fixed, '__name__', 'data-block')} name", None, prop_name
+        )
+    return convert_scalar(value)
+
+
+def _set_modifier_property_checked(modifier: Any, prop_name: str, value: Any) -> tuple[Any, Any]:
+    """Validate and set one modifier property, rolling back on error."""
+    if not isinstance(prop_name, str) or not prop_name:
+        raise CommandError("InvalidParams", "property_name must be a non-empty string.", 400)
+    prop = modifier.bl_rna.properties.get(prop_name)
+    valid = _modifier_valid_properties(modifier)
+    if prop is None:
+        raise CommandError(
+            "InvalidParams",
+            f"Modifier '{modifier.name}' has no property '{prop_name}'. "
+            f"Valid writable properties: {valid}.",
+            400,
+        )
+    if getattr(prop, "is_readonly", False):
+        raise CommandError(
+            "InvalidParams",
+            f"Modifier '{modifier.name}' property '{prop_name}' is read-only. "
+            f"Valid writable properties: {valid}.",
+            400,
+        )
+    old_raw = getattr(modifier, prop_name)
+    old_restore = list(old_raw) if bool(getattr(prop, "is_array", False)) else old_raw
+    old_json = _modifier_property_json(old_raw)
+    converted = _convert_modifier_value(modifier, prop_name, prop, value)
+    try:
+        setattr(modifier, prop_name, converted)
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            setattr(modifier, prop_name, old_restore)
+        raise _modifier_value_error(
+            modifier, prop_name, value, f"compatible value ({exc})", prop, prop_name
+        ) from exc
+    return old_json, _modifier_property_json(getattr(modifier, prop_name))
+
+
+def _add_modifier_tool(params: dict[str, Any]) -> dict[str, Any]:
+    """Add one modifier with validated type/properties and rollback on failure."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name:
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    _require_modifier_object(obj, "add_modifier")
+    raw_type = params.get("modifier_type") or params.get("type")
+    if not isinstance(raw_type, str) or not raw_type:
+        raise CommandError("InvalidParams", "modifier_type must be a non-empty string.", 400)
+    mod_type = raw_type.upper()
+    valid_types = _modifier_type_names()
+    if mod_type not in valid_types:
+        raise CommandError(
+            "InvalidParams",
+            f"Unsupported modifier_type '{raw_type}'. Valid options: {valid_types}.",
+            400,
+        )
+    name = params.get("name")
+    if name is not None and (not isinstance(name, str) or not name.strip()):
+        raise CommandError("InvalidParams", "name must be non-empty when provided.", 400)
+    properties = params.get("properties", {})
+    if not isinstance(properties, dict):
+        raise CommandError("InvalidParams", "properties must be an object/dict.", 400)
+    modifier = obj.modifiers.new(name or mod_type, mod_type)
+    if modifier is None:
+        raise CommandError(
+            "InvalidParams",
+            f"Could not add modifier type '{mod_type}' to '{obj.name}' ({obj.type}).",
+            400,
+        )
+    if mod_type == "SKIN" and obj.type == "MESH":
+        with contextlib.suppress(Exception):
+            skin_layers = obj.data.skin_vertices
+            if len(skin_layers) == 0:
+                skin_layers.new(name="Skin")
+            layer = skin_layers[0]
+            if len(layer.data) > 0 and not any(item.use_root for item in layer.data):
+                layer.data[0].use_root = True
+    try:
+        for key, value in properties.items():
+            _set_modifier_property_checked(modifier, key, value)
+    except Exception:
+        with contextlib.suppress(Exception):
+            obj.modifiers.remove(modifier)
+        raise
+    return {
+        "object_name": obj.name,
+        "modifier_name": modifier.name,
+        "type": modifier.type,
+    }
+
+
+def _get_modifier_target(params: dict[str, Any], tool_name: str) -> tuple[Any, Any]:
+    """Resolve object and named modifier with clear errors."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name:
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    _require_modifier_object(obj, tool_name)
+    modifier_name = params.get("modifier_name")
+    if not isinstance(modifier_name, str) or not modifier_name:
+        raise CommandError("InvalidParams", "modifier_name must be a non-empty string.", 400)
+    modifier = obj.modifiers.get(modifier_name)
+    if modifier is None:
+        raise CommandError(
+            "ModifierNotFound",
+            f"Modifier '{modifier_name}' does not exist on '{obj.name}'. "
+            f"Available modifiers: {[m.name for m in obj.modifiers]}.",
+            404,
+        )
+    return obj, modifier
+
+
+def _set_modifier_property_tool(params: dict[str, Any]) -> dict[str, Any]:
+    obj, modifier = _get_modifier_target(params, "set_modifier_property")
+    prop_name = params.get("property_name") or params.get("property")
+    if not isinstance(prop_name, str) or not prop_name:
+        raise CommandError("InvalidParams", "property_name must be a non-empty string.", 400)
+    if "value" not in params:
+        raise CommandError("InvalidParams", "value is required for set_modifier_property.", 400)
+    old_value, new_value = _set_modifier_property_checked(modifier, prop_name, params["value"])
+    return {
+        "object_name": obj.name,
+        "modifier_name": modifier.name,
+        "property_name": prop_name,
+        "old_value": old_value,
+        "value": new_value,
+        "type": modifier.type,
+    }
+
+
+def _remove_modifier_tool(params: dict[str, Any]) -> dict[str, Any]:
+    obj, modifier = _get_modifier_target(params, "remove_modifier")
+    removed_name = modifier.name
+    removed_type = modifier.type
+    obj.modifiers.remove(modifier)
+    return {
+        "object_name": obj.name,
+        "modifier_name": removed_name,
+        "removed_type": removed_type,
+        "remaining": [m.name for m in obj.modifiers],
+    }
+
+
+def _list_modifiers_tool(params: dict[str, Any]) -> list[dict[str, Any]]:
+    object_name = params.get("object_name") or params.get("name")
+    if not isinstance(object_name, str) or not object_name:
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    _require_modifier_object(obj, "list_modifiers")
+    include_properties = params.get("include_properties", True)
+    if not isinstance(include_properties, bool):
+        raise CommandError("InvalidParams", "include_properties must be a boolean.", 400)
+    result: list[dict[str, Any]] = []
+    for index, modifier in enumerate(obj.modifiers):
+        entry: dict[str, Any] = {
+            "name": modifier.name,
+            "type": modifier.type,
+            "index": index,
+        }
+        if include_properties:
+            props: dict[str, Any] = {}
+            for key in modifier.bl_rna.properties.keys():
+                if key in {"rna_type", "name", "type"}:
+                    continue
+                prop = modifier.bl_rna.properties.get(key)
+                if prop is None or getattr(prop, "is_readonly", False):
+                    continue
+                try:
+                    value = _modifier_property_json(getattr(modifier, key))
+                except Exception:
+                    continue
+                props[key] = value
+            entry["properties"] = props
+        result.append(entry)
+    return result
+
+
+def _reorder_modifier_tool(params: dict[str, Any]) -> dict[str, Any]:
+    obj, modifier = _get_modifier_target(params, "reorder_modifier")
+    _raise_if_hidden(obj, "reorder_modifier")
+    direction_raw = params.get("direction", "UP")
+    if not isinstance(direction_raw, str) or not direction_raw:
+        raise CommandError(
+            "InvalidParams", "direction must be UP, DOWN, TOP, BOTTOM, or INDEX.", 400
+        )
+    direction = direction_raw.upper()
+    if direction not in {"UP", "DOWN", "TOP", "BOTTOM", "INDEX"}:
+        raise CommandError(
+            "InvalidParams",
+            f"Unsupported direction '{direction_raw}'; valid: UP, DOWN, TOP, BOTTOM, INDEX.",
+            400,
+        )
+    count = len(obj.modifiers)
+    old_index = obj.modifiers.find(modifier.name)
+    raw_index = params.get("index")
+    if direction == "INDEX":
+        if raw_index is None:
+            raise CommandError(
+                "InvalidParams",
+                f"index is required for direction INDEX; valid range is 0..{count - 1}.",
+                400,
+            )
+        index = _require_integer(raw_index, "index", minimum=0)
+        if index >= count:
+            raise CommandError(
+                "InvalidParams",
+                f"index {index} is out of range for {count} modifiers; "
+                f"valid range is 0..{count - 1}.",
+                400,
+            )
+        target_index = index
+    else:
+        if raw_index is not None:
+            raise CommandError(
+                "InvalidParams",
+                "index is only valid with direction 'INDEX'; omit it for UP/DOWN/TOP/BOTTOM.",
+                400,
+            )
+        if direction == "UP":
+            target_index = max(0, old_index - 1)
+        elif direction == "DOWN":
+            target_index = min(count - 1, old_index + 1)
+        elif direction == "TOP":
+            target_index = 0
+        else:
+            target_index = count - 1
+    if target_index != old_index:
+        previous_selection = list(bpy.context.selected_objects)
+        previous_active = bpy.context.view_layer.objects.active
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        try:
+            move_result = bpy.ops.object.modifier_move_to_index(
+                modifier=modifier.name, index=target_index
+            )
+            if "FINISHED" not in move_result:
+                raise CommandError(
+                    "ReorderFailed",
+                    f"Blender could not move modifier '{modifier.name}' to index {target_index}.",
+                    500,
+                )
+        finally:
+            _restore_selection(previous_selection, previous_active)
+    order = [m.name for m in obj.modifiers]
+    final_index = order.index(modifier.name)
+    return {
+        "object_name": obj.name,
+        "modifier_name": modifier.name,
+        "direction": direction,
+        "old_index": old_index,
+        "index": final_index,
+        "order": order,
+    }
+
+
+def _mesh_geometry_changed(
+    obj: Any, before_coords: list[Any], before_counts: dict[str, int]
+) -> bool:
+    after_counts = _mesh_counts_payload(obj)
+    if after_counts != before_counts:
+        return True
+    if obj.type != "MESH":
+        return False
+    after_coords = [tuple(round(c, 5) for c in v.co) for v in obj.data.vertices]
+    return after_coords != before_coords
+
+
+def _apply_modifier_tool(params: dict[str, Any]) -> dict[str, Any]:
+    obj, modifier = _get_modifier_target(params, "apply_modifier")
+    as_shapekey = params.get("as_shapekey", False)
+    keep_modifier = params.get("keep_modifier", False)
+    if not isinstance(as_shapekey, bool):
+        raise CommandError("InvalidParams", "as_shapekey must be a boolean.", 400)
+    if not isinstance(keep_modifier, bool):
+        raise CommandError("InvalidParams", "keep_modifier must be a boolean.", 400)
+    _raise_if_hidden(obj, "apply_modifier")
+    _raise_if_shared_data(obj, "apply a modifier to")
+    if obj.type == "MESH" and (obj.data is None or len(obj.data.vertices) == 0):
+        raise CommandError(
+            "EmptyMesh", f"Mesh object '{obj.name}' has no geometry to apply a modifier to.", 400
+        )
+    if as_shapekey and obj.type != "MESH":
+        raise CommandError(
+            "InvalidObjectType",
+            f"apply_modifier as_shapekey requires a MESH object; '{obj.name}' is {obj.type}.",
+            400,
+        )
+    modifier_name = modifier.name
+    modifier_type = modifier.type
+    index = obj.modifiers.find(modifier_name)
+    warning = None
+    if index > 0:
+        warning = (
+            f"Applying modifier '{modifier_name}' at stack index {index} is not first; "
+            "the resulting geometry may differ from the evaluated modifier stack."
+        )
+    before_counts = _mesh_counts_payload(obj)
+    before_coords = (
+        [tuple(round(c, 5) for c in v.co) for v in obj.data.vertices]
+        if obj.type == "MESH"
+        else []
+    )
+    before_bounds = _bounds_for(obj)
+    previous_selection = list(bpy.context.selected_objects)
+    previous_active = bpy.context.view_layer.objects.active
+    bpy.ops.object.select_all(action="DESELECT")
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
+    shape_key_name: str | None = None
+    kept_modifier_name: str | None = None
+    try:
+        if as_shapekey:
+            existing_keys = (
+                {key.name for key in obj.data.shape_keys.key_blocks}
+                if obj.data.shape_keys is not None
+                else set()
+            )
+            try:
+                shape_result = bpy.ops.object.modifier_apply_as_shapekey(
+                    modifier=modifier_name, keep_modifier=keep_modifier
+                )
+            except Exception as exc:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Cannot apply modifier '{modifier_name}' as shape key on '{obj.name}': {exc}. "
+                    "Only deforming modifiers (DISPLACE, WAVE, SIMPLE_DEFORM) can be applied as "
+                    "shape keys; use as_shapekey=false for topology-changing modifiers.",
+                    400,
+                ) from exc
+            if "FINISHED" not in shape_result:
+                raise CommandError(
+                    "ShapeKeyApplyFailed",
+                    f"Blender did not apply modifier '{modifier_name}' as a shape key.",
+                    500,
+                )
+            keys = list(obj.data.shape_keys.key_blocks) if obj.data.shape_keys else []
+            new_keys = [key.name for key in keys if key.name not in existing_keys]
+            shape_key_name = new_keys[-1] if new_keys else (keys[-1].name if keys else None)
+            if keep_modifier and obj.modifiers.get(modifier_name) is not None:
+                kept_modifier_name = modifier_name
+        else:
+            copy_modifier = None
+            if keep_modifier:
+                before_names = {m.name for m in obj.modifiers}
+                copy_result = bpy.ops.object.modifier_copy(modifier=modifier_name)
+                if "FINISHED" not in copy_result:
+                    raise CommandError(
+                        "ModifierCopyFailed",
+                        f"Blender could not copy modifier '{modifier_name}' before applying it.",
+                        500,
+                    )
+                copies = [m for m in obj.modifiers if m.name not in before_names]
+                if not copies:
+                    raise CommandError(
+                        "ModifierCopyFailed",
+                        f"Could not locate the retained copy of modifier '{modifier_name}'.",
+                        500,
+                    )
+                copy_modifier = copies[-1]
+            try:
+                apply_result = bpy.ops.object.modifier_apply(modifier=modifier_name)
+            except Exception as exc:
+                if copy_modifier is not None:
+                    with contextlib.suppress(Exception):
+                        obj.modifiers.remove(copy_modifier)
+                raise CommandError(
+                    "ModifierApplyFailed",
+                    f"Could not apply modifier '{modifier_name}' on '{obj.name}': {exc}.",
+                    400,
+                ) from exc
+            if "FINISHED" not in apply_result:
+                if copy_modifier is not None:
+                    with contextlib.suppress(Exception):
+                        obj.modifiers.remove(copy_modifier)
+                raise CommandError(
+                    "ModifierApplyFailed",
+                    f"Blender did not apply modifier '{modifier_name}' on '{obj.name}'.",
+                    500,
+                )
+            if copy_modifier is not None:
+                copy_modifier.name = modifier_name
+                kept_modifier_name = copy_modifier.name
+    finally:
+        _restore_selection(previous_selection, previous_active)
+    after_counts = _mesh_counts_payload(obj)
+    after_bounds = _bounds_for(obj)
+    geometry_changed = _mesh_geometry_changed(obj, before_coords, before_counts)
+    return {
+        "object_name": obj.name,
+        "modifier_name": modifier_name,
+        "modifier_type": modifier_type,
+        "applied": True,
+        "as_shapekey": as_shapekey,
+        "applied_as_shapekey": as_shapekey,
+        "keep_modifier": keep_modifier,
+        "kept_modifier_name": kept_modifier_name,
+        "shape_key": shape_key_name,
+        "geometry_changed": geometry_changed,
+        "warning": warning,
+        "warnings": [warning] if warning else [],
+        "vertices_before": before_counts.get("vertices", 0),
+        "vertices_after": after_counts.get("vertices", 0),
+        "edges_before": before_counts.get("edges", 0),
+        "edges_after": after_counts.get("edges", 0),
+        "faces_before": before_counts.get("faces", 0),
+        "faces_after": after_counts.get("faces", 0),
+        "bounds_before": before_bounds,
+        "bounds_after": after_bounds,
+    }
+
+
 def _generic_object_tool(tool: str, params: dict[str, Any]) -> Any:
     if tool == "set_active_camera" or tool == "set_render_camera":
         scene = bpy.context.scene
@@ -2645,55 +3294,17 @@ def _generic_object_tool(tool: str, params: dict[str, Any]) -> Any:
             "value": getattr(light.data, property_name),
         }
     if tool == "add_modifier":
-        obj = _object(params.get("object_name") or params["name"])
-        mod_type = params.get("modifier_type") or params.get("type")
-        if not mod_type:
-            raise CommandError("InvalidParameters", "Modifier type is required.")
-        modifier = obj.modifiers.new(params.get("name", mod_type), mod_type)
-        for key, value in params.get("properties", {}).items():
-            setattr(modifier, key, value)
-        return {"object_name": obj.name, "modifier_name": modifier.name, "type": modifier.type}
-    if tool in {"set_modifier_property", "apply_modifier", "remove_modifier", "reorder_modifier"}:
-        obj = _object(params["object_name"])
-        modifier = obj.modifiers.get(params["modifier_name"])
-        if modifier is None:
-            raise CommandError("ModifierNotFound", f"Modifier '{params['modifier_name']}' does not exist.", 404)
-        bpy.context.view_layer.objects.active = obj
-        if tool == "set_modifier_property":
-            prop_name = params.get("property_name") or params.get("property")
-            if not prop_name:
-                raise CommandError("InvalidParameters", "Property name is required.")
-            setattr(modifier, prop_name, params["value"])
-        elif tool == "apply_modifier":
-            bpy.ops.object.modifier_apply(modifier=modifier.name)
-        elif tool == "remove_modifier":
-            obj.modifiers.remove(modifier)
-        elif tool == "reorder_modifier":
-            direction = params.get("direction", "UP").upper()
-            idx = obj.modifiers.find(modifier.name)
-            if direction == "UP":
-                target_idx = max(0, idx - 1)
-            elif direction == "DOWN":
-                target_idx = min(len(obj.modifiers) - 1, idx + 1)
-            elif direction == "TOP":
-                target_idx = 0
-            elif direction == "BOTTOM":
-                target_idx = len(obj.modifiers) - 1
-            elif direction == "INDEX":
-                target_idx = params.get("index")
-                if target_idx is None:
-                    raise CommandError("InvalidParameters", "Index is required for direction INDEX.")
-            else:
-                raise CommandError("InvalidParameters", f"Unsupported direction '{direction}'")
-            bpy.ops.object.modifier_move_to_index(modifier=modifier.name, index=target_idx)
-            return {"object_name": obj.name, "modifier_name": modifier.name, "direction": direction, "index": target_idx}
-        return {"object_name": obj.name, "modifier_name": params["modifier_name"]}
+        return _add_modifier_tool(params)
+    if tool == "set_modifier_property":
+        return _set_modifier_property_tool(params)
+    if tool == "apply_modifier":
+        return _apply_modifier_tool(params)
+    if tool == "remove_modifier":
+        return _remove_modifier_tool(params)
+    if tool == "reorder_modifier":
+        return _reorder_modifier_tool(params)
     if tool == "list_modifiers":
-        name = params.get("object_name") or params.get("name")
-        if not name:
-            raise CommandError("InvalidParameters", "Object name is required.")
-        obj = _object(name)
-        return [{"name": modifier.name, "type": modifier.type} for modifier in obj.modifiers]
+        return _list_modifiers_tool(params)
     if tool == "insert_keyframe":
         name = params.get("object_name") or params.get("name")
         obj = _object(name)
@@ -2995,16 +3606,24 @@ def create_primitive(params: dict[str, Any]) -> dict[str, Any]:
     elif primitive_type == "torus":
         major_segments = segments
         minor_segments = max(8, segments // 3)
-        minor_radius = max(0.01, abs(size[2]) / 2.0)
         bpy.ops.mesh.primitive_torus_add(
-            major_radius=radius,
-            minor_radius=minor_radius,
+            major_radius=1.0,
+            minor_radius=0.25,
             major_segments=major_segments,
             minor_segments=minor_segments,
             location=(0.0, 0.0, 0.0),
             rotation=(0.0, 0.0, 0.0),
         )
         obj = bpy.context.object
+        local_bounds = _local_mesh_dimensions(obj)
+        target_x = 2.0 * radius if radius_explicit else abs(size[0])
+        target_y = 2.0 * radius if radius_explicit else abs(size[1])
+        target_z = abs(depth) if depth_explicit else abs(size[2])
+        obj.scale = (
+            target_x / max(local_bounds[0], 1e-9),
+            target_y / max(local_bounds[1], 1e-9),
+            target_z / max(local_bounds[2], 1e-9),
+        )
         _center_object_origin(obj)
     elif primitive_type == "monkey":
         if "primitive_monkey_add" not in dir(bpy.ops.mesh):
@@ -4355,63 +4974,125 @@ def compare_silhouette_bounds(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def create_rounded_box(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a rounded box with bevel and weighted normals."""
+    """Create a rounded box with editable bevel and weighted normals."""
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    location = _parse_vector3(params.get("location", (0.0, 0.0, 0.0)), "location")
+    size = _parse_vector3(params.get("size", (1.0, 1.0, 1.0)), "size")
+    if any(abs(component) <= 1e-12 for component in size):
+        raise CommandError("InvalidParams", "size components must be non-zero.", 400)
+    bevel = _require_number(params.get("bevel", 0.05), "bevel", nonnegative=True)
+    segments = _require_integer(params.get("segments", 3), "segments", minimum=1)
+    if segments > 32:
+        raise CommandError("InvalidParams", "segments must be at most 32.", 400)
+    metadata = params.get("metadata", {})
+    if not isinstance(metadata, dict):
+        raise CommandError("InvalidParams", "metadata must be an object/dict.", 400)
+    material_name = params.get("material_name")
+    material = None
+    if material_name is not None:
+        if not isinstance(material_name, str) or not material_name.strip():
+            raise CommandError("InvalidParams", "material_name must be non-empty.", 400)
+        material = _material(material_name)
     result = create_primitive(
         {
             "type": "beveled_box",
-            "name": params["name"],
-            "location": params.get("location", (0, 0, 0)),
-            "size": params.get("size", (1, 1, 1)),
-            "bevel": params.get("bevel", 0.05),
-            "metadata": params.get("metadata", {}),
+            "name": name,
+            "location": location,
+            "size": size,
+            "bevel": bevel,
+            "metadata": metadata,
         }
     )
-    obj = _object(params["name"])
-    _assign_material_if_available(obj, params.get("material_name"))
+    obj = _object(result["name"])
+    if material is not None:
+        obj.data.materials.append(material)
     for modifier in obj.modifiers:
         if modifier.type == "BEVEL":
-            modifier.segments = params.get("segments", 3)
-    return result
+            modifier.segments = segments
+    bpy.context.view_layer.update()
+    return {
+        **result,
+        "bounds": _bounds_for(obj),
+        "material_name": material.name if material is not None else None,
+        "segments": segments,
+    }
 
 
 def create_tapered_cylinder(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a tapered cylinder or cone frustum."""
+    """Create a validated tapered cylinder or cone frustum."""
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    location = _parse_vector3(params.get("location", (0.0, 0.0, 0.0)), "location")
+    radius_bottom = _require_number(params.get("radius_bottom"), "radius_bottom", positive=True)
+    radius_top = _require_number(params.get("radius_top"), "radius_top", nonnegative=True)
+    depth = _require_number(params.get("depth"), "depth", positive=True)
+    vertices = _require_integer(params.get("vertices", 48), "vertices", minimum=3)
+    if vertices > 256:
+        raise CommandError("InvalidParams", "vertices must be at most 256.", 400)
+    bevel_width = _require_number(params.get("bevel", 0.0), "bevel", nonnegative=True)
+    material_name = params.get("material_name")
+    material = None
+    if material_name is not None:
+        if not isinstance(material_name, str) or not material_name.strip():
+            raise CommandError("InvalidParams", "material_name must be non-empty.", 400)
+        material = _material(material_name)
     bpy.ops.mesh.primitive_cone_add(
-        vertices=params.get("vertices", 48),
-        radius1=params["radius_bottom"],
-        radius2=params["radius_top"],
-        depth=params["depth"],
-        location=params.get("location", (0, 0, 0)),
+        vertices=vertices,
+        radius1=radius_bottom,
+        radius2=radius_top,
+        depth=depth,
+        location=location,
     )
     obj = bpy.context.object
-    obj.name = params["name"]
-    _assign_material_if_available(obj, params.get("material_name"))
-    if params.get("bevel", 0) > 0:
+    obj.name = name
+    if material is not None:
+        obj.data.materials.append(material)
+    if bevel_width > 0:
         bevel = obj.modifiers.new("MCP_Taper_Bevel", "BEVEL")
-        bevel.width = params["bevel"]
+        bevel.width = bevel_width
         bevel.segments = 2
         obj.modifiers.new("MCP_Weighted_Normals", "WEIGHTED_NORMAL")
-    return {**_object_summary(obj), "bounds": _bounds_for(obj)}
+    bpy.context.view_layer.update()
+    return {
+        **_object_summary(obj),
+        "bounds": _bounds_for(obj),
+        "vertices": len(obj.data.vertices),
+        "modifiers": [modifier.name for modifier in obj.modifiers],
+        "material_name": material.name if material is not None else None,
+    }
 
 
 def create_capsule_segment(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a capsule segment from cylinder and sphere caps."""
-    axis = params.get("axis", "Z")
-    radius = params["radius"]
-    length = params["length"]
-    loc = Vector(params.get("location", (0, 0, 0)))
+    """Create a validated capsule body and spherical caps along an axis."""
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    radius = _require_number(params.get("radius"), "radius", positive=True)
+    length = _require_number(params.get("length"), "length", positive=True)
+    axis_raw = params.get("axis", "Z")
+    if not isinstance(axis_raw, str) or axis_raw.upper() not in {"X", "Y", "Z"}:
+        raise CommandError("InvalidParams", "axis must be X, Y, or Z.", 400)
+    axis = axis_raw.upper()
+    location = _parse_vector3(params.get("location", (0.0, 0.0, 0.0)), "location")
+    material_name = params.get("material_name")
+    body_material = None
+    if material_name is not None:
+        if not isinstance(material_name, str) or not material_name.strip():
+            raise CommandError("InvalidParams", "material_name must be non-empty.", 400)
+        body_material = _material(material_name)
+    else:
+        body_material = bpy.data.materials.new(f"{name}_Material")
+    loc = Vector(location)
     rotation = {
-        "X": (0, math.radians(90), 0),
-        "Y": (math.radians(90), 0, 0),
-        "Z": (0, 0, 0),
+        "X": (0.0, math.radians(90), 0.0),
+        "Y": (math.radians(90), 0.0, 0.0),
+        "Z": (0.0, 0.0, 0.0),
     }[axis]
-    body_material = (
-        _material(params["material_name"])
-        if params.get("material_name")
-        else bpy.data.materials.new(f"{params['name']}_Material")
-    )
     body = _cyl(
-        f"{params['name']}.Body",
+        f"{name}.Body",
         loc,
         radius,
         max(0.001, length - 2 * radius),
@@ -4420,151 +5101,319 @@ def create_capsule_segment(params: dict[str, Any]) -> dict[str, Any]:
         rotation,
     )
     direction = {"X": Vector((1, 0, 0)), "Y": Vector((0, 1, 0)), "Z": Vector((0, 0, 1))}[axis]
-    material = body.data.materials[0] if body.data.materials else body_material
     cap_a = _sphere(
-        f"{params['name']}.Cap_A",
+        f"{name}.Cap_A",
         loc + direction * (length / 2 - radius),
         radius,
-        material,
+        body_material,
     )
     cap_b = _sphere(
-        f"{params['name']}.Cap_B",
+        f"{name}.Cap_B",
         loc - direction * (length / 2 - radius),
         radius,
-        material,
+        body_material,
     )
-    return {"name": params["name"], "parts": [body.name, cap_a.name, cap_b.name]}
+    bpy.context.view_layer.update()
+    return {
+        "name": name,
+        "parts": [body.name, cap_a.name, cap_b.name],
+        "radius": radius,
+        "length": length,
+        "axis": axis,
+        "material_name": body_material.name,
+    }
 
 
 def create_panel_seam(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a panel seam as a thin detail strip."""
-    material = (
-        _material(params["material_name"])
-        if params.get("material_name")
-        else bpy.data.materials.new(f"{params['name']}_Material")
-    )
+    """Create a panel seam strip with seam_width-aware thickness and targets."""
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    location = _parse_vector3(params.get("location"), "location")
+    size = _parse_vector3(params.get("size"), "size")
+    if any(abs(component) <= 1e-12 for component in size):
+        raise CommandError("InvalidParams", "size components must be non-zero.", 400)
+    orientation = _parse_vector3(params.get("orientation", (0.0, 0.0, 0.0)), "orientation")
+    seam_width = _require_number(params.get("seam_width", 0.02), "seam_width", positive=True)
+    target_name = params.get("target_name")
+    target_obj = None
+    if target_name is not None:
+        if not isinstance(target_name, str) or not target_name.strip():
+            raise CommandError("InvalidParams", "target_name must be non-empty.", 400)
+        target_obj = _object(target_name)
+    material_name = params.get("material_name")
+    material = None
+    if material_name is not None:
+        if not isinstance(material_name, str) or not material_name.strip():
+            raise CommandError("InvalidParams", "material_name must be non-empty.", 400)
+        material = _material(material_name)
+    effective_y = max(0.001, abs(size[1]) + seam_width - 0.02)
     obj = _cube(
-        params["name"],
-        params["location"],
-        params["size"],
+        name,
+        location,
+        (abs(size[0]), effective_y, abs(size[2])),
         material,
-        params.get("orientation", (0, 0, 0)),
+        orientation,
     )
     obj["mcp:role"] = "panel_seam"
-    if params.get("target_name"):
-        _parent_keep_world_transform(obj, _object(params["target_name"]))
-    return {**_object_summary(obj), "bounds": _bounds_for(obj)}
+    if target_obj is not None:
+        _parent_keep_world_transform(obj, target_obj)
+    bpy.context.view_layer.update()
+    return {
+        **_object_summary(obj),
+        "bounds": _bounds_for(obj),
+        "role": "panel_seam",
+        "seam_width": seam_width,
+        "material_name": material.name if material is not None else None,
+        "target_name": target_obj.name if target_obj is not None else None,
+    }
 
 
 def create_ring_joint(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a torus ring joint."""
-    material = (
-        _material(params["material_name"])
-        if params.get("material_name")
-        else bpy.data.materials.new(f"{params['name']}_Material")
-    )
-    obj = _torus(
-        params["name"],
-        params["location"],
-        params["major_radius"],
-        params["minor_radius"],
-        material,
-        params.get("orientation", (0, 0, 0)),
-    )
+    """Create a validated torus ring joint with world placement and orientation."""
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    location = _parse_vector3(params.get("location"), "location")
+    orientation = _parse_vector3(params.get("orientation", (0.0, 0.0, 0.0)), "orientation")
+    major_radius = _require_number(params.get("major_radius"), "major_radius", positive=True)
+    minor_radius = _require_number(params.get("minor_radius"), "minor_radius", positive=True)
+    material_name = params.get("material_name")
+    material = None
+    if material_name is not None:
+        if not isinstance(material_name, str) or not material_name.strip():
+            raise CommandError("InvalidParams", "material_name must be non-empty.", 400)
+        material = _material(material_name)
+    else:
+        material = bpy.data.materials.new(f"{name}_Material")
+    obj = _torus(name, location, major_radius, minor_radius, material, orientation)
     obj["mcp:role"] = "ring_joint"
-    return _object_summary(obj)
+    bpy.context.view_layer.update()
+    return {
+        **_object_summary(obj),
+        "bounds": _bounds_for(obj),
+        "role": "ring_joint",
+        "major_radius": major_radius,
+        "minor_radius": minor_radius,
+        "material_name": material.name,
+    }
 
 
 def create_slot_cut(params: dict[str, Any]) -> dict[str, Any]:
-    """Create and optionally apply a Boolean rectangular slot."""
+    """Create a rectangular cutter and optionally apply a Boolean cut."""
+    target_name = params.get("target")
+    if not isinstance(target_name, str) or not target_name.strip():
+        raise CommandError("InvalidParams", "target must be a non-empty object name.", 400)
+    target = _object(target_name)
+    _validate_mesh_target(target, "create_slot_cut")
+    name = params.get("name", "Slot_Cutter")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    location = _parse_vector3(params.get("location"), "location")
+    size = _parse_vector3(params.get("size"), "size")
+    if any(abs(component) <= 1e-12 for component in size):
+        raise CommandError("InvalidParams", "size components must be non-zero.", 400)
+    apply_value = params.get("apply", True)
+    if not isinstance(apply_value, bool):
+        raise CommandError("InvalidParams", "apply must be a boolean.", 400)
+    keep_cutter = params.get("keep_cutter", False)
+    if not isinstance(keep_cutter, bool):
+        raise CommandError("InvalidParams", "keep_cutter must be a boolean.", 400)
+    if apply_value:
+        _raise_if_shared_data(target, "cut a slot in")
     cutter = _cube(
-        params.get("name", "Slot_Cutter"),
-        params["location"],
-        params["size"],
-        bpy.data.materials.new(f"{params.get('name', 'Slot_Cutter')}_Material"),
+        name,
+        location,
+        size,
+        bpy.data.materials.new(f"{name}_Material"),
     )
     cutter.display_type = "WIRE"
     cutter.hide_render = True
-    if params.get("apply", True):
-        return boolean_operation(
+    if not apply_value:
+        bpy.context.view_layer.update()
+        return {
+            "cutter": cutter.name,
+            "target": target.name,
+            "applied": False,
+            "cutter_removed": False,
+            "bounds": _bounds_for(cutter),
+        }
+    try:
+        result = boolean_operation(
             {
-                "target": params["target"],
+                "target": target.name,
                 "cutter": cutter.name,
                 "operation": "DIFFERENCE",
                 "apply": True,
-                "keep_cutter": params.get("keep_cutter", False),
+                "keep_cutter": keep_cutter,
             }
         )
-    return {"cutter": cutter.name, "target": params["target"], "applied": False}
+    except Exception:
+        if cutter.name in bpy.data.objects:
+            cutter_data = cutter.data
+            bpy.data.objects.remove(cutter, do_unlink=True)
+            if cutter_data is not None and cutter_data.users == 0:
+                bpy.data.meshes.remove(cutter_data)
+        raise
+    return result
 
 
 def add_screw_array(params: dict[str, Any]) -> dict[str, Any]:
-    """Place screw heads at points."""
-    material = (
-        _material(params["material_name"])
-        if params.get("material_name")
-        else bpy.data.materials.new(f"{params.get('name_prefix', 'Screw')}_Material")
-    )
+    """Place validated screw/bolt heads and slots at world-space points."""
+    name_prefix = params.get("name_prefix", "Screw")
+    if not isinstance(name_prefix, str) or not name_prefix.strip():
+        raise CommandError("InvalidParams", "name_prefix must be a non-empty string.", 400)
+    raw_points = params.get("points")
+    if not isinstance(raw_points, list) or not raw_points:
+        raise CommandError(
+            "InvalidParams",
+            "points must be a non-empty list of XYZ coordinates in meters (X/Y/Z, Z up).",
+            400,
+        )
+    points = [_parse_vector3(point, f"points[{index}]") for index, point in enumerate(raw_points)]
+    radius = _require_number(params.get("radius", 0.08), "radius", positive=True)
+    depth = _require_number(params.get("depth", 0.035), "depth", positive=True)
+    material_name = params.get("material_name")
+    if material_name is not None:
+        if not isinstance(material_name, str) or not material_name.strip():
+            raise CommandError("InvalidParams", "material_name must be non-empty.", 400)
+        material = _material(material_name)
+    else:
+        material = bpy.data.materials.new(f"{name_prefix}_Material")
     created = []
-    for index, point in enumerate(params["points"], 1):
+    for index, point in enumerate(points, 1):
         head = _cyl(
-            f"{params.get('name_prefix', 'Screw')}_{index:03d}",
+            f"{name_prefix}_{index:03d}",
             point,
-            params.get("radius", 0.08),
-            params.get("depth", 0.035),
+            radius,
+            depth,
             material,
             32,
         )
         slot = _cube(
             f"{head.name}_Slot",
-            (point[0], point[1], point[2] + params.get("depth", 0.035) / 2),
-            (params.get("radius", 0.08) * 1.3, 0.018, 0.012),
+            (point[0], point[1], point[2] + depth / 2),
+            (radius * 1.3, 0.018, 0.012),
             material,
         )
         created.extend([head.name, slot.name])
-    return {"created": created}
+    return {
+        "created": created,
+        "count": len(created),
+        "points": len(points),
+        "radius": radius,
+        "depth": depth,
+        "material_name": material.name,
+    }
 
 
 def add_vent_grille(params: dict[str, Any]) -> dict[str, Any]:
-    """Create repeated vent slats."""
-    material = (
-        _material(params["material_name"])
-        if params.get("material_name")
-        else bpy.data.materials.new(f"{params['name']}_Material")
-    )
-    axis = _axis_index(params.get("axis", "X"))
-    base = Vector(params["location"])
+    """Create validated repeated vent slats along a world-space axis."""
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    location = _parse_vector3(params.get("location"), "location")
+    slat_count = _require_integer(params.get("slat_count"), "slat_count", minimum=1)
+    if slat_count > 200:
+        raise CommandError("InvalidParams", "slat_count must be at most 200.", 400)
+    slat_size = _parse_vector3(params.get("slat_size"), "slat_size")
+    if any(abs(component) <= 1e-12 for component in slat_size):
+        raise CommandError("InvalidParams", "slat_size components must be non-zero.", 400)
+    spacing = _require_number(params.get("spacing"), "spacing", positive=True)
+    axis_raw = params.get("axis", "X")
+    if not isinstance(axis_raw, str) or axis_raw.upper() not in {"X", "Y", "Z"}:
+        raise CommandError("InvalidParams", "axis must be X, Y, or Z.", 400)
+    axis = _axis_index(axis_raw.upper())
+    material_name = params.get("material_name")
+    if material_name is not None:
+        if not isinstance(material_name, str) or not material_name.strip():
+            raise CommandError("InvalidParams", "material_name must be non-empty.", 400)
+        material = _material(material_name)
+    else:
+        material = bpy.data.materials.new(f"{name}_Material")
+    base = Vector(location)
     created = []
-    count = params["slat_count"]
-    start = -((count - 1) * params["spacing"]) / 2
-    for index in range(count):
+    start = -((slat_count - 1) * spacing) / 2
+    for index in range(slat_count):
         loc = base.copy()
-        loc[axis] += start + index * params["spacing"]
+        loc[axis] += start + index * spacing
         obj = _cube(
-            f"{params['name']}_Slat_{index + 1:03d}",
+            f"{name}_Slat_{index + 1:03d}",
             loc,
-            params["slat_size"],
+            slat_size,
             material,
         )
         created.append(obj.name)
-    return {"created": created, "count": len(created)}
+    return {
+        "created": created,
+        "count": len(created),
+        "axis": axis_raw.upper(),
+        "spacing": spacing,
+        "slat_size": list(slat_size),
+        "material_name": material.name,
+    }
 
 
 def apply_weighted_normals(params: dict[str, Any]) -> dict[str, Any]:
-    """Add weighted normal modifiers."""
+    """Add validated weighted_normal modifiers without changing base geometry."""
+    raw_objects = params.get("objects")
+    if not isinstance(raw_objects, list) or not raw_objects:
+        raise CommandError(
+            "InvalidParams",
+            "objects must be a non-empty list of mesh object names.",
+            400,
+        )
+    if any(not isinstance(name, str) or not name.strip() for name in raw_objects):
+        raise CommandError("InvalidParams", "objects must contain non-empty strings.", 400)
+    if len(set(raw_objects)) != len(raw_objects):
+        raise CommandError("InvalidParams", "objects must not contain duplicates.", 400)
+    keep_sharp = params.get("keep_sharp", True)
+    if not isinstance(keep_sharp, bool):
+        raise CommandError("InvalidParams", "keep_sharp must be a boolean.", 400)
+    weight = _require_integer(params.get("weight", 50), "weight", minimum=1)
+    if weight > 100:
+        raise CommandError("InvalidParams", "weight must be between 1 and 100.", 400)
+    objects = [_object(name) for name in raw_objects]
+    for obj in objects:
+        _validate_mesh_target(obj, "apply_weighted_normals")
     updated = []
-    for name in params["objects"]:
-        obj = _object(name)
+    for obj in objects:
         modifier = obj.modifiers.new("MCP_Weighted_Normals", "WEIGHTED_NORMAL")
-        modifier.keep_sharp = params.get("keep_sharp", True)
-        modifier.weight = params.get("weight", 50)
-        updated.append({"name": obj.name, "modifier": modifier.name})
-    return {"objects": updated}
+        modifier.keep_sharp = keep_sharp
+        modifier.weight = weight
+        updated.append(
+            {
+                "name": obj.name,
+                "modifier": modifier.name,
+                "type": modifier.type,
+                "keep_sharp": modifier.keep_sharp,
+                "weight": modifier.weight,
+            }
+        )
+    return {"objects": updated, "count": len(updated)}
 
 
 def add_support_loops(params: dict[str, Any]) -> dict[str, Any]:
-    """Add a narrow bevel as support-loop equivalent."""
-    return bevel_edges({"object_name": params["object_name"], "width": params["width"], "segments": params.get("segments", 1), "apply": params.get("apply", False), "modifier_name": "MCP_Support_Loops"})
+    """Add or apply a bevel modifier as a support-loop equivalent."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name.strip():
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    width = _require_number(params.get("width"), "width", positive=True)
+    segments = _require_integer(params.get("segments", 1), "segments", minimum=1)
+    if segments > 8:
+        raise CommandError("InvalidParams", "segments must be between 1 and 8.", 400)
+    apply_value = params.get("apply", False)
+    if not isinstance(apply_value, bool):
+        raise CommandError("InvalidParams", "apply must be a boolean.", 400)
+    return bevel_edges(
+        {
+            "object_name": object_name,
+            "width": width,
+            "segments": segments,
+            "apply": apply_value,
+            "modifier_name": "MCP_Support_Loops",
+        }
+    )
 
 
 def create_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
@@ -7013,35 +7862,129 @@ def pose_bone(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def apply_displacement_map(params: dict[str, Any]) -> dict[str, Any]:
-    obj = _object(params["object_name"])
-    if obj.type != 'MESH':
-        raise CommandError("InvalidObjectType", f"Object '{obj.name}' is not a mesh.")
-        
-    texture_type = params.get("texture_type", "CLOUDS").upper()
-    strength = float(params.get("strength", 0.5))
-    mid_level = float(params.get("mid_level", 0.5))
-    
+    """Add an editable Displace modifier with a procedural or image texture."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name:
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    if obj.type != "MESH":
+        raise CommandError(
+            "InvalidObjectType",
+            f"apply_displacement_map requires a MESH object; '{obj.name}' is {obj.type}.",
+            400,
+        )
+    if obj.data is None or len(obj.data.vertices) == 0:
+        raise CommandError(
+            "EmptyMesh", f"Mesh object '{obj.name}' has no geometry for displacement.", 400
+        )
+    strength = _require_number(params.get("strength", 0.5), "strength")
+    mid_level = _require_number(params.get("mid_level", 0.5), "mid_level")
+    raw_texture_type = params.get("texture_type", "CLOUDS")
+    if not isinstance(raw_texture_type, str) or not raw_texture_type:
+        raise CommandError("InvalidParams", "texture_type must be a non-empty string.", 400)
+    texture_type = raw_texture_type.upper()
+    valid_texture_types = [
+        "CLOUDS",
+        "VORONOI",
+        "MUSGRAVE",
+        "DISTORTED_NOISE",
+        "MAGIC",
+        "MARBLE",
+        "WOOD",
+        "IMAGE",
+    ]
+    if texture_type not in valid_texture_types:
+        raise CommandError(
+            "InvalidParams",
+            f"Unsupported texture_type '{raw_texture_type}'. Valid options: {valid_texture_types}.",
+            400,
+        )
+    image_path = params.get("image_path")
+    uv_map = params.get("uv_map")
+    if image_path is not None and (not isinstance(image_path, str) or not image_path.strip()):
+        raise CommandError("InvalidParams", "image_path must be non-empty when provided.", 400)
+    if uv_map is not None and (not isinstance(uv_map, str) or not uv_map.strip()):
+        raise CommandError("InvalidParams", "uv_map must be non-empty when provided.", 400)
+    image_mode = texture_type == "IMAGE" or image_path is not None
+    selected_uv: str | None = None
+    loaded_image: Any = None
+    if image_mode:
+        if image_path is None:
+            raise CommandError(
+                "InvalidParams",
+                "image_path is required for IMAGE texture_type; provide an existing image file.",
+                400,
+            )
+        if not os.path.isfile(bpy.path.abspath(image_path)):
+            raise CommandError(
+                "FileNotFound",
+                f"Displacement image file '{image_path}' does not exist; "
+                "provide an existing image file.",
+                404,
+            )
+        uv_layers = obj.data.uv_layers
+        if len(uv_layers) == 0:
+            raise CommandError(
+                "MissingUV",
+                f"Mesh '{obj.name}' has no UV map; unwrap/create UVs before applying image "
+                f"displacement '{image_path}'.",
+                400,
+            )
+        available_uvs = [layer.name for layer in uv_layers]
+        if uv_map is not None:
+            if uv_map not in available_uvs:
+                raise CommandError(
+                    "InvalidParams",
+                    f"UV map '{uv_map}' not found on '{obj.name}'; "
+                    f"available UV maps: {available_uvs}.",
+                    400,
+                )
+            selected_uv = uv_map
+        else:
+            active = uv_layers.active
+            selected_uv = active.name if active is not None else available_uvs[0]
+        try:
+            loaded_image = bpy.data.images.load(bpy.path.abspath(image_path), check_existing=True)
+        except Exception as exc:
+            raise CommandError(
+                "InvalidImage", f"Could not load displacement image '{image_path}': {exc}", 400
+            ) from exc
+        texture_type = "IMAGE"
     tex_name = f"DisplaceTex_{obj.name}"
-    if tex_name in bpy.data.textures:
-        tex = bpy.data.textures[tex_name]
-    else:
+    tex = bpy.data.textures.get(tex_name)
+    if tex is not None and tex.type != texture_type:
+        bpy.data.textures.remove(tex)
+        tex = None
+    if tex is None:
         tex = bpy.data.textures.new(name=tex_name, type=texture_type)
-        
+    if texture_type == "IMAGE":
+        tex.image = loaded_image
     mod_name = "MCP_Displace"
-    if mod_name in obj.modifiers:
-        mod = obj.modifiers[mod_name]
-    else:
-        mod = obj.modifiers.new(name=mod_name, type='DISPLACE')
-        
+    mod = obj.modifiers.get(mod_name)
+    if mod is not None and mod.type != "DISPLACE":
+        mod = obj.modifiers.new(mod_name, "DISPLACE")
+    elif mod is None:
+        mod = obj.modifiers.new(mod_name, "DISPLACE")
     mod.texture = tex
     mod.strength = strength
     mod.mid_level = mid_level
-    
+    if image_mode:
+        mod.texture_coords = "UV"
+        if hasattr(mod, "uv_layer"):
+            mod.uv_layer = selected_uv or ""
+    bpy.context.view_layer.update()
     return {
         "object_name": obj.name,
         "modifier_name": mod.name,
+        "texture_name": tex.name,
         "texture_type": texture_type,
-        "strength": strength
+        "strength": mod.strength,
+        "mid_level": mod.mid_level,
+        "image_path": image_path if image_mode else None,
+        "uv_layer": selected_uv,
+        "texture_coords": mod.texture_coords,
+        "applied": False,
+        "editable": True,
     }
 
 
