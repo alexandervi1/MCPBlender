@@ -404,7 +404,9 @@ TOOLS: dict[str, ToolDefinition] = {
         "not enough frames (< 180 degrees per frame). LINEAR gives constant angular speed with "
         "no reversals; BEZIER eases between per-frame keys; CONSTANT holds each keyed pose "
         "until the next frame key. Euler behavior is unchanged; current frame is restored and "
-        "repeating does not accumulate keys.",
+        "repeating does not accumulate keys. Existing rotation keyframes outside a shorter "
+        "requested range are never deleted; their frames are reported in warnings/warning and "
+        "out_of_range_rotation_frames.",
         CreateRotationAnimationParams,
         create_rotation_animation,
     ),

@@ -779,61 +779,322 @@ def _landmark_object_name(name: str) -> str:
     return f"Landmark.{name}"
 
 
+def _l11_landmark_logical_name(obj: bpy.types.Object) -> str:
+    raw = obj.get("mcp:landmark_name")
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    return obj.name.removeprefix("Landmark.")
+
+
 def _landmark_data(obj: bpy.types.Object) -> dict[str, Any]:
+    world_location = obj.matrix_world.translation
     return {
-        "name": obj.name.removeprefix("Landmark."),
-        "location": list(obj.location),
-        "category": obj.get("mcp:landmark_category", "default"),
+        "name": _l11_landmark_logical_name(obj),
+        "object_name": obj.name,
+        "location": [float(v) for v in world_location],
+        "local_location": [float(v) for v in obj.location],
+        "category": str(obj.get("mcp:landmark_category", "default")),
         "target_object": obj.get("mcp:target_object"),
         "metadata": _read_metadata(obj, "landmark"),
+        "hidden": bool(obj.hide_viewport or obj.hide_render or obj.hide_get()),
     }
 
 
+def _l11_find_landmark(name: str) -> bpy.types.Object | None:
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "Landmark name must be a non-empty string.", 400)
+    for obj in bpy.data.objects:
+        if obj.get("mcp:is_landmark") is True and _l11_landmark_logical_name(obj) == name:
+            return obj
+    return None
+
+
 def _get_landmark(name: str) -> bpy.types.Object:
-    obj = bpy.data.objects.get(_landmark_object_name(name)) or bpy.data.objects.get(name)
-    if obj is None or not obj.get("mcp:is_landmark"):
+    obj = _l11_find_landmark(name)
+    if obj is None:
         raise CommandError("LandmarkNotFound", f"Landmark '{name}' does not exist.", 404)
     return obj
 
 
-def _create_reference_plane_object(
-    image_path: str,
-    name: str,
+def _l11_allocate_object_name(preferred: str) -> str:
+    if bpy.data.objects.get(preferred) is None:
+        return preferred
+    candidate = f"{preferred}_MCP"
+    if bpy.data.objects.get(candidate) is None:
+        return candidate
+    index = 2
+    while bpy.data.objects.get(f"{candidate}_{index}") is not None:
+        index += 1
+    return f"{candidate}_{index}"
+
+
+def _l11_allocate_collection_name(preferred: str) -> str:
+    if bpy.data.collections.get(preferred) is None:
+        return preferred
+    candidate = f"{preferred}_MCP"
+    if bpy.data.collections.get(candidate) is None:
+        return candidate
+    index = 2
+    while bpy.data.collections.get(f"{candidate}_{index}") is not None:
+        index += 1
+    return f"{candidate}_{index}"
+
+
+def _l11_get_or_create_collection(preferred: str, role: str) -> bpy.types.Collection:
+    for collection in bpy.data.collections:
+        if (
+            collection.get("mcp:tool_collection") is True
+            and collection.get("mcp:collection_role") == role
+        ):
+            return collection
+    name = _l11_allocate_collection_name(preferred)
+    collection = bpy.data.collections.new(name)
+    collection["mcp:tool_collection"] = True
+    collection["mcp:collection_role"] = role
+    bpy.context.scene.collection.children.link(collection)
+    return collection
+
+
+def _l11_allocate_material_name(preferred: str) -> str:
+    if bpy.data.materials.get(preferred) is None:
+        return preferred
+    candidate = f"{preferred}_MCP"
+    if bpy.data.materials.get(candidate) is None:
+        return candidate
+    index = 2
+    while bpy.data.materials.get(f"{candidate}_{index}") is not None:
+        index += 1
+    return f"{candidate}_{index}"
+
+
+def _l11_allocate_mesh_name(preferred: str) -> str:
+    if bpy.data.meshes.get(preferred) is None:
+        return preferred
+    candidate = f"{preferred}_MCP"
+    if bpy.data.meshes.get(candidate) is None:
+        return candidate
+    index = 2
+    while bpy.data.meshes.get(f"{candidate}_{index}") is not None:
+        index += 1
+    return f"{candidate}_{index}"
+
+
+def _l11_safe_vector(value: Any, label: str, length: int, *, nonnegative: bool = False) -> list[float]:
+    if not isinstance(value, list | tuple) or len(value) != length:
+        raise CommandError("InvalidParams", f"{label} must contain {length} numbers.", 400)
+    result: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int | float):
+            raise CommandError("InvalidParams", f"{label} elements must be numbers.", 400)
+        number = float(item)
+        if not math.isfinite(number):
+            raise CommandError("InvalidParams", f"{label} elements must be finite.", 400)
+        if nonnegative and number < 0.0:
+            raise CommandError("InvalidParams", f"{label} elements must be >= 0.", 400)
+        result.append(number)
+    return result
+
+
+def _l11_optional_bool(params: dict[str, Any], key: str, default: bool) -> bool:
+    raw = params.get(key, default)
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise CommandError("InvalidParams", f"{key} must be boolean.", 400)
+    return raw
+
+
+def _l11_require_number(value: Any, label: str, *, minimum: float | None = None,
+                        maximum: float | None = None, strict_min: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise CommandError("InvalidParams", f"{label} must be a finite number.", 400)
+    number = float(value)
+    if not math.isfinite(number):
+        raise CommandError("InvalidParams", f"{label} must be finite.", 400)
+    if minimum is not None:
+        if strict_min and number <= minimum:
+            raise CommandError("InvalidParams", f"{label} must be > {minimum}.", 400)
+        if not strict_min and number < minimum:
+            raise CommandError("InvalidParams", f"{label} must be >= {minimum}.", 400)
+    if maximum is not None and number > maximum:
+        raise CommandError("InvalidParams", f"{label} must be <= {maximum}.", 400)
+    return number
+
+
+def _l11_world_bounds(obj: Any) -> dict[str, Any]:
+    points: list[Any] = []
+    try:
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        try:
+            if mesh is not None and len(mesh.vertices) > 0:
+                points = [evaluated.matrix_world @ vertex.co for vertex in mesh.vertices]
+        finally:
+            evaluated.to_mesh_clear()
+    except Exception:
+        points = []
+    if not points:
+        corners = getattr(obj, "bound_box", None)
+        if corners:
+            points = [obj.matrix_world @ Vector(corner) for corner in corners]
+        else:
+            origin = obj.matrix_world.translation
+            points = [origin.copy()]
+    min_values = [min(point[axis] for point in points) for axis in range(3)]
+    max_values = [max(point[axis] for point in points) for axis in range(3)]
+    center = [(min_values[axis] + max_values[axis]) / 2.0 for axis in range(3)]
+    return {
+        "name": obj.name,
+        "min": min_values,
+        "max": max_values,
+        "center": center,
+        "dimensions": [max_values[axis] - min_values[axis] for axis in range(3)],
+    }
+
+
+def _l11_image_preflight(path: Any, label: str = "image_path") -> tuple[str, Any]:
+    if not isinstance(path, str) or not path.strip():
+        raise CommandError("InvalidParams", f"{label} must be a non-empty path.", 400)
+    absolute = os.path.abspath(path)
+    if not os.path.isfile(absolute):
+        raise CommandError("InvalidImage", f"Image file does not exist: '{path}'.", 400)
+    try:
+        image = bpy.data.images.load(absolute, check_existing=True)
+    except Exception as exc:
+        raise CommandError("InvalidImage", f"Could not load image '{path}': {exc}", 400) from exc
+    if image.size[0] <= 0 or image.size[1] <= 0:
+        raise CommandError("InvalidImage", f"Image '{path}' has invalid dimensions.", 400)
+    return absolute, image
+
+
+def _l11_configure_reference_material(
+    material: Any,
+    image: Any,
+    opacity: float,
+) -> None:
+    material.use_nodes = True
+    material.diffuse_color = (1.0, 1.0, 1.0, opacity)
+    with contextlib.suppress(Exception):
+        material.blend_method = "BLEND"
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    nodes.clear()
+    output = nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    texture = nodes.new("ShaderNodeTexImage")
+    texture.image = image
+    links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    links.new(texture.outputs["Color"], bsdf.inputs["Base Color"])
+    if "Alpha" in bsdf.inputs:
+        bsdf.inputs["Alpha"].default_value = opacity
+
+
+def _l11_apply_reference_lock(obj: Any, locked: bool, hide_select: bool) -> None:
+    if locked:
+        obj.lock_location = (True, True, True)
+        obj.lock_rotation = (True, True, True)
+        obj.lock_scale = (True, True, True)
+        obj.hide_select = bool(hide_select)
+    else:
+        obj.lock_location = (False, False, False)
+        obj.lock_rotation = (False, False, False)
+        obj.lock_scale = (False, False, False)
+        obj.hide_select = False
+
+
+def _l11_ensure_reference_plane(
+    preferred_name: str,
+    key: str,
     view: str,
-    location: tuple[float, float, float],
+    image: Any,
+    image_path: str,
+    location: Any,
     scale: float,
     opacity: float,
-) -> bpy.types.Object:
-    image = bpy.data.images.load(image_path)
-    material = bpy.data.materials.new(f"{name}_Material")
-    material.use_nodes = True
-    material.blend_method = "BLEND"
-    material.diffuse_color = (1, 1, 1, opacity)
-    nodes = material.node_tree.nodes
-    bsdf = nodes.get("Principled BSDF")
-    tex = nodes.new("ShaderNodeTexImage")
-    tex.image = image
-    if bsdf:
-        material.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
-        if "Alpha" in bsdf.inputs:
-            bsdf.inputs["Alpha"].default_value = opacity
-    bpy.ops.mesh.primitive_plane_add(size=scale, location=location)
-    obj = bpy.context.object
-    obj.name = name
-    if view == "FRONT":
-        obj.rotation_euler = (math.radians(90), 0, 0)
-    elif view == "SIDE":
-        obj.rotation_euler = (math.radians(90), 0, math.radians(90))
-    elif view == "TOP":
-        obj.rotation_euler = (0, 0, 0)
-    elif view == "BACK":
-        obj.rotation_euler = (math.radians(90), 0, math.radians(180))
-    obj.data.materials.append(material)
-    obj.show_transparent = True
+    collection: Any,
+    locked: bool,
+    hide_select: bool,
+) -> tuple[Any, bool, Any, list[float], list[float]]:
+    existing = next(
+        (
+            obj
+            for obj in bpy.data.objects
+            if obj.type == "MESH"
+            and obj.get("mcp:reference_plane") is True
+            and obj.get("mcp:reference_key") == key
+        ),
+        None,
+    )
+    reused = existing is not None
+    if existing is None:
+        name = _l11_allocate_object_name(preferred_name)
+        mesh = bpy.data.meshes.new(_l11_allocate_mesh_name(f"{name}_Mesh"))
+        mesh["mcp:reference_mesh"] = True
+        obj = bpy.data.objects.new(name, mesh)
+        collection.objects.link(obj)
+        obj["mcp:reference_plane"] = True
+    else:
+        obj = existing
+        if obj.data is None or obj.type != "MESH":
+            raise CommandError("InvalidObjectType", f"Marked reference '{obj.name}' is not a mesh.", 400)
+        mesh = obj.data
+    image_width, image_height = int(image.size[0]), int(image.size[1])
+    base = float(scale)
+    if image_width >= image_height:
+        width = base
+        height = base * float(image_height) / float(image_width)
+    else:
+        height = base
+        width = base * float(image_width) / float(image_height)
+    vertices = [
+        (-width / 2.0, -height / 2.0, 0.0),
+        (width / 2.0, -height / 2.0, 0.0),
+        (width / 2.0, height / 2.0, 0.0),
+        (-width / 2.0, height / 2.0, 0.0),
+    ]
+    mesh.clear_geometry()
+    mesh.from_pydata(vertices, [], [(0, 1, 2, 3)])
+    mesh.update()
+    material = None
+    stored_material_name = obj.get("mcp:reference_material")
+    if isinstance(stored_material_name, str):
+        candidate = bpy.data.materials.get(stored_material_name)
+        if candidate is not None and candidate.get("mcp:reference_material") is True:
+            material = candidate
+    if material is None and mesh.materials:
+        first = mesh.materials[0]
+        if first is not None and first.get("mcp:reference_material") is True:
+            material = first
+    if material is None:
+        material = bpy.data.materials.new(_l11_allocate_material_name(f"{obj.name}_Material"))
+        material["mcp:reference_material"] = True
+    _l11_configure_reference_material(material, image, opacity)
+    mesh.materials.clear()
+    mesh.materials.append(material)
+    rotations = {
+        "FRONT": (math.radians(90.0), 0.0, 0.0),
+        "SIDE": (math.radians(90.0), 0.0, math.radians(90.0)),
+        "TOP": (0.0, 0.0, 0.0),
+        "BACK": (math.radians(90.0), 0.0, math.radians(180.0)),
+        "CUSTOM": (0.0, 0.0, 0.0),
+    }
+    obj.location = Vector(location)
+    obj.rotation_mode = "XYZ"
+    obj.rotation_euler = rotations[view]
+    obj.scale = (1.0, 1.0, 1.0)
+    with contextlib.suppress(Exception):
+        obj.show_transparent = True
     obj.display_type = "TEXTURED"
-    obj["mcp:reference_view"] = view
     obj["mcp:reference_image"] = image_path
-    return obj
+    obj["mcp:reference_view"] = view
+    obj["mcp:reference_key"] = key
+    obj["mcp:reference_material"] = material.name
+    obj["mcp:reference_scale"] = float(scale)
+    obj["mcp:reference_opacity"] = float(opacity)
+    _l11_apply_reference_lock(obj, locked, hide_select)
+    bpy.context.view_layer.update()
+    return obj, reused, material, [width, height], [image_width, image_height]
 
 
 def create_object(params: dict[str, Any]) -> dict[str, Any]:
@@ -6740,179 +7001,821 @@ def _lowpoly_bridge_object(
     return _link_object(obj, collection_name)
 
 
+def _l11_reference_rollback(
+    object_names: set[str],
+    material_names: set[str],
+    image_names: set[str],
+    collection_names: set[str],
+) -> None:
+    for obj in list(bpy.data.objects):
+        if obj.name not in object_names:
+            bpy.data.objects.remove(obj, do_unlink=True)
+    for material in list(bpy.data.materials):
+        if material.name not in material_names and material.users == 0:
+            bpy.data.materials.remove(material)
+    for image in list(bpy.data.images):
+        if image.name not in image_names and image.users == 0:
+            bpy.data.images.remove(image)
+    for collection in list(bpy.data.collections):
+        if collection.name not in collection_names and len(collection.objects) == 0:
+            bpy.data.collections.remove(collection)
+
+
 def import_reference_image(params: dict[str, Any]) -> dict[str, Any]:
-    """Import an image reference plane."""
-    name = params.get("name") or f"Reference_{params.get('view', 'FRONT')}"
-    obj = _create_reference_plane_object(
-        params["image_path"],
-        name,
-        params.get("view", "FRONT"),
-        _vec(params.get("location"), (0.0, 0.0, 0.0)),
-        float(params.get("scale", 1.0)),
-        float(params.get("opacity", 0.45)),
+    """Import or update a marked, aspect-correct image reference plane."""
+    raw_view = params.get("view", "FRONT")
+    if raw_view is None:
+        raw_view = "FRONT"
+    if not isinstance(raw_view, str) or raw_view.upper() not in {
+        "FRONT", "SIDE", "TOP", "BACK", "CUSTOM",
+    }:
+        raise CommandError("InvalidParams", "view must be FRONT, SIDE, TOP, BACK, or CUSTOM.", 400)
+    view = raw_view.upper()
+    raw_name = params.get("name")
+    if raw_name is not None and (not isinstance(raw_name, str) or not raw_name.strip()):
+        raise CommandError("InvalidParams", "name must be a non-empty string or null.", 400)
+    raw_location = params.get("location", (0.0, 0.0, 0.0))
+    location = (0.0, 0.0, 0.0) if raw_location is None else _l11_safe_vector(
+        raw_location, "location", 3
     )
-    if params.get("locked", True):
-        obj.hide_select = True
-        obj.lock_location = (True, True, True)
-        obj.lock_rotation = (True, True, True)
-        obj.lock_scale = (True, True, True)
-    _link_to_collection(obj, "References")
-    return {**_object_summary(obj), "image_path": params["image_path"], "view": params.get("view", "FRONT")}
+    raw_scale = params.get("scale", 1.0)
+    scale = 1.0 if raw_scale is None else _l11_require_number(
+        raw_scale, "scale", minimum=0.0, strict_min=True
+    )
+    raw_opacity = params.get("opacity", 0.45)
+    opacity = 0.45 if raw_opacity is None else _l11_require_number(
+        raw_opacity, "opacity", minimum=0.0, maximum=1.0
+    )
+    locked = _l11_optional_bool(params, "locked", True)
+    preferred_name = raw_name if raw_name is not None else f"Reference_{view}"
+    object_names = {obj.name for obj in bpy.data.objects}
+    material_names = {mat.name for mat in bpy.data.materials}
+    image_names = {img.name for img in bpy.data.images}
+    collection_names = {col.name for col in bpy.data.collections}
+    try:
+        absolute, image = _l11_image_preflight(params.get("image_path"), "image_path")
+        collection = _l11_get_or_create_collection("References", "references")
+        obj, reused, material, plane_size, image_size = _l11_ensure_reference_plane(
+            preferred_name,
+            preferred_name,
+            view,
+            image,
+            params.get("image_path", absolute),
+            location,
+            scale,
+            opacity,
+            collection,
+            locked,
+            locked,
+        )
+    except Exception:
+        _l11_reference_rollback(
+            object_names, material_names, image_names, collection_names
+        )
+        raise
+    response = _object_summary(obj)
+    response.update({
+        "name": obj.name,
+        "object_name": obj.name,
+        "image_path": params.get("image_path", absolute),
+        "view": view,
+        "world_location": [float(v) for v in obj.matrix_world.translation],
+        "plane_size": [float(plane_size[0]), float(plane_size[1])],
+        "image_size": [int(image_size[0]), int(image_size[1])],
+        "aspect_ratio": float(plane_size[0]) / max(1e-9, float(plane_size[1])),
+        "scale": float(scale),
+        "opacity": float(opacity),
+        "locked": locked,
+        "hide_select": bool(obj.hide_select),
+        "material": material.name,
+        "collection": collection.name,
+        "reused": reused,
+        "created": not reused,
+        "warnings": [],
+    })
+    return response
 
 
 def setup_reference_planes(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a reference collection with front, side, and top planes."""
-    collection_name = params.get("collection", "References")
-    created = []
-    scale = float(params.get("scale", 5.0))
-    opacity = float(params.get("opacity", 0.45))
-    specs = [
-        ("front", "FRONT", (0.0, 2.5, scale / 2)),
-        ("side", "SIDE", (-2.5, 0.0, scale / 2)),
-        ("top", "TOP", (0.0, 0.0, scale)),
-    ]
-    for key, view, location in specs:
-        if not params.get(key):
+    """Create or update front/side/top reference planes transactionally."""
+    raw_scale = params.get("scale", 5.0)
+    scale = 5.0 if raw_scale is None else _l11_require_number(
+        raw_scale, "scale", minimum=0.0, strict_min=True
+    )
+    raw_opacity = params.get("opacity", 0.45)
+    opacity = 0.45 if raw_opacity is None else _l11_require_number(
+        raw_opacity, "opacity", minimum=0.0, maximum=1.0
+    )
+    raw_collection = params.get("collection", "References")
+    if raw_collection is None:
+        raw_collection = "References"
+    if not isinstance(raw_collection, str) or not raw_collection.strip():
+        raise CommandError("InvalidParams", "collection must be a non-empty string.", 400)
+    provided: list[tuple[str, str]] = []
+    for key, view in (("front", "FRONT"), ("side", "SIDE"), ("top", "TOP")):
+        raw_path = params.get(key)
+        if raw_path is None:
             continue
-        obj = _create_reference_plane_object(params[key], f"Reference_{view}", view, location, scale, opacity)
-        obj.hide_select = True
-        _link_to_collection(obj, collection_name)
-        created.append(obj.name)
-    return {"collection": collection_name, "references": created}
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise CommandError("InvalidParams", f"{key} must be a non-empty image path or null.", 400)
+        if not os.path.isfile(os.path.abspath(raw_path)):
+            raise CommandError("InvalidImage", f"Image file does not exist: '{raw_path}'.", 400)
+        provided.append((key, view))
+    if not provided:
+        raise CommandError("InvalidParams", "Provide at least one of front, side, or top.", 400)
+    object_names = {obj.name for obj in bpy.data.objects}
+    material_names = {mat.name for mat in bpy.data.materials}
+    image_names = {img.name for img in bpy.data.images}
+    collection_names = {col.name for col in bpy.data.collections}
+    try:
+        images: dict[str, Any] = {}
+        for key, _view in provided:
+            _absolute, image = _l11_image_preflight(params.get(key), key)
+            images[key] = image
+        collection = _l11_get_or_create_collection(raw_collection, "setup_references")
+        positions = {
+            "FRONT": (0.0, scale * 0.5, scale * 0.5),
+            "SIDE": (-scale * 0.5, 0.0, scale * 0.5),
+            "TOP": (0.0, 0.0, scale),
+        }
+        references: list[str] = []
+        details: list[dict[str, Any]] = []
+        reused_count = 0
+        for key, view in provided:
+            path = str(params.get(key))
+            obj, reused, material, plane_size, image_size = _l11_ensure_reference_plane(
+                f"Reference_{view}",
+                f"setup:{collection.name}:{view}",
+                view,
+                images[key],
+                path,
+                positions[view],
+                scale,
+                opacity,
+                collection,
+                True,
+                True,
+            )
+            references.append(obj.name)
+            reused_count += 1 if reused else 0
+            details.append({
+                "name": obj.name,
+                "view": view,
+                "image_path": path,
+                "world_location": [float(v) for v in obj.matrix_world.translation],
+                "plane_size": [float(plane_size[0]), float(plane_size[1])],
+                "image_size": [int(image_size[0]), int(image_size[1])],
+                "material": material.name,
+                "reused": reused,
+            })
+    except Exception:
+        _l11_reference_rollback(
+            object_names, material_names, image_names, collection_names
+        )
+        raise
+    return {
+        "collection": collection.name,
+        "references": references,
+        "count": len(references),
+        "created_count": len(references) - reused_count,
+        "reused_count": reused_count,
+        "scale": float(scale),
+        "opacity": float(opacity),
+        "details": details,
+        "warnings": [],
+    }
 
 
 def lock_reference(params: dict[str, Any]) -> dict[str, Any]:
-    """Lock or unlock reference objects."""
+    """Lock/unlock all listed references atomically after validating every name."""
+    names = params.get("objects")
+    if not isinstance(names, list) or not names:
+        raise CommandError("InvalidParams", "objects must be a non-empty list of object names.", 400)
+    resolved: list[Any] = []
+    for name in names:
+        if not isinstance(name, str) or not name.strip():
+            raise CommandError("InvalidParams", "objects entries must be non-empty strings.", 400)
+        resolved.append(_object(name))
+    locked = _l11_optional_bool(params, "locked", True)
+    hide_select = _l11_optional_bool(params, "hide_select", True)
+    selected_before = list(bpy.context.selected_objects)
+    active_before = bpy.context.view_layer.objects.active
     updated = []
-    for name in params["objects"]:
-        obj = _object(name)
-        locked = bool(params.get("locked", True))
-        obj.lock_location = (locked, locked, locked)
-        obj.lock_rotation = (locked, locked, locked)
-        obj.lock_scale = (locked, locked, locked)
-        obj.hide_select = bool(params.get("hide_select", True)) if locked else False
-        updated.append({"name": obj.name, "locked": locked, "hide_select": obj.hide_select})
-    return {"objects": updated}
+    try:
+        for obj in resolved:
+            _l11_apply_reference_lock(obj, locked, hide_select)
+            updated.append({
+                "name": obj.name,
+                "locked": locked,
+                "hide_select": bool(obj.hide_select),
+                "lock_location": list(obj.lock_location),
+                "lock_rotation": list(obj.lock_rotation),
+                "lock_scale": list(obj.lock_scale),
+            })
+    finally:
+        _restore_selection(selected_before, active_before)
+    return {"objects": updated, "locked": locked, "hide_select": hide_select}
 
 
 def set_landmark(params: dict[str, Any]) -> dict[str, Any]:
-    """Create or update a landmark empty."""
-    object_name = _landmark_object_name(params["name"])
-    obj = bpy.data.objects.get(object_name)
+    """Create/update a marked landmark in world space without overwriting users."""
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    raw_location = params.get("location")
+    location = _l11_safe_vector(raw_location, "location", 3)
+    raw_target = params.get("target_object")
+    if raw_target is not None:
+        if not isinstance(raw_target, str) or not raw_target.strip():
+            raise CommandError("InvalidParams", "target_object must be a non-empty string or null.", 400)
+        _object(raw_target)
+    raw_category = params.get("category", "default")
+    if raw_category is None:
+        raw_category = "default"
+    if not isinstance(raw_category, str) or not raw_category.strip():
+        raise CommandError("InvalidParams", "category must be a non-empty string.", 400)
+    raw_metadata = params.get("metadata", {})
+    if raw_metadata is None:
+        raw_metadata = {}
+    if not isinstance(raw_metadata, dict):
+        raise CommandError("InvalidParams", "metadata must be an object/dict.", 400)
+    create_empty = _l11_optional_bool(params, "create_empty", True)
+    obj = _l11_find_landmark(name)
+    reused = obj is not None
     if obj is None:
+        preferred = _landmark_object_name(name)
+        object_name = preferred
+        if bpy.data.objects.get(object_name) is not None:
+            object_name = _l11_allocate_object_name(preferred)
         obj = bpy.data.objects.new(object_name, None)
-        obj.empty_display_type = "SPHERE"
-        obj.empty_display_size = 0.18
-        bpy.context.collection.objects.link(obj)
-    obj.location = params["location"]
+        collection = _l11_get_or_create_collection("Landmarks", "landmarks")
+        collection.objects.link(obj)
+        obj["mcp:is_landmark"] = True
+    else:
+        collection = _l11_get_or_create_collection("Landmarks", "landmarks")
+        if collection not in obj.users_collection:
+            collection.objects.link(obj)
+    obj.empty_display_type = "SPHERE"
+    obj.empty_display_size = 0.18
     obj["mcp:is_landmark"] = True
-    obj["mcp:landmark_category"] = params.get("category", "default")
-    if params.get("target_object"):
-        obj["mcp:target_object"] = params["target_object"]
-    if params.get("metadata"):
-        _write_metadata(obj, params["metadata"], "landmark")
-    _link_to_collection(obj, "Landmarks")
-    if not params.get("create_empty", True):
-        obj.hide_viewport = True
-    return _landmark_data(obj)
+    obj["mcp:landmark_name"] = name
+    obj["mcp:landmark_category"] = raw_category
+    if raw_target is not None:
+        obj["mcp:target_object"] = raw_target
+    if raw_metadata:
+        _write_metadata(obj, raw_metadata, "landmark")
+    matrix = obj.matrix_world.copy()
+    matrix.translation = Vector(location)
+    obj.matrix_world = matrix
+    obj.hide_viewport = not create_empty
+    obj.hide_render = not create_empty
+    with contextlib.suppress(Exception):
+        obj.hide_set(not create_empty)
+    bpy.context.view_layer.update()
+    response = _landmark_data(obj)
+    response.update({
+        "created": not reused,
+        "reused": reused,
+        "collection": collection.name,
+        "create_empty": create_empty,
+        "warnings": [],
+    })
+    return response
 
 
 def get_landmarks(params: dict[str, Any]) -> dict[str, Any]:
-    """Return landmark data."""
-    requested = set(params.get("names") or [])
+    """Query marked landmarks in world coordinates without changing the scene."""
+    raw_names = params.get("names")
+    requested: set[str] | None = None
+    if raw_names is not None:
+        if not isinstance(raw_names, list | tuple):
+            raise CommandError("InvalidParams", "names must be a list of strings or null.", 400)
+        requested = set()
+        for item in raw_names:
+            if not isinstance(item, str) or not item.strip():
+                raise CommandError("InvalidParams", "names entries must be non-empty strings.", 400)
+            requested.add(item)
+    raw_category = params.get("category")
+    if raw_category is not None and (not isinstance(raw_category, str) or not raw_category.strip()):
+        raise CommandError("InvalidParams", "category must be a non-empty string or null.", 400)
+    raw_target = params.get("target_object")
+    if raw_target is not None and (not isinstance(raw_target, str) or not raw_target.strip()):
+        raise CommandError("InvalidParams", "target_object must be a non-empty string or null.", 400)
     result = []
     for obj in bpy.data.objects:
-        if not obj.get("mcp:is_landmark"):
+        if obj.get("mcp:is_landmark") is not True:
             continue
         data = _landmark_data(obj)
-        if requested and data["name"] not in requested and obj.name not in requested:
+        if requested and data["name"] not in requested and data["object_name"] not in requested:
             continue
-        if params.get("category") and data["category"] != params["category"]:
+        if raw_category is not None and data["category"] != raw_category:
             continue
-        if params.get("target_object") and data.get("target_object") != params["target_object"]:
+        if raw_target is not None and data.get("target_object") != raw_target:
             continue
         result.append(data)
     return {"landmarks": result, "count": len(result)}
 
 
 def measure_between_landmarks(params: dict[str, Any]) -> dict[str, Any]:
-    """Measure distance between two landmarks."""
-    a = _get_landmark(params["a"])
-    b = _get_landmark(params["b"])
-    vector = b.location - a.location
-    return {"a": params["a"], "b": params["b"], "distance": vector.length, "vector": list(vector)}
+    """Measure the world-space distance and vector between two marked landmarks."""
+    name_a = params.get("a")
+    name_b = params.get("b")
+    a = _get_landmark(name_a)
+    b = _get_landmark(name_b)
+    world_a = a.matrix_world.translation
+    world_b = b.matrix_world.translation
+    vector = world_b - world_a
+    return {
+        "a": name_a,
+        "b": name_b,
+        "distance": float(vector.length),
+        "vector": [float(v) for v in vector],
+        "a_world": [float(v) for v in world_a],
+        "b_world": [float(v) for v in world_b],
+    }
 
 
 def align_object_to_landmarks(params: dict[str, Any]) -> dict[str, Any]:
-    """Move an object from one landmark position to another."""
-    obj = _object(params["object_name"])
-    source = _get_landmark(params["source_landmark"])
-    target = _get_landmark(params["target_landmark"])
-    delta = target.location - source.location
-    obj.location += delta
-    if params.get("scale_to_distance"):
-        a = _get_landmark(params["scale_to_distance"][0])
-        b = _get_landmark(params["scale_to_distance"][1])
-        current = max(0.0001, max(_bounds_for(obj)["dimensions"]))
-        factor = (b.location - a.location).length / current
-        obj.scale *= factor
-    return {**_object_summary(obj), "delta": list(delta)}
+    """Apply a world-space landmark translation and optional safe uniform scaling."""
+    object_name = params.get("object_name")
+    if not isinstance(object_name, str) or not object_name.strip():
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    source = _get_landmark(params.get("source_landmark"))
+    target = _get_landmark(params.get("target_landmark"))
+    source_world = source.matrix_world.translation.copy()
+    target_world = target.matrix_world.translation.copy()
+    delta_world = target_world - source_world
+    raw_scale_pair = params.get("scale_to_distance")
+    scale_pair: tuple[str, str] | None = None
+    if raw_scale_pair is not None:
+        if not isinstance(raw_scale_pair, list | tuple) or len(raw_scale_pair) != 2:
+            raise CommandError(
+                "InvalidParams", "scale_to_distance must be a two-landmark pair or null.", 400
+            )
+        first, second = raw_scale_pair
+        if (
+            not isinstance(first, str)
+            or not first.strip()
+            or not isinstance(second, str)
+            or not second.strip()
+        ):
+            raise CommandError(
+                "InvalidParams", "scale_to_distance landmarks must be non-empty names.", 400
+            )
+        scale_pair = (first, second)
+        scale_a = _get_landmark(first)
+        scale_b = _get_landmark(second)
+        target_distance = float(
+            (scale_b.matrix_world.translation - scale_a.matrix_world.translation).length
+        )
+        current_bounds = _l11_world_bounds(obj)
+        current_max = max(current_bounds["dimensions"])
+        if target_distance <= 1e-9:
+            raise CommandError(
+                "InvalidParams",
+                "scale_to_distance landmarks coincide or have zero world distance; "
+                "refusing to scale the object to zero. No changes were made.",
+                400,
+            )
+        if current_max <= 1e-9:
+            raise CommandError(
+                "InvalidParams",
+                "Object has zero world size; cannot scale to landmark distance.",
+                400,
+            )
+        factor = target_distance / current_max
+    else:
+        target_distance = None
+        current_max = max(_l11_world_bounds(obj)["dimensions"])
+        factor = None
+    world = obj.matrix_world.copy()
+    world.translation = world.translation + delta_world
+    if factor is not None:
+        position = world.translation.copy()
+        world = mathutils.Matrix.Translation(position) @ (world.to_3x3() * factor).to_4x4()
+    obj.matrix_world = world
+    bpy.context.view_layer.update()
+    after_bounds = _l11_world_bounds(obj)
+    shared_others = [
+        other.name
+        for other in bpy.data.objects
+        if other is not obj and other.type == "MESH" and obj.type == "MESH" and other.data == obj.data
+    ]
+    warnings = []
+    if shared_others:
+        warnings.append(
+            f"Object '{obj.name}' shares mesh data with {', '.join(sorted(shared_others))}; "
+            "only this object's transform was changed."
+        )
+    response = _object_summary(obj)
+    response.update({
+        "object_name": obj.name,
+        "world_location": [float(v) for v in obj.matrix_world.translation],
+        "delta": [float(v) for v in delta_world],
+        "source_world": [float(v) for v in source_world],
+        "target_world": [float(v) for v in target_world],
+        "scale_factor": None if factor is None else float(factor),
+        "target_distance": None if target_distance is None else float(target_distance),
+        "world_max_dimension_before": float(current_max),
+        "world_max_dimension_after": float(max(after_bounds["dimensions"])),
+        "scale_to_distance": list(scale_pair) if scale_pair is not None else None,
+        "shared_mesh_users": sorted(shared_others),
+        "warnings": warnings,
+    })
+    return response
 
 
 def calibrate_reference_scale(params: dict[str, Any]) -> dict[str, Any]:
-    """Scale reference objects from landmark distance."""
-    a = _get_landmark(params["landmark_a"])
-    b = _get_landmark(params["landmark_b"])
-    measured = (b.location - a.location).length
-    factor = float(params["real_distance"]) / max(0.0001, measured)
-    objects = [_object(name) for name in params.get("objects", [])] if params.get("objects") else [obj for obj in bpy.data.objects if obj.get("mcp:reference_image")]
-    for obj in objects:
-        obj.scale *= factor
-    return {"measured_distance": measured, "scale_factor": factor, "objects": [obj.name for obj in objects]}
+    """Scale marked references from world landmark distance; skip exact repeats."""
+    landmark_a = _get_landmark(params.get("landmark_a"))
+    landmark_b = _get_landmark(params.get("landmark_b"))
+    real_distance = _l11_require_number(
+        params.get("real_distance"), "real_distance", minimum=0.0, strict_min=True
+    )
+    measured = float(
+        (landmark_b.matrix_world.translation - landmark_a.matrix_world.translation).length
+    )
+    if measured <= 1e-9:
+        raise CommandError(
+            "InvalidParams",
+            "Landmarks coincide; measured world distance is zero, so calibration "
+            "is impossible. No scaling was applied.",
+            400,
+        )
+    raw_objects = params.get("objects", None)
+    explicit = "objects" in params and raw_objects is not None
+    if explicit:
+        if not isinstance(raw_objects, list):
+            raise CommandError("InvalidParams", "objects must be a list of object names or null.", 400)
+        if not raw_objects:
+            raise CommandError(
+                "InvalidParams",
+                "objects list is empty; refusing to calibrate every reference. "
+                "Omit objects or pass null to scale all marked references.",
+                400,
+            )
+        objects: list[Any] = []
+        seen: set[str] = set()
+        for name in raw_objects:
+            if not isinstance(name, str) or not name.strip():
+                raise CommandError("InvalidParams", "objects entries must be non-empty strings.", 400)
+            obj = _object(name)
+            if obj.name not in seen:
+                seen.add(obj.name)
+                objects.append(obj)
+    else:
+        objects = [
+            obj for obj in bpy.data.objects
+            if obj.get("mcp:reference_plane") is True or obj.get("mcp:reference_image")
+        ]
+        objects.sort(key=lambda item: item.name)
+    factor = real_distance / measured
+    signature = (
+        f"{landmark_a.name}|{landmark_b.name}|{real_distance:.9f}|{measured:.9f}|{factor:.9f}"
+    )
+    landmark_a_before = landmark_a.matrix_world.translation.copy()
+    landmark_b_before = landmark_b.matrix_world.translation.copy()
+    already = [obj for obj in objects if obj.get("mcp:reference_calibration_signature") == signature]
+    pending = [obj for obj in objects if obj.get("mcp:reference_calibration_signature") != signature]
+    if objects and len(already) == len(objects):
+        warning = (
+            f"References were already calibrated with this signature; no objects were "
+            f"scaled again. Landmarks were not moved and do not move during calibration; "
+            f"measured landmark distance remains {measured:.6g}."
+        )
+        return {
+            "measured_distance": measured,
+            "real_distance": real_distance,
+            "scale_factor": 1.0,
+            "computed_scale_factor": factor,
+            "applied": False,
+            "already_calibrated": True,
+            "objects": [obj.name for obj in objects],
+            "scaled_objects": [],
+            "landmarks_moved": False,
+            "landmark_distance_before": measured,
+            "landmark_distance_after": measured,
+            "warnings": [warning],
+            "warning": warning,
+        }
+    saved_matrices = {obj.name: obj.matrix_world.copy() for obj in pending}
+    try:
+        for obj in pending:
+            world = obj.matrix_world.copy()
+            position = world.translation.copy()
+            obj.matrix_world = (
+                mathutils.Matrix.Translation(position) @ (world.to_3x3() * factor).to_4x4()
+            )
+            obj["mcp:reference_calibration_signature"] = signature
+        bpy.context.view_layer.update()
+    except Exception:
+        for name, matrix in saved_matrices.items():
+            target = bpy.data.objects.get(name)
+            if target is not None:
+                target.matrix_world = matrix
+        raise
+    warning = (
+        f"Landmarks were not moved and do not move during calibration; measured "
+        f"landmark distance remains {measured:.6g} (real_distance={real_distance:.6g}). "
+        f"Applied scale factor {factor:.6g} only to reference objects."
+    )
+    warnings = [warning]
+    if not explicit and not objects:
+        warnings.append("No marked reference objects were found; no objects were scaled.")
+    return {
+        "measured_distance": measured,
+        "real_distance": real_distance,
+        "scale_factor": factor,
+        "computed_scale_factor": factor,
+        "applied": True,
+        "already_calibrated": False,
+        "objects": [obj.name for obj in objects],
+        "scaled_objects": [obj.name for obj in pending],
+        "landmarks_moved": False,
+        "landmark_distance_before": measured,
+        "landmark_distance_after": float(
+            (landmark_b.matrix_world.translation - landmark_a.matrix_world.translation).length
+        ),
+        "landmark_a_world": [float(v) for v in landmark_a_before],
+        "landmark_b_world": [float(v) for v in landmark_b_before],
+        "warnings": warnings,
+        "warning": warning,
+    }
+
+
+def _l11_scene_model_bounds() -> tuple[Vector, Vector]:
+    min_v: list[float] | None = None
+    max_v: list[float] | None = None
+    for obj in bpy.data.objects:
+        if obj.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META"}:
+            continue
+        if obj.hide_render or obj.hide_viewport:
+            continue
+        bounds = _l11_world_bounds(obj)
+        if min_v is None:
+            min_v = list(bounds["min"])
+            max_v = list(bounds["max"])
+        else:
+            for axis in range(3):
+                min_v[axis] = min(min_v[axis], bounds["min"][axis])
+                max_v[axis] = max(max_v[axis], bounds["max"][axis])
+    if min_v is None or max_v is None:
+        return Vector((-1.0, -1.0, -1.0)), Vector((1.0, 1.0, 1.0))
+    return Vector(min_v), Vector(max_v)
 
 
 def render_orthographic_view(params: dict[str, Any]) -> dict[str, Any]:
-    """Create or render an orthographic camera view."""
-    view = params.get("view", "FRONT")
-    camera = bpy.data.objects.get(params.get("camera_name", "Reference_Ortho_Camera"))
-    if camera is None:
-        bpy.ops.object.camera_add()
-        camera = bpy.context.object
-        camera.name = params.get("camera_name", "Reference_Ortho_Camera")
+    """Create/reuse a marked ortho camera and optionally render with full restore."""
+    raw_view = params.get("view", "FRONT")
+    if raw_view is None:
+        raw_view = "FRONT"
+    if not isinstance(raw_view, str) or raw_view.upper() not in {
+        "FRONT", "SIDE", "TOP", "BACK",
+    }:
+        raise CommandError("InvalidParams", "view must be FRONT, SIDE, TOP, or BACK.", 400)
+    view = raw_view.upper()
+    raw_camera_name = params.get("camera_name", "Reference_Ortho_Camera")
+    if raw_camera_name is None:
+        raw_camera_name = "Reference_Ortho_Camera"
+    if not isinstance(raw_camera_name, str) or not raw_camera_name.strip():
+        raise CommandError("InvalidParams", "camera_name must be a non-empty string.", 400)
+    raw_resolution = params.get("resolution", (1024.0, 1024.0))
+    if raw_resolution is None:
+        raw_resolution = (1024.0, 1024.0)
+    resolution = _l11_safe_vector(raw_resolution, "resolution", 2)
+    width, height = resolution[0], resolution[1]
+    if width != int(width) or height != int(height) or width < 1 or height < 1:
+        raise CommandError("InvalidParams", "resolution must contain positive integer pixel sizes.", 400)
+    width_int, height_int = int(width), int(height)
+    raw_ortho_scale = params.get("ortho_scale", 6.0)
+    ortho_scale = 6.0 if raw_ortho_scale is None else _l11_require_number(
+        raw_ortho_scale, "ortho_scale", minimum=0.0, strict_min=True
+    )
+    render_flag = _l11_optional_bool(params, "render", False)
+    raw_output = params.get("output_path")
+    if raw_output is not None and (not isinstance(raw_output, str) or not raw_output.strip()):
+        raise CommandError("InvalidParams", "output_path must be a non-empty string or null.", 400)
+    if render_flag and raw_output is None:
+        raise CommandError(
+            "InvalidParams",
+            "output_path is required when render=True so the rendered file can be checked.",
+            400,
+        )
+    marked_camera = next(
+        (
+            obj
+            for obj in bpy.data.objects
+            if obj.type == "CAMERA"
+            and obj.get("mcp:reference_ortho_camera") is True
+            and obj.get("mcp:reference_ortho_camera_name") == raw_camera_name
+        ),
+        None,
+    )
+    reused_camera = marked_camera is not None
+    if marked_camera is None:
+        name = raw_camera_name
+        if bpy.data.objects.get(name) is not None:
+            name = _l11_allocate_object_name(raw_camera_name)
+        camera_data = bpy.data.cameras.new(f"{name}_Data")
+        camera = bpy.data.objects.new(name, camera_data)
+        bpy.context.scene.collection.objects.link(camera)
+        camera["mcp:reference_ortho_camera"] = True
+        camera["mcp:reference_ortho_camera_name"] = raw_camera_name
+    else:
+        camera = marked_camera
     camera.data.type = "ORTHO"
-    camera.data.ortho_scale = params.get("ortho_scale", 6.0)
-    positions = {
-        "FRONT": ((0, -10, 0), (math.radians(90), 0, 0)),
-        "BACK": ((0, 10, 0), (math.radians(90), 0, math.radians(180))),
-        "SIDE": ((10, 0, 0), (math.radians(90), 0, math.radians(90))),
-        "TOP": ((0, 0, 10), (0, 0, 0)),
+    camera.data.ortho_scale = float(ortho_scale)
+    min_v, max_v = _l11_scene_model_bounds()
+    center = (min_v + max_v) / 2.0
+    model_size = max_v - min_v
+    radius = max(max(float(model_size.x), float(model_size.y), float(model_size.z)) / 2.0, 1e-3)
+    distance = max(10.0, float(ortho_scale) * 1.5 + radius * 2.0)
+    forward_map = {
+        "FRONT": Vector((0.0, 1.0, 0.0)),
+        "BACK": Vector((0.0, -1.0, 0.0)),
+        "SIDE": Vector((-1.0, 0.0, 0.0)),
+        "TOP": Vector((0.0, 0.0, -1.0)),
     }
-    camera.location, camera.rotation_euler = positions[view]
-    bpy.context.scene.camera = camera
-    width, height = params.get("resolution", (1024, 1024))
-    bpy.context.scene.render.resolution_x = int(width)
-    bpy.context.scene.render.resolution_y = int(height)
-    if params.get("output_path"):
-        bpy.context.scene.render.filepath = params["output_path"]
-    if params.get("render", False):
-        bpy.ops.render.render(write_still=bool(params.get("output_path")))
-    return {"camera": camera.name, "view": view, "output_path": params.get("output_path"), "rendered": params.get("render", False)}
+    rotation_map = {
+        "FRONT": (math.radians(90.0), 0.0, 0.0),
+        "BACK": (math.radians(90.0), 0.0, math.radians(180.0)),
+        "SIDE": (math.radians(90.0), 0.0, math.radians(90.0)),
+        "TOP": (0.0, 0.0, 0.0),
+    }
+    forward = forward_map[view]
+    camera.location = center - forward * distance
+    camera.rotation_mode = "XYZ"
+    camera.rotation_euler = rotation_map[view]
+    with contextlib.suppress(Exception):
+        camera.data.clip_start = 0.1
+        camera.data.clip_end = distance + radius * 4.0 + 100.0
+    bpy.context.view_layer.update()
+    scene = bpy.context.scene
+    old_camera = scene.camera
+    old_width = scene.render.resolution_x
+    old_height = scene.render.resolution_y
+    old_output_path = scene.render.filepath
+    old_camera_name = old_camera.name if old_camera is not None else None
+    if not render_flag:
+        scene.camera = camera
+        scene.render.resolution_x = width_int
+        scene.render.resolution_y = height_int
+        if raw_output is not None:
+            scene.render.filepath = raw_output
+        bpy.context.view_layer.update()
+        return {
+            "camera": camera.name,
+            "object_name": camera.name,
+            "view": view,
+            "output_path": raw_output,
+            "rendered": False,
+            "reused_camera": reused_camera,
+            "ortho_scale": float(ortho_scale),
+            "camera_location": [float(v) for v in camera.matrix_world.translation],
+            "camera_forward": [float(v) for v in forward],
+            "model_bounds": {"min": list(min_v), "max": list(max_v), "center": list(center)},
+            "resolution": [width_int, height_int],
+            "persistent_changes": {
+                "active_camera": {"before": old_camera_name, "after": camera.name},
+                "resolution": {
+                    "before": [old_width, old_height],
+                    "after": [width_int, height_int],
+                },
+                "output_path": {
+                    "before": old_output_path,
+                    "after": scene.render.filepath,
+                    "changed": scene.render.filepath != old_output_path,
+                },
+                "camera_type": "ORTHO",
+                "ortho_scale": float(ortho_scale),
+            },
+            "documentation": (
+                "render=False leaves active_camera, resolution_x/y and (when supplied) "
+                "output_path changed for review; render=True restores them. The marked "
+                "orthographic camera, its type, ortho_scale and view pose persist."
+            ),
+            "warnings": [],
+        }
+    old_snapshot = _snapshot_render_output(scene)
+    old_selected = list(bpy.context.selected_objects)
+    old_active = bpy.context.view_layer.objects.active
+    old_frame = scene.frame_current
+    try:
+        scene.camera = camera
+        scene.render.resolution_x = width_int
+        scene.render.resolution_y = height_int
+        scene.render.resolution_percentage = 100
+        bpy.context.view_layer.update()
+        render_result = render_image({"output_path": raw_output, "wait": True})
+        actual_path = render_result.get("filepath") or raw_output
+        if not isinstance(actual_path, str) or not os.path.isfile(actual_path) or os.path.getsize(actual_path) <= 0:
+            raise CommandError("RenderFailed", f"Rendered file was not created: '{actual_path}'.", 500)
+        image = bpy.data.images.load(actual_path, check_existing=False)
+        try:
+            actual_size = [int(image.size[0]), int(image.size[1])]
+        finally:
+            bpy.data.images.remove(image)
+        if actual_size != [width_int, height_int]:
+            raise CommandError(
+                "RenderFailed",
+                f"Rendered image resolution {actual_size} does not match requested "
+                f"{[width_int, height_int]}.",
+                500,
+            )
+    finally:
+        with contextlib.suppress(Exception):
+            scene.camera = old_camera
+        _restore_render_output(scene, old_snapshot)
+        _restore_selection(old_selected, old_active)
+        with contextlib.suppress(Exception):
+            scene.frame_set(old_frame)
+        with contextlib.suppress(Exception):
+            bpy.context.view_layer.update()
+    return {
+        "camera": camera.name,
+        "object_name": camera.name,
+        "view": view,
+        "output_path": raw_output,
+        "filepath": actual_path,
+        "rendered": True,
+        "render_resolution": [width_int, height_int],
+        "actual_resolution": actual_size,
+        "file_exists": True,
+        "file_size": int(os.path.getsize(actual_path)),
+        "reused_camera": reused_camera,
+        "ortho_scale": float(ortho_scale),
+        "camera_location": [float(v) for v in camera.matrix_world.translation],
+        "camera_forward": [float(v) for v in forward],
+        "model_bounds": {"min": list(min_v), "max": list(max_v), "center": list(center)},
+        "restored": True,
+        "restored_active_camera": old_camera_name,
+        "restored_resolution": [old_width, old_height],
+        "restored_output_path": old_output_path,
+        "restoration_note": (
+            "render=True restored the previous active camera, resolution, output path, "
+            "image/output settings, selection, active object and current frame using the "
+            "batch 9 render helpers; the marked orthographic camera remains available."
+        ),
+        "warnings": [],
+    }
 
 
 def compare_silhouette_bounds(params: dict[str, Any]) -> dict[str, Any]:
-    """Compare combined object bounds to expected bounds."""
-    actual = get_bounding_box({"objects": params["objects"]})["combined"]
-    expected_min = Vector(params["expected_min"])
-    expected_max = Vector(params["expected_max"])
-    actual_min = Vector(actual["min"])
-    actual_max = Vector(actual["max"])
-    tolerance = float(params.get("tolerance", 0.05))
+    """Compare world-space evaluated bounds with validated expected silhouette bounds."""
+    raw_objects = params.get("objects")
+    if not isinstance(raw_objects, list) or not raw_objects:
+        raise CommandError("InvalidParams", "objects must be a non-empty list of object names.", 400)
+    objects = []
+    for name in raw_objects:
+        if not isinstance(name, str) or not name.strip():
+            raise CommandError("InvalidParams", "objects entries must be non-empty strings.", 400)
+        objects.append(_object(name))
+    expected_min = Vector(_l11_safe_vector(params.get("expected_min"), "expected_min", 3))
+    expected_max = Vector(_l11_safe_vector(params.get("expected_max"), "expected_max", 3))
+    for axis in range(3):
+        if expected_min[axis] > expected_max[axis]:
+            raise CommandError(
+                "InvalidParams",
+                f"expected_min[{axis}]={expected_min[axis]} is greater than "
+                f"expected_max[{axis}]={expected_max[axis]}.",
+                400,
+            )
+    raw_tolerance = params.get("tolerance", 0.05)
+    tolerance = 0.05 if raw_tolerance is None else _l11_require_number(
+        raw_tolerance, "tolerance", minimum=0.0
+    )
+    actual_min = Vector((float("inf"), float("inf"), float("inf")))
+    actual_max = Vector((float("-inf"), float("-inf"), float("-inf")))
+    for obj in objects:
+        bounds = _l11_world_bounds(obj)
+        for axis in range(3):
+            actual_min[axis] = min(actual_min[axis], bounds["min"][axis])
+            actual_max[axis] = max(actual_max[axis], bounds["max"][axis])
     errors = {
-        "min_delta": list(actual_min - expected_min),
-        "max_delta": list(actual_max - expected_max),
+        "min_delta": [float(actual_min[i] - expected_min[i]) for i in range(3)],
+        "max_delta": [float(actual_max[i] - expected_max[i]) for i in range(3)],
     }
     max_error = max(abs(value) for values in errors.values() for value in values)
-    return {"match": max_error <= tolerance, "max_error": max_error, "tolerance": tolerance, "actual": actual, "errors": errors}
+    center = (actual_min + actual_max) / 2.0
+    return {
+        "match": max_error <= tolerance,
+        "max_error": float(max_error),
+        "tolerance": float(tolerance),
+        "actual": {
+            "min": [float(v) for v in actual_min],
+            "max": [float(v) for v in actual_max],
+            "center": [float(v) for v in center],
+            "dimensions": [float(actual_max[i] - actual_min[i]) for i in range(3)],
+        },
+        "expected": {
+            "min": [float(v) for v in expected_min],
+            "max": [float(v) for v in expected_max],
+        },
+        "errors": errors,
+        "bounds_source": "World-space evaluated mesh/modifier bounds",
+        "objects": [obj.name for obj in objects],
+    }
 
 
 def create_rounded_box(params: dict[str, Any]) -> dict[str, Any]:
@@ -8425,43 +9328,160 @@ def apply_material_variation(params: dict[str, Any]) -> dict[str, Any]:
     return response
 
 
+_QUALITY_ALL_CHECKS = (
+    "overlaps",
+    "floating",
+    "missing_materials",
+    "missing_metadata",
+    "bad_names",
+    "unapplied_scale",
+    "high_poly",
+    "no_parent",
+    "thin_geometry",
+)
+
+
 def _quality_objects(params: dict[str, Any]) -> list[bpy.types.Object]:
-    names = params.get("objects")
-    return [_object(name) for name in names] if names else [obj for obj in bpy.data.objects if obj.type == "MESH"]
+    raw = params.get("objects", None)
+    if raw is None:
+        return [obj for obj in bpy.data.objects if obj.type == "MESH"]
+    if not isinstance(raw, list | tuple):
+        raise CommandError("InvalidParams", "objects must be a list of object names or null.", 400)
+    if not raw:
+        raise CommandError(
+            "InvalidParams",
+            "objects list is empty; omit or pass null to use all mesh objects.",
+            400,
+        )
+    result: list[Any] = []
+    seen: set[str] = set()
+    for name in raw:
+        if not isinstance(name, str) or not name.strip():
+            raise CommandError("InvalidParams", "objects entries must be non-empty strings.", 400)
+        obj = _object(name)
+        if obj.name not in seen:
+            seen.add(obj.name)
+            result.append(obj)
+    return result
+
+
+def _l11_overlap_pairs(
+    objects: list[Any],
+    tolerance: float,
+    ignore_touching: bool,
+    limit: int | None = None,
+) -> tuple[list[list[str]], bool]:
+    bounds = {obj.name: _l11_world_bounds(obj) for obj in objects}
+    overlaps: list[list[str]] = []
+    truncated = False
+    for index, obj_a in enumerate(objects):
+        a = bounds[obj_a.name]
+        for obj_b in objects[index + 1:]:
+            b = bounds[obj_b.name]
+            if ignore_touching:
+                overlap = all(
+                    a["min"][axis] < b["max"][axis] - tolerance
+                    and a["max"][axis] > b["min"][axis] + tolerance
+                    for axis in range(3)
+                )
+            else:
+                overlap = all(
+                    a["min"][axis] <= b["max"][axis] + tolerance
+                    and a["max"][axis] >= b["min"][axis] - tolerance
+                    for axis in range(3)
+                )
+            if not overlap:
+                continue
+            if limit is not None and len(overlaps) >= limit:
+                truncated = True
+                return overlaps, truncated
+            overlaps.append([obj_a.name, obj_b.name])
+    return overlaps, truncated
 
 
 def detect_overlaps(params: dict[str, Any]) -> dict[str, Any]:
-    """Detect bounding-box overlaps."""
+    """Detect world-space bounding-box overlaps (not triangle/mesh intersection)."""
     objects = _quality_objects(params)
-    tolerance = float(params.get("tolerance", 0.001))
-    issues = []
-    bounds = {obj.name: _bounds_for(obj) for obj in objects}
-    for index, obj_a in enumerate(objects):
-        a = bounds[obj_a.name]
-        for obj_b in objects[index + 1 :]:
-            b = bounds[obj_b.name]
-            if params.get("ignore_touching", True):
-                overlap = all(a["min"][axis] < b["max"][axis] - tolerance and a["max"][axis] > b["min"][axis] + tolerance for axis in range(3))
-            else:
-                overlap = all(a["min"][axis] <= b["max"][axis] + tolerance and a["max"][axis] >= b["min"][axis] - tolerance for axis in range(3))
-            if overlap:
-                issues.append({"objects": [obj_a.name, obj_b.name]})
-                if len(issues) >= params.get("limit", 200):
-                    return {"overlaps": issues, "count": len(issues), "truncated": True}
-    return {"overlaps": issues, "count": len(issues), "truncated": False}
+    raw_tolerance = params.get("tolerance", 0.001)
+    tolerance = 0.001 if raw_tolerance is None else _l11_require_number(
+        raw_tolerance, "tolerance", minimum=0.0
+    )
+    ignore_touching = _l11_optional_bool(params, "ignore_touching", True)
+    raw_limit = params.get("limit", 200)
+    if raw_limit is None:
+        raw_limit = 200
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not 1 <= raw_limit <= 5000:
+        raise CommandError("InvalidParams", "limit must be an integer between 1 and 5000.", 400)
+    overlaps, truncated = _l11_overlap_pairs(objects, tolerance, ignore_touching, raw_limit)
+    return {
+        "overlaps": [{"objects": pair} for pair in overlaps],
+        "count": len(overlaps),
+        "limit": raw_limit,
+        "truncated": truncated,
+        "tolerance": float(tolerance),
+        "ignore_touching": ignore_touching,
+        "comparison": (
+            "World-space axis-aligned bounding boxes (not mesh/triangle intersection); "
+            "box overlap is a conservative broad-phase test."
+        ),
+        "method": "bounding_boxes_not_mesh_intersection",
+    }
 
 
 def validate_scene_quality(params: dict[str, Any]) -> dict[str, Any]:
-    """Run a broad quality pass."""
+    """Run all requested quality checks without changing scene state."""
+    raw_checks = params.get("checks", None)
+    if raw_checks is None:
+        checks = list(_QUALITY_ALL_CHECKS)
+    else:
+        if not isinstance(raw_checks, list | tuple):
+            raise CommandError("InvalidParams", "checks must be a list of check names or null.", 400)
+        if not raw_checks:
+            raise CommandError(
+                "InvalidParams",
+                "checks list is empty; omit or pass null to run all checks.",
+                400,
+            )
+        checks = []
+        unknown: list[str] = []
+        for item in raw_checks:
+            if not isinstance(item, str):
+                raise CommandError("InvalidParams", "checks entries must be strings.", 400)
+            normalized = item.strip().lower()
+            if normalized not in _QUALITY_ALL_CHECKS:
+                unknown.append(item)
+            elif normalized not in checks:
+                checks.append(normalized)
+        if unknown:
+            raise CommandError(
+                "InvalidParams",
+                f"Unknown quality check(s): {', '.join(unknown)}; valid checks are: "
+                f"{', '.join(_QUALITY_ALL_CHECKS)}.",
+                400,
+            )
     objects = _quality_objects(params)
-    checks = set(params.get("checks", []))
-    issues = []
+    raw_ground = params.get("ground_z", 0.0)
+    ground_z = 0.0 if raw_ground is None else _l11_require_number(raw_ground, "ground_z")
+    raw_tolerance = params.get("tolerance", 0.001)
+    tolerance = 0.001 if raw_tolerance is None else _l11_require_number(
+        raw_tolerance, "tolerance", minimum=0.0
+    )
+    raw_max_vertices = params.get("max_vertices", 100000)
+    if raw_max_vertices is None:
+        raw_max_vertices = 100000
+    if (
+        isinstance(raw_max_vertices, bool)
+        or not isinstance(raw_max_vertices, int)
+        or raw_max_vertices < 1
+    ):
+        raise CommandError("InvalidParams", "max_vertices must be an integer >= 1.", 400)
+    bounds_by_name = {obj.name: _l11_world_bounds(obj) for obj in objects}
+    issues: list[dict[str, Any]] = []
     if "overlaps" in checks:
-        for item in detect_overlaps({"objects": [obj.name for obj in objects], "tolerance": params.get("tolerance", 0.001), "limit": 200})["overlaps"]:
-            issues.append({"type": "BoundsOverlap", **item})
+        pairs, _truncated = _l11_overlap_pairs(objects, tolerance, True, None)
+        for pair in pairs:
+            issues.append({"type": "BoundsOverlap", "objects": pair})
     if "floating" in checks:
-        ground_z = params.get("ground_z", 0.0)
-        bounds_by_name = {obj.name: _bounds_for(obj) for obj in objects}
         for obj in objects:
             bounds = bounds_by_name[obj.name]
             min_z = bounds["min"][2]
@@ -8470,123 +9490,329 @@ def validate_scene_quality(params: dict[str, Any]) -> dict[str, Any]:
                 if other.name == obj.name:
                     continue
                 other_bounds = bounds_by_name[other.name]
-                horizontal_overlap = all(
-                    bounds["min"][axis] < other_bounds["max"][axis] - params.get("tolerance", 0.001)
-                    and bounds["max"][axis] > other_bounds["min"][axis] + params.get("tolerance", 0.001)
+                horizontal = all(
+                    bounds["min"][axis] < other_bounds["max"][axis] - tolerance
+                    and bounds["max"][axis] > other_bounds["min"][axis] + tolerance
                     for axis in (0, 1)
                 )
-                vertical_contact = abs(min_z - other_bounds["max"][2]) <= params.get("tolerance", 0.001)
-                if horizontal_overlap and vertical_contact:
+                vertical = abs(min_z - other_bounds["max"][2]) <= tolerance
+                if horizontal and vertical:
                     supported = True
                     break
-            if min_z > ground_z + params.get("tolerance", 0.001) and not supported:
+            if min_z > ground_z + tolerance and not supported:
                 issues.append({"type": "FloatingObject", "object": obj.name, "min_z": min_z})
     if "missing_materials" in checks:
         for obj in objects:
-            if not obj.material_slots:
+            if not obj.material_slots or not any(slot.material for slot in obj.material_slots):
                 issues.append({"type": "MissingMaterial", "object": obj.name})
     if "missing_metadata" in checks:
         for obj in objects:
-            if not _read_metadata(obj) and not any(str(key).startswith("mcp:") for key in obj.keys()):
+            has_metadata = bool(_read_metadata(obj)) or any(
+                str(key).startswith("mcp:") for key in obj.keys()
+            )
+            if not has_metadata:
                 issues.append({"type": "MissingMetadata", "object": obj.name})
     if "bad_names" in checks:
         for obj in objects:
             if obj.name.startswith(("Cube", "Cylinder", "Sphere")):
-                issues.append({"type": "GenericName", "object": obj.name})
+                issues.append({"type": "GenericName", "object": obj.name, "name": obj.name})
     if "unapplied_scale" in checks:
         for obj in objects:
-            if any(abs(component - 1.0) > 0.001 for component in obj.scale):
-                issues.append({"type": "UnappliedScale", "object": obj.name, "scale": list(obj.scale)})
+            if any(abs(float(component) - 1.0) > 0.001 for component in obj.scale):
+                issues.append({
+                    "type": "UnappliedScale",
+                    "object": obj.name,
+                    "scale": [float(v) for v in obj.scale],
+                })
     if "high_poly" in checks:
-        max_vertices = params.get("max_vertices", 100000)
         for obj in objects:
-            if hasattr(obj.data, "vertices") and len(obj.data.vertices) > max_vertices:
-                issues.append({"type": "HighPoly", "object": obj.name, "vertices": len(obj.data.vertices)})
+            data = getattr(obj, "data", None)
+            vertices = getattr(data, "vertices", None)
+            if vertices is not None and len(vertices) > raw_max_vertices:
+                issues.append({
+                    "type": "HighPoly",
+                    "object": obj.name,
+                    "vertices": len(vertices),
+                    "max_vertices": raw_max_vertices,
+                })
     if "no_parent" in checks:
         for obj in objects:
             if obj.parent is None:
                 issues.append({"type": "NoParent", "object": obj.name})
-    return {"valid": not issues, "issues": issues, "checked": len(objects)}
+    if "thin_geometry" in checks:
+        for obj in objects:
+            if obj.type != "MESH":
+                continue
+            dimensions = bounds_by_name[obj.name]["dimensions"]
+            if min(dimensions) <= max(tolerance, 1e-9):
+                issues.append({
+                    "type": "ThinGeometry",
+                    "object": obj.name,
+                    "dimensions": [float(v) for v in dimensions],
+                })
+    return {
+        "valid": not issues,
+        "issues": issues,
+        "checked": len(objects),
+        "checks": checks,
+        "objects": [obj.name for obj in objects],
+    }
+
+
+def _l11_object_name_list(raw: Any, label: str) -> list[Any]:
+    if not isinstance(raw, list | tuple) or not raw:
+        raise CommandError("InvalidParams", f"{label} must be a non-empty list of object names.", 400)
+    result: list[Any] = []
+    for name in raw:
+        if not isinstance(name, str) or not name.strip():
+            raise CommandError("InvalidParams", f"{label} entries must be non-empty strings.", 400)
+        result.append(_object(name))
+    return result
 
 
 def validate_symmetry(params: dict[str, Any]) -> dict[str, Any]:
-    """Validate approximate symmetry by comparing centers and dimensions."""
-    axis = _axis_index(params.get("axis", "X"))
-    tolerance = float(params.get("tolerance", 0.05))
+    """Validate paired world-space bounds across the selected symmetry plane."""
+    left_objects = _l11_object_name_list(params.get("left_objects"), "left_objects")
+    right_objects = _l11_object_name_list(params.get("right_objects"), "right_objects")
+    if len(left_objects) != len(right_objects):
+        raise CommandError(
+            "InvalidParams",
+            f"left_objects and right_objects must have the same length "
+            f"({len(left_objects)} != {len(right_objects)}); refusing to ignore extras.",
+            400,
+        )
+    raw_axis = params.get("axis", "X")
+    if raw_axis is None:
+        raw_axis = "X"
+    if not isinstance(raw_axis, str) or raw_axis.upper() not in {"X", "Y", "Z"}:
+        raise CommandError("InvalidParams", "axis must be X, Y, or Z.", 400)
+    axis = raw_axis.upper()
+    raw_tolerance = params.get("tolerance", 0.05)
+    tolerance = 0.05 if raw_tolerance is None else _l11_require_number(
+        raw_tolerance, "tolerance", minimum=0.0
+    )
+    axis_index = {"X": 0, "Y": 1, "Z": 2}[axis]
+    others = [index for index in range(3) if index != axis_index]
     pairs = []
     issues = []
-    for left_name, right_name in zip(params["left_objects"], params["right_objects"], strict=False):
-        left = _bounds_for(_object(left_name))
-        right = _bounds_for(_object(right_name))
-        left_center = Vector(left["center"])
-        right_center = Vector(right["center"])
-        center_error = abs(left_center[axis] + right_center[axis])
-        dim_error = max(abs(left["dimensions"][idx] - right["dimensions"][idx]) for idx in range(3))
-        pair = {"left": left_name, "right": right_name, "center_error": center_error, "dimension_error": dim_error}
+    for left, right in zip(left_objects, right_objects, strict=True):
+        left_bounds = _l11_world_bounds(left)
+        right_bounds = _l11_world_bounds(right)
+        left_center = left_bounds["center"]
+        right_center = right_bounds["center"]
+        center_error = abs(float(left_center[axis_index] + right_center[axis_index]))
+        other_errors = {
+            "XYZ"[index]: abs(float(left_center[index] - right_center[index]))
+            for index in others
+        }
+        dim_error = max(
+            abs(float(left_bounds["dimensions"][index]) - float(right_bounds["dimensions"][index]))
+            for index in range(3)
+        )
+        pair = {
+            "left": left.name,
+            "right": right.name,
+            "axis": axis,
+            "center_error": center_error,
+            "other_axis_center_errors": other_errors,
+            "dimension_error": dim_error,
+        }
         pairs.append(pair)
-        if center_error > tolerance or dim_error > tolerance:
+        if center_error > tolerance or dim_error > tolerance or any(
+            value > tolerance for value in other_errors.values()
+        ):
             issues.append(pair)
-    return {"symmetric": not issues, "pairs": pairs, "issues": issues}
+    return {
+        "symmetric": not issues,
+        "axis": axis,
+        "symmetry_plane": f"{axis}=0",
+        "tolerance": float(tolerance),
+        "pairs": pairs,
+        "issues": issues,
+        "checked_pairs": len(pairs),
+        "note": (
+            f"World-space evaluated bounds compared across plane {axis}=0: "
+            f"paired {axis} centers sum to zero, other two center coordinates "
+            "must match, and dimensions must match on all three axes."
+        ),
+    }
 
 
 def check_scale_consistency(params: dict[str, Any]) -> dict[str, Any]:
-    """Check object dimensions against ranges."""
+    """Check evaluated world dimensions against validated min/max ranges."""
+    objects = _quality_objects(params)
+    raw_min = params.get("min_dimensions", None)
+    raw_max = params.get("max_dimensions", None)
+    min_dims = None if raw_min is None else _l11_safe_vector(
+        raw_min, "min_dimensions", 3, nonnegative=True
+    )
+    max_dims = None if raw_max is None else _l11_safe_vector(
+        raw_max, "max_dimensions", 3, nonnegative=True
+    )
+    if min_dims is None and max_dims is None:
+        raise CommandError(
+            "InvalidParams",
+            "Provide min_dimensions, max_dimensions, or both (null counts as omitted).",
+            400,
+        )
+    if min_dims is not None and max_dims is not None:
+        for axis in range(3):
+            if min_dims[axis] > max_dims[axis]:
+                raise CommandError(
+                    "InvalidParams",
+                    f"min_dimensions[{axis}]={min_dims[axis]} is greater than "
+                    f"max_dimensions[{axis}]={max_dims[axis]}.",
+                    400,
+                )
     issues = []
-    for name in params["objects"]:
-        bounds = _bounds_for(_object(name))
+    measured = []
+    for obj in objects:
+        bounds = _l11_world_bounds(obj)
         dims = bounds["dimensions"]
-        if params.get("min_dimensions") and any(dims[idx] < params["min_dimensions"][idx] for idx in range(3)):
-            issues.append({"type": "BelowMinDimensions", "object": name, "dimensions": dims})
-        if params.get("max_dimensions") and any(dims[idx] > params["max_dimensions"][idx] for idx in range(3)):
-            issues.append({"type": "AboveMaxDimensions", "object": name, "dimensions": dims})
-    return {"valid": not issues, "issues": issues}
+        measured.append({"object": obj.name, "dimensions": [float(v) for v in dims]})
+        if min_dims is not None and any(dims[idx] < min_dims[idx] for idx in range(3)):
+            issues.append({
+                "type": "BelowMinDimensions",
+                "object": obj.name,
+                "dimensions": [float(v) for v in dims],
+                "min_dimensions": min_dims,
+            })
+        if max_dims is not None and any(dims[idx] > max_dims[idx] for idx in range(3)):
+            issues.append({
+                "type": "AboveMaxDimensions",
+                "object": obj.name,
+                "dimensions": [float(v) for v in dims],
+                "max_dimensions": max_dims,
+            })
+    return {
+        "valid": not issues,
+        "issues": issues,
+        "objects": [obj.name for obj in objects],
+        "measured": measured,
+        "min_dimensions": min_dims,
+        "max_dimensions": max_dims,
+        "bounds_source": "World-space evaluated mesh/modifier bounds",
+    }
 
 
 def generate_quality_report(params: dict[str, Any]) -> dict[str, Any]:
-    """Generate a compact scene quality report."""
+    """Generate a filtered report; each include_* strictly toggles its section."""
     objects = _quality_objects(params)
+    include_counts = _l11_optional_bool(params, "include_counts", True)
+    include_materials = _l11_optional_bool(params, "include_materials", True)
+    include_collections = _l11_optional_bool(params, "include_collections", True)
+    include_issues = _l11_optional_bool(params, "include_issues", True)
     report: dict[str, Any] = {"object_count": len(objects)}
-    if params.get("include_counts", True):
-        report["type_counts"] = {}
+    if include_counts:
+        type_counts: dict[str, int] = {}
         for obj in objects:
-            report["type_counts"][obj.type] = report["type_counts"].get(obj.type, 0) + 1
-    if params.get("include_materials", True):
-        report["materials"] = sorted({slot.material.name for obj in objects for slot in obj.material_slots if slot.material})
-    if params.get("include_collections", True):
-        report["collections"] = [{"name": collection.name, "objects": len(collection.objects)} for collection in bpy.data.collections]
-    if params.get("include_issues", True):
-        report["quality"] = validate_scene_quality(
-            {
-                "objects": [obj.name for obj in objects],
-                "checks": [
-                    "overlaps",
-                    "floating",
-                    "missing_materials",
-                    "bad_names",
-                    "unapplied_scale",
-                    "high_poly",
-                ],
-            }
-        )
+            type_counts[obj.type] = type_counts.get(obj.type, 0) + 1
+        report["type_counts"] = type_counts
+    if include_materials:
+        report["materials"] = sorted({
+            slot.material.name
+            for obj in objects
+            for slot in obj.material_slots
+            if slot.material is not None
+        })
+    if include_collections:
+        allowed_names = {obj.name for obj in objects}
+        collections = []
+        for collection in sorted(bpy.data.collections, key=lambda item: item.name):
+            filtered_count = sum(
+                1 for item in collection.objects if item.name in allowed_names
+            )
+            collections.append({
+                "name": collection.name,
+                "objects": filtered_count,
+                "total_objects": len(collection.objects),
+            })
+        report["collections"] = collections
+    if include_issues:
+        quality_payload: dict[str, Any] = {}
+        if objects:
+            quality_payload["objects"] = [obj.name for obj in objects]
+        report["quality"] = validate_scene_quality(quality_payload)
     return report
 
 
 def suggest_model_improvements(params: dict[str, Any]) -> dict[str, Any]:
-    """Suggest next modeling improvements."""
-    quality = validate_scene_quality({"objects": params.get("objects") or None})
-    suggestions = []
-    issue_types = {issue["type"] for issue in quality["issues"]}
-    if "MissingMaterial" in issue_types:
-        suggestions.append("Assign PBR/toon materials to unshaded mesh objects.")
-    if "UnappliedScale" in issue_types:
-        suggestions.append("Apply transforms or normalize scale before beveling/boolean operations.")
-    if "BoundsOverlap" in issue_types:
-        suggestions.append("Resolve object overlaps with get_bounding_box, align_objects, or snap_to_ground.")
-    if "FloatingObject" in issue_types:
-        suggestions.append("Use snap_to_ground on floating objects.")
-    if params.get("target_quality", "production") == "production":
-        suggestions.extend(["Add bevels/weighted normals to hard-surface parts.", "Organize components under named roots and attach semantic metadata.", "Render orthographic previews for visual review."])
-    return {"quality": quality, "suggestions": suggestions}
+    """Suggest improvements derived from real quality issues plus target-quality advice."""
+    objects = _quality_objects(params)
+    raw_target = params.get("target_quality", "production")
+    if raw_target is None:
+        raw_target = "production"
+    if not isinstance(raw_target, str) or raw_target.lower() not in {
+        "draft", "clean", "production",
+    }:
+        raise CommandError("InvalidParams", "target_quality must be draft, clean, or production.", 400)
+    target_quality = raw_target.lower()
+    quality_payload: dict[str, Any] = {}
+    if objects:
+        quality_payload["objects"] = [obj.name for obj in objects]
+    quality = validate_scene_quality(quality_payload)
+    issue_map: dict[str, set[str]] = {}
+    for issue in quality["issues"]:
+        issue_type = str(issue.get("type", "UnknownIssue"))
+        names = issue_map.setdefault(issue_type, set())
+        if isinstance(issue.get("object"), str):
+            names.add(issue["object"])
+        for item in issue.get("objects", []) or []:
+            if isinstance(item, str):
+                names.add(item)
+    advice = {
+        "MissingMaterial": "Assign PBR/toon materials to unshaded mesh objects.",
+        "UnappliedScale": "Apply transforms or normalize scale before bevel/boolean operations.",
+        "BoundsOverlap": "Resolve object bounding-box overlaps with get_bounding_box/align tools.",
+        "FloatingObject": "Use snap_to_ground or adjust placement on floating objects.",
+        "HighPoly": "Reduce polygon count or use decimate/modifiers on high-poly objects.",
+        "GenericName": "Rename generic objects with semantic names.",
+        "NoParent": "Parent loose parts under named root objects for easier management.",
+        "MissingMetadata": "Attach semantic metadata to objects/collections.",
+        "ThinGeometry": "Give thin geometry thickness or confirm planes/cloth are intended.",
+    }
+    suggestions: list[str] = []
+    suggestion_items: list[dict[str, Any]] = []
+    for issue_type in sorted(issue_map):
+        names = sorted(issue_map[issue_type])
+        text = advice.get(issue_type, "Review the detected issue and fix it before finalizing.")
+        line = f"Detected issue {issue_type}: {text} Affected: {', '.join(names)}."
+        suggestions.append(line)
+        suggestion_items.append({
+            "kind": "detected_issue",
+            "issue_type": issue_type,
+            "objects": names,
+            "suggestion": line,
+        })
+    general_by_quality = {
+        "draft": [
+            "General: Draft target focuses on resolving detected issues; defer finishing polish and production checks.",
+        ],
+        "clean": [
+            "General: Keep names, metadata and collection/root organization consistent for clean handoff.",
+            "General: Review materials and UV assignment before moving to production detailing.",
+        ],
+        "production": [
+            "General: Add bevels and weighted normals to hard-surface parts.",
+            "General: Organize components under named roots and attach semantic metadata.",
+            "General: Render orthographic previews for visual review.",
+        ],
+    }
+    for line in general_by_quality[target_quality]:
+        suggestions.append(line)
+        suggestion_items.append({
+            "kind": "general",
+            "issue_type": None,
+            "objects": [],
+            "suggestion": line,
+        })
+    return {
+        "quality": quality,
+        "target_quality": target_quality,
+        "detected_issue_types": sorted(issue_map),
+        "suggestions": suggestions,
+        "suggestion_items": suggestion_items,
+    }
 
 
 def _eevee_engine_id() -> str:
@@ -12124,7 +13350,37 @@ def create_rotation_animation(params: dict[str, Any]) -> dict[str, Any]:
         "keyframes_created": len(keyed_frames),
         "frame_restored": scene.frame_current == old_frame,
     }
+    outside_frames_raw: list[float] = []
+    for curve in _get_fcurves(obj):
+        if curve.data_path not in {
+            "rotation_euler",
+            "rotation_quaternion",
+            "rotation_axis_angle",
+        }:
+            continue
+        for point in curve.keyframe_points:
+            frame_value = float(point.co.x)
+            if frame_value < sf - 1e-4 or frame_value > ef + 1e-4:
+                outside_frames_raw.append(round(frame_value, 4))
+    outside_frames: list[int | float] = []
+    for value in sorted(set(outside_frames_raw)):
+        if abs(value - round(value)) < 1e-4:
+            outside_frames.append(int(round(value)))
+        else:
+            outside_frames.append(value)
+    response["out_of_range_rotation_frames"] = outside_frames
     response.update(_shared_action_fields(obj))
+    warnings = list(response.get("warnings", []))
+    outside_warning = None
+    if outside_frames:
+        frames_text = ", ".join(str(frame) for frame in outside_frames)
+        outside_warning = (
+            f"Existing rotation keyframes outside requested range "
+            f"[{sf}, {ef}] were left untouched (not deleted): frames {frames_text}."
+        )
+        warnings.append(outside_warning)
+    response["warnings"] = warnings
+    response["warning"] = outside_warning if outside_warning else (warnings[0] if warnings else None)
     return response
 
 
@@ -13131,81 +14387,253 @@ def setup_studio_backdrop_and_lighting(params: dict[str, Any]) -> dict[str, Any]
     }
 
 
-@_restore_mode_after_call
+def _l11_allocate_modifier_name(obj: Any, preferred: str) -> str:
+    if obj.modifiers.get(preferred) is None:
+        return preferred
+    candidate = f"{preferred}_MCP"
+    if obj.modifiers.get(candidate) is None:
+        return candidate
+    index = 2
+    while obj.modifiers.get(f"{candidate}_{index}") is not None:
+        index += 1
+    return f"{candidate}_{index}"
+
+
+def _l11_polish_mesh_topology(
+    mesh: Any,
+    merge_distance: float,
+    remove_loose_edges: bool,
+) -> None:
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    try:
+        if len(bm.verts) > 0:
+            bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=float(merge_distance))
+        if remove_loose_edges:
+            loose_edges = [edge for edge in bm.edges if not edge.link_faces]
+            if loose_edges:
+                bmesh.ops.delete(bm, geom=loose_edges, context="EDGES")
+            loose_verts = [vertex for vertex in bm.verts if not vertex.link_edges]
+            if loose_verts:
+                bmesh.ops.delete(bm, geom=loose_verts, context="VERTS")
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    mesh.update()
+
+
+def _l11_polish_shading(mesh: Any, auto_smooth_angle: float) -> None:
+    edge_normals: dict[tuple[int, int], list[Any]] = {}
+    for polygon in mesh.polygons:
+        polygon.use_smooth = True
+        normal = polygon.normal.copy()
+        vertices = list(polygon.vertices)
+        for index, vertex in enumerate(vertices):
+            other = vertices[(index + 1) % len(vertices)]
+            key = (min(int(vertex), int(other)), max(int(vertex), int(other)))
+            edge_normals.setdefault(key, []).append(normal)
+    threshold = math.radians(float(auto_smooth_angle))
+    for edge in mesh.edges:
+        key = (min(int(edge.vertices[0]), int(edge.vertices[1])),
+               max(int(edge.vertices[0]), int(edge.vertices[1])))
+        normals = edge_normals.get(key, [])
+        sharp = False
+        if len(normals) >= 2:
+            first = normals[0]
+            second = normals[1]
+            if first.length > 1e-12 and second.length > 1e-12:
+                first.normalize()
+                second.normalize()
+                dot = max(-1.0, min(1.0, float(first.dot(second))))
+                sharp = math.acos(dot) > threshold
+        edge.use_edge_sharp = sharp
+    if hasattr(mesh, "use_auto_smooth"):
+        mesh.use_auto_smooth = True
+        mesh.auto_smooth_angle = threshold
+
+
+def _l11_ensure_polish_modifier(obj: Any, keep_sharp: bool) -> Any:
+    stored = obj.get("mcp:polish_weighted_normal")
+    modifier = obj.modifiers.get(stored) if isinstance(stored, str) else None
+    if modifier is None or modifier.type != "WEIGHTED_NORMAL":
+        name = _l11_allocate_modifier_name(obj, "MCP_Weighted_Normals")
+        modifier = obj.modifiers.new(name=name, type="WEIGHTED_NORMAL")
+        obj["mcp:polish_weighted_normal"] = modifier.name
+    modifier.keep_sharp = bool(keep_sharp)
+    return modifier
+
+
 def polish_topology(params: dict[str, Any]) -> dict[str, Any]:
-    names = params.get("objects")
-    if not names:
-        names = [obj.name for obj in bpy.context.selected_objects if obj.type == 'MESH']
-        
-    if not names:
-        raise CommandError("NoObjectsSelected", "Provide objects list or select at least one mesh object.")
-        
-    polished_count = 0
-    for name in names:
-        obj = _object(name)
-        if obj.type != 'MESH':
-            continue
-            
-        bpy.context.view_layer.objects.active = obj
-        bpy.ops.object.select_all(action='DESELECT')
-        obj.select_set(True)
-        bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
-        
-        bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='BOUNDS')
-        
-        bpy.ops.object.mode_set(mode='EDIT')
-        bm = bmesh.from_edit_mesh(obj.data)
-        
-        dist = params.get("merge_distance", 0.0001)
-        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=dist)
-        
-        loose_verts = [v for v in bm.verts if not v.link_edges]
-        bmesh.ops.delete(bm, geom=loose_verts, context='VERTS')
-        
-        loose_edges = [e for e in bm.edges if not e.link_faces]
-        if loose_edges and params.get("remove_loose_edges", True):
-            bmesh.ops.delete(bm, geom=loose_edges, context='EDGES')
-            
-        bmesh.update_edit_mesh(obj.data)
-        bpy.ops.object.mode_set(mode='OBJECT')
-        
-        has_custom = False
-        if hasattr(obj.data, "has_custom_normals"):
-            has_custom = obj.data.has_custom_normals
-        elif hasattr(obj.data, "has_custom_split_normals"):
-            has_custom = obj.data.has_custom_split_normals
-            
-        if has_custom:
-            bpy.ops.mesh.customdata_custom_splitnormals_clear()
-            
-        for poly in obj.data.polygons:
-            poly.use_smooth = True
-            
-        mod_name = "MCP_Weighted_Normals"
-        if mod_name in obj.modifiers:
-            obj.modifiers.remove(obj.modifiers[mod_name])
-        wn_mod = obj.modifiers.new(name=mod_name, type='WEIGHTED_NORMAL')
-        wn_mod.keep_sharp = params.get("keep_sharp", True)
-        
-        if hasattr(obj.data, "use_auto_smooth"):
-            obj.data.use_auto_smooth = True
-            obj.data.auto_smooth_angle = math.radians(params.get("auto_smooth_angle", 30.0))
-        elif "shade_smooth_by_angle" in dir(bpy.ops.object):
-            # Blender 4.2+ / 5.1+ operator
-            bpy.ops.object.shade_smooth_by_angle(angle=math.radians(params.get("auto_smooth_angle", 30.0)))
+    """Polish topology safely without applying transforms, moving origins or losing data."""
+    raw_objects = params.get("objects", None)
+    if raw_objects is None or raw_objects == []:
+        objects = [
+            obj for obj in bpy.context.selected_objects
+            if obj.type == "MESH"
+        ]
+        if not objects:
+            raise CommandError(
+                "NoObjectsSelected",
+                "Provide objects list or select at least one mesh object.",
+                400,
+            )
+    else:
+        if not isinstance(raw_objects, list | tuple):
+            raise CommandError("InvalidParams", "objects must be a list of mesh names or null.", 400)
+        objects = []
+        seen: set[str] = set()
+        for name in raw_objects:
+            if not isinstance(name, str) or not name.strip():
+                raise CommandError("InvalidParams", "objects entries must be non-empty strings.", 400)
+            obj = _object(name)
+            if obj.type != "MESH":
+                raise CommandError(
+                    "InvalidObjectType",
+                    f"Object '{obj.name}' is not a mesh (type={obj.type}); no objects were modified.",
+                    400,
+                )
+            if obj.name not in seen:
+                seen.add(obj.name)
+                objects.append(obj)
+    raw_merge = params.get("merge_distance", 0.0001)
+    merge_distance = 0.0001 if raw_merge is None else _l11_require_number(
+        raw_merge, "merge_distance", minimum=0.0
+    )
+    remove_loose_edges = _l11_optional_bool(params, "remove_loose_edges", True)
+    keep_sharp = _l11_optional_bool(params, "keep_sharp", True)
+    raw_angle = params.get("auto_smooth_angle", 30.0)
+    auto_smooth_angle = 30.0 if raw_angle is None else _l11_require_number(
+        raw_angle, "auto_smooth_angle", minimum=0.0, maximum=180.0
+    )
+    unique_meshes: dict[int, dict[str, Any]] = {}
+    for obj in objects:
+        key = id(obj.data)
+        entry = unique_meshes.setdefault(key, {"mesh": obj.data, "objects": []})
+        entry["objects"].append(obj)
+    details: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    affected_objects: set[str] = set()
+    shared_meshes: list[dict[str, Any]] = []
+    total_vertices_before = 0
+    total_vertices_after = 0
+    total_faces_before = 0
+    total_faces_after = 0
+    for entry in unique_meshes.values():
+        mesh = entry["mesh"]
+        mesh_objects = entry["objects"]
+        vertices_before = len(mesh.vertices)
+        faces_before = len(mesh.polygons)
+        shape_keys_present = mesh.shape_keys is not None
+        custom_normals_present = bool(
+            getattr(mesh, "has_custom_normals", False)
+            or getattr(mesh, "has_custom_split_normals", False)
+        )
+        skipped_reason = None
+        if shape_keys_present and custom_normals_present:
+            skipped_reason = "shape_keys_and_custom_normals_preserved_topology_skipped"
+        elif shape_keys_present:
+            skipped_reason = "shape_keys_preserved_topology_skipped"
+        elif custom_normals_present:
+            skipped_reason = "custom_normals_preserved_topology_skipped"
         else:
-            # Fallback if SMOOTH_BY_ANGLE modifier exists (Blender 4.1)
-            if "Smooth by Angle" not in obj.modifiers:
-                try:
-                    sba_mod = obj.modifiers.new("Smooth by Angle", "SMOOTH_BY_ANGLE")
-                    sba_mod.angle = math.radians(params.get("auto_smooth_angle", 30.0))
-                    bpy.ops.object.modifier_move_to_index(modifier=sba_mod.name, index=0)
-                except Exception:
-                    pass
-                
-        polished_count += 1
-        
-    return {"polished_count": polished_count, "objects": names}
+            try:
+                _l11_polish_mesh_topology(mesh, merge_distance, remove_loose_edges)
+            except Exception as exc:
+                raise CommandError(
+                    "PolishFailed",
+                    f"Topology polish failed for mesh '{mesh.name}': {exc}",
+                    500,
+                ) from exc
+        _l11_polish_shading(mesh, auto_smooth_angle)
+        vertices_after = len(mesh.vertices)
+        faces_after = len(mesh.polygons)
+        all_mesh_objects = sorted({
+            other.name for other in bpy.data.objects
+            if other.type == "MESH" and other.data == mesh
+        })
+        target_names = {obj.name for obj in mesh_objects}
+        for obj in mesh_objects:
+            modifier = _l11_ensure_polish_modifier(obj, keep_sharp)
+            shared_users = sorted(name for name in all_mesh_objects if name != obj.name)
+            affected_objects.update(shared_users)
+            detail_warnings: list[str] = []
+            if skipped_reason == "shape_keys_preserved_topology_skipped":
+                message = (
+                    f"Object '{obj.name}' has shape keys; merge/loose topology cleanup was "
+                    "skipped to preserve them."
+                )
+                detail_warnings.append(message)
+                warnings.append(message)
+            elif skipped_reason == "custom_normals_preserved_topology_skipped":
+                message = (
+                    f"Object '{obj.name}' has custom normals; merge/loose topology cleanup "
+                    "was skipped to preserve them."
+                )
+                detail_warnings.append(message)
+                warnings.append(message)
+            elif skipped_reason == "shape_keys_and_custom_normals_preserved_topology_skipped":
+                message = (
+                    f"Object '{obj.name}' has shape keys and custom normals; merge/loose "
+                    "topology cleanup was skipped to preserve them."
+                )
+                detail_warnings.append(message)
+                warnings.append(message)
+            if shared_users:
+                message = (
+                    f"Mesh data for '{obj.name}' is shared with: {', '.join(shared_users)}; "
+                    "topology/shading changes also affect those objects."
+                )
+                detail_warnings.append(message)
+                warnings.append(message)
+            details.append({
+                "name": obj.name,
+                "vertices_before": vertices_before,
+                "vertices_after": vertices_after,
+                "faces_before": faces_before,
+                "faces_after": faces_after,
+                "modifier_name": modifier.name,
+                "keep_sharp": bool(modifier.keep_sharp),
+                "auto_smooth_angle": float(auto_smooth_angle),
+                "shape_keys_preserved": shape_keys_present,
+                "custom_normals_preserved": custom_normals_present,
+                "skipped_topology_reason": skipped_reason,
+                "shared_mesh_users": shared_users,
+                "warnings": detail_warnings,
+            })
+            total_vertices_before += vertices_before
+            total_vertices_after += vertices_after
+            total_faces_before += faces_before
+            total_faces_after += faces_after
+        if len(all_mesh_objects) > 1:
+            shared_meshes.append({
+                "mesh": mesh.name,
+                "users": all_mesh_objects,
+                "targets": sorted(target_names),
+            })
+    response = {
+        "polished_count": len(details),
+        "objects": [detail["name"] for detail in details],
+        "vertices_before": total_vertices_before,
+        "vertices_after": total_vertices_after,
+        "faces_before": total_faces_before,
+        "faces_after": total_faces_after,
+        "details": details,
+        "affected_objects": sorted(affected_objects),
+        "shared_meshes": shared_meshes,
+        "warnings": warnings,
+        "preserved": [
+            "object transforms/matrix_world and origin",
+            "UV layers, materials and vertex groups",
+            "user modifiers and children/parenting",
+            "custom normals and shape keys (topology skipped for those meshes)",
+            "hidden state, selection, active object and current frame",
+        ],
+        "limitations": (
+            "Merge/loose cleanup is skipped for meshes with shape keys or custom normals so "
+            "they are preserved; shared mesh users are listed; one undo step covers the call."
+        ),
+    }
+    return response
 
 
 @_restore_mode_after_call

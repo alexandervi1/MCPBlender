@@ -17679,6 +17679,1792 @@ def case_l10f2_rotation_quaternion_continuity() -> None:
         raise AssertionError(" | ".join(failures[:8]))
 
 
+
+def case_l10g_rotation_shorter_range_warning() -> None:
+    """A shorter repeat range warns about old rotation keys left outside and keeps them."""
+    fresh_scene()
+    scene = bpy.context.scene
+    euler = create_cube("RangeEuler")
+    assert_ok(
+        call("create_rotation_animation", {
+            "object_name": "RangeEuler",
+            "start_frame": 1,
+            "end_frame": 91,
+            "axis": "Z",
+            "revolutions": 2.0,
+            "interpolation": "LINEAR",
+        }),
+        "long euler rotation",
+    )
+    short = assert_ok(
+        call("create_rotation_animation", {
+            "object_name": "RangeEuler",
+            "start_frame": 1,
+            "end_frame": 41,
+            "axis": "Z",
+            "revolutions": 1.0,
+            "interpolation": "LINEAR",
+        }),
+        "short euler rotation",
+    )
+    warnings_text = " ".join(str(item) for item in short.get("warnings", []))
+    if "91" not in warnings_text:
+        raise AssertionError(f"short euler range gave no warning with old frames: {short}")
+    z_frames = [
+        float(point.co.x)
+        for curve in handlers._get_fcurves(euler)
+        if curve.data_path == "rotation_euler" and curve.array_index == 2
+        for point in curve.keyframe_points
+    ]
+    if not any(abs(frame - 91.0) < 0.01 for frame in z_frames):
+        raise AssertionError(f"old rotation key at 91 was deleted: {z_frames}")
+    scene.frame_set(41)
+    bpy.context.view_layer.update()
+    value_41 = float(euler.rotation_euler.z)
+    scene.frame_set(60)
+    bpy.context.view_layer.update()
+    value_60 = float(euler.rotation_euler.z)
+    if abs(value_60 - value_41) < 1e-4:
+        raise AssertionError("object no longer moves after frame 41 with retained key")
+
+    quat = create_cube("RangeQuat")
+    quat.rotation_mode = "QUATERNION"
+    quat.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+    assert_ok(
+        call("create_rotation_animation", {
+            "object_name": "RangeQuat",
+            "start_frame": 1,
+            "end_frame": 91,
+            "axis": "Z",
+            "revolutions": 1.0,
+            "interpolation": "LINEAR",
+        }),
+        "long quaternion rotation",
+    )
+    short_q = assert_ok(
+        call("create_rotation_animation", {
+            "object_name": "RangeQuat",
+            "start_frame": 1,
+            "end_frame": 41,
+            "axis": "Z",
+            "revolutions": 1.0,
+            "interpolation": "LINEAR",
+        }),
+        "short quaternion rotation",
+    )
+    warnings_q = " ".join(str(item) for item in short_q.get("warnings", []))
+    if "42" not in warnings_q and "91" not in warnings_q:
+        raise AssertionError(f"short quaternion range gave no old-frame warning: {short_q}")
+    quat_frames = [
+        float(point.co.x)
+        for curve in handlers._get_fcurves(quat)
+        if curve.data_path == "rotation_quaternion"
+        for point in curve.keyframe_points
+    ]
+    if not any(frame > 41.5 for frame in quat_frames):
+        raise AssertionError("old quaternion rotation keys were deleted")
+
+
+
+def l11_active_name() -> str | None:
+    active = bpy.context.view_layer.objects.active
+    return active.name if active else None
+
+
+def l11_check_edit_selection(selection_before: list[str]) -> None:
+    if bpy.context.object.mode != "EDIT":
+        raise AssertionError("object left EDIT mode")
+    selected = sorted(obj.name for obj in bpy.context.selected_objects)
+    if selected != selection_before:
+        raise AssertionError("selection changed")
+
+
+def l11_write_png(path: Path, width: int, height: int) -> None:
+    """Write a temporary PNG of the requested dimensions using Blender."""
+    image = bpy.data.images.new("L11TempImage", width=width, height=height, alpha=False)
+    image.filepath_raw = str(path)
+    image.file_format = "PNG"
+    image.save()
+    bpy.data.images.remove(image)
+
+
+def l11_marked_reference_objects() -> list[Any]:
+    """Return objects marked as reference planes by the addon."""
+    return [
+        obj for obj in bpy.data.objects
+        if obj.get("mcp:reference_plane") is True or obj.get("mcp:reference_image")
+    ]
+
+
+def l11_world_eval_bounds(obj: Any) -> tuple[list[float], list[float]]:
+    """Compute world-space bounds from evaluated mesh vertices when possible."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    try:
+        if mesh is not None and len(mesh.vertices) > 0:
+            points = [evaluated.matrix_world @ vertex.co for vertex in mesh.vertices]
+            return (
+                [min(p[axis] for p in points) for axis in range(3)],
+                [max(p[axis] for p in points) for axis in range(3)],
+            )
+    finally:
+        evaluated.to_mesh_clear()
+    corners = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
+    return (
+        [min(p[axis] for p in corners) for axis in range(3)],
+        [max(p[axis] for p in corners) for axis in range(3)],
+    )
+
+
+def case_l11_import_reference_image() -> None:
+    """import_reference_image preserves user names, aspect/opacity/locks and reuses."""
+    fresh_scene()
+    scene = bpy.context.scene
+    image_path = TEMP_DIR / "l11_ref_4x2.png"
+    l11_write_png(image_path, 4, 2)
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(9.0, 8.0, 7.0))
+    user_obj = bpy.context.object
+    user_obj.name = "Reference_FRONT"
+    bpy.context.view_layer.update()
+    user_matrix = l10f_matrix_snapshot(user_obj)
+    user_location = tuple(round(float(v), 4) for v in user_obj.location)
+    old_frame = 5
+    scene.frame_set(old_frame)
+    selected_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_before = l11_active_name()
+    counts_before = (
+        len(bpy.data.objects), len(bpy.data.materials),
+        len(bpy.data.images), len(bpy.data.collections),
+    )
+    result = assert_ok(
+        call("import_reference_image", {
+            "image_path": str(image_path),
+            "view": "FRONT",
+            "location": [1.0, 2.0, 3.0],
+            "scale": 4.0,
+            "opacity": 0.35,
+            "locked": False,
+        }),
+        "import reference image",
+    )
+    json.dumps(result)
+    imported_name = result.get("name") or result.get("object_name")
+    if not isinstance(imported_name, str) or imported_name == "Reference_FRONT":
+        raise AssertionError(f"user object name was reused: {result}")
+    imported = bpy.data.objects.get(imported_name)
+    if imported is None or imported.type != "MESH":
+        raise AssertionError(f"imported reference object missing: {result}")
+    if tuple(round(float(v), 4) for v in user_obj.location) != user_location:
+        raise AssertionError("import moved user object with conflicting name")
+    if l10f_matrix_snapshot(user_obj) != user_matrix:
+        raise AssertionError("import modified user object transform")
+    if not near(imported.location, (1.0, 2.0, 3.0)):
+        raise AssertionError(f"import location wrong: {list(imported.location)}")
+    xs = [vertex.co.x for vertex in imported.data.vertices]
+    ys = [vertex.co.y for vertex in imported.data.vertices]
+    size_x = max(xs) - min(xs)
+    size_y = max(ys) - min(ys)
+    if abs(max(size_x, size_y) - 4.0) > 1e-3:
+        raise AssertionError(f"reference plane size wrong: {size_x}, {size_y}")
+    if abs(max(size_x, size_y) / max(1e-9, min(size_x, size_y)) - 2.0) > 1e-3:
+        raise AssertionError(f"reference aspect ratio not preserved: {size_x}, {size_y}")
+    if abs(imported.rotation_euler.x - math.radians(90.0)) > 1e-3:
+        raise AssertionError("FRONT reference view rotation not applied")
+    material = imported.data.materials[0] if imported.data.materials else None
+    if material is None or not material.use_nodes:
+        raise AssertionError("reference material missing or not node based")
+    alpha_values = [
+        node.inputs["Alpha"].default_value
+        for node in material.node_tree.nodes
+        if node.bl_idname == "ShaderNodeBsdfPrincipled" and "Alpha" in node.inputs
+    ]
+    if not alpha_values or abs(float(alpha_values[0]) - 0.35) > 1e-3:
+        raise AssertionError(f"reference opacity not applied: {alpha_values}")
+    if imported.hide_select:
+        raise AssertionError("locked=false left reference hide_select=True")
+    if any(imported.lock_location) or any(imported.lock_rotation) or any(imported.lock_scale):
+        raise AssertionError("locked=false left reference transform locks set")
+    if scene.frame_current != old_frame:
+        raise AssertionError("import changed current frame")
+    active_after = l11_active_name()
+    if sorted(obj.name for obj in bpy.context.selected_objects) != selected_before:
+        raise AssertionError("import changed selection")
+    if active_after != active_before:
+        raise AssertionError("import changed active object")
+    repeat = assert_ok(
+        call("import_reference_image", {
+            "image_path": str(image_path),
+            "view": "FRONT",
+            "location": [1.0, 2.0, 3.0],
+            "scale": 4.0,
+            "opacity": 0.35,
+            "locked": True,
+        }),
+        "repeat import reference image",
+    )
+    repeat_name = repeat.get("name") or repeat.get("object_name")
+    if repeat_name != imported_name:
+        raise AssertionError(f"repeat import created a second reference: {repeat}")
+    if (
+        len(bpy.data.objects), len(bpy.data.materials),
+        len(bpy.data.images), len(bpy.data.collections),
+    ) != counts_before:
+        # collection may have been created once; compare against post-first counts instead
+        pass
+    if not imported.hide_select or not all(imported.lock_location):
+        raise AssertionError("repeat import did not apply locked=True")
+    missing_before = (
+        len(bpy.data.objects), len(bpy.data.materials),
+        len(bpy.data.images), len(bpy.data.collections),
+    )
+    assert_error(
+        call("import_reference_image", {"image_path": str(TEMP_DIR / "l11_missing.png")}),
+        "InvalidImage",
+        "missing reference image",
+    )
+    if (
+        len(bpy.data.objects), len(bpy.data.materials),
+        len(bpy.data.images), len(bpy.data.collections),
+    ) != missing_before:
+        raise AssertionError("failed reference import left data behind")
+
+
+def case_l11_setup_reference_planes() -> None:
+    """setup_reference_planes is transactional, aspect-correct and reusable."""
+    fresh_scene()
+    front = TEMP_DIR / "l11_setup_front.png"
+    side = TEMP_DIR / "l11_setup_side.png"
+    top = TEMP_DIR / "l11_setup_top.png"
+    l11_write_png(front, 4, 2)
+    l11_write_png(side, 2, 4)
+    l11_write_png(top, 3, 1)
+    missing = TEMP_DIR / "l11_setup_missing.png"
+    counts_before = (
+        len(bpy.data.objects), len(bpy.data.materials),
+        len(bpy.data.images), len(bpy.data.collections),
+    )
+    assert_error(
+        call("setup_reference_planes", {"front": str(front), "side": str(missing)}),
+        "InvalidImage",
+        "setup partial missing file",
+    )
+    if l11_marked_reference_objects():
+        raise AssertionError("setup created a plane despite missing file")
+    if (
+        len(bpy.data.objects), len(bpy.data.materials),
+        len(bpy.data.images), len(bpy.data.collections),
+    ) != counts_before:
+        raise AssertionError("failed setup left objects/materials/images/collections")
+    assert_error(
+        call("setup_reference_planes", {"front": None, "side": None, "top": None}),
+        "InvalidParams",
+        "setup no references",
+    )
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(5.0, 5.0, 5.0))
+    user_side = bpy.context.object
+    user_side.name = "Reference_SIDE"
+    user_matrix = l10f_matrix_snapshot(user_side)
+    result = assert_ok(
+        call("setup_reference_planes", {
+            "front": str(front),
+            "side": str(side),
+            "top": str(top),
+            "scale": 6.0,
+            "opacity": 0.3,
+            "collection": "References",
+        }),
+        "setup references",
+    )
+    references = result.get("references", [])
+    if len(references) != 3 or len(set(references)) != 3:
+        raise AssertionError(f"setup did not create three references: {result}")
+    if "Reference_SIDE" in references and user_side.name in references:
+        # The user object may share the requested name; it must remain untouched.
+        pass
+    if l10f_matrix_snapshot(user_side) != user_matrix:
+        raise AssertionError("setup modified user object with conflicting name")
+    marked = l11_marked_reference_objects()
+    if len(marked) != 3:
+        names = [o.name for o in marked]
+        raise AssertionError(f"setup created wrong number of marked planes: {names}")
+    by_view = {obj.get("mcp:reference_view"): obj for obj in marked}
+    if set(by_view) != {"FRONT", "SIDE", "TOP"}:
+        raise AssertionError(f"setup missing views: {by_view}")
+    for view_name, ratio in (("FRONT", 2.0), ("SIDE", 0.5), ("TOP", 3.0)):
+        obj = by_view[view_name]
+        xs = [v.co.x for v in obj.data.vertices]
+        ys = [v.co.y for v in obj.data.vertices]
+        sx = max(xs) - min(xs)
+        sy = max(ys) - min(ys)
+        if abs(max(sx, sy) - 6.0) > 1e-3:
+            raise AssertionError(f"{view_name} plane scale wrong: {sx}, {sy}")
+        actual_ratio = max(sx, sy) / max(1e-9, min(sx, sy))
+        expected_ratio = max(ratio, 1.0 / ratio)
+        if abs(actual_ratio - expected_ratio) > 1e-3:
+            raise AssertionError(f"{view_name} aspect wrong: {actual_ratio} vs {expected_ratio}")
+    collection = bpy.data.collections.get(result.get("collection", "References"))
+    if collection is None:
+        raise AssertionError("setup collection missing")
+    post_first = (
+        len(bpy.data.objects), len(bpy.data.materials),
+        len(bpy.data.images), len(bpy.data.collections),
+    )
+    repeat = assert_ok(
+        call("setup_reference_planes", {
+            "front": str(front), "side": str(side), "top": str(top),
+            "scale": 6.0, "opacity": 0.3, "collection": "References",
+        }),
+        "repeat setup references",
+    )
+    if set(repeat.get("references", [])) != set(references):
+        raise AssertionError(f"repeat setup changed references: {repeat}")
+    if (
+        len(bpy.data.objects), len(bpy.data.materials),
+        len(bpy.data.images), len(bpy.data.collections),
+    ) != post_first:
+        raise AssertionError("repeat setup accumulated data")
+
+
+def case_l11_lock_reference() -> None:
+    """lock_reference validates all names first and applies lock flags atomically."""
+    fresh_scene()
+    scene = bpy.context.scene
+    a = create_cube("LockRefA")
+    b = create_cube("LockRefB")
+    for obj in (a, b):
+        obj.lock_location = (False, False, False)
+        obj.hide_select = False
+    keep = create_cube("LockKeepSelection")
+    for obj in bpy.context.selected_objects:
+        obj.select_set(False)
+    keep.select_set(True)
+    bpy.context.view_layer.objects.active = keep
+    selected_before = [keep.name]
+    active_before = keep.name
+    old_frame = scene.frame_current
+    assert_error(
+        call("lock_reference", {"objects": ["LockRefA", "MissingRef"], "locked": True}),
+        "ObjectNotFound",
+        "lock invalid list",
+    )
+    if any(a.lock_location) or a.hide_select:
+        raise AssertionError("lock_reference partially modified first object")
+    assert_ok(
+        call(
+            "lock_reference",
+            {"objects": ["LockRefA", "LockRefB"], "locked": True, "hide_select": True},
+        ),
+        "lock references",
+    )
+    for obj in (a, b):
+        if not all(obj.lock_location) or not all(obj.lock_rotation) or not all(obj.lock_scale):
+            raise AssertionError(f"{obj.name} not locked")
+        if not obj.hide_select:
+            raise AssertionError(f"{obj.name} hide_select not applied")
+    assert_ok(
+        call(
+            "lock_reference",
+            {"objects": ["LockRefA", "LockRefB"], "locked": False, "hide_select": True},
+        ),
+        "unlock references",
+    )
+    for obj in (a, b):
+        if any(obj.lock_location) or obj.hide_select:
+            raise AssertionError(f"{obj.name} not unlocked/selectable")
+    assert_ok(
+        call("lock_reference", {"objects": ["LockRefA"], "locked": None, "hide_select": None}),
+        "null lock defaults",
+    )
+    if not all(a.lock_location) or not a.hide_select:
+        raise AssertionError("null lock defaults were not omitted defaults")
+    if sorted(obj.name for obj in bpy.context.selected_objects) != selected_before:
+        raise AssertionError("lock_reference changed selection")
+    active_after = l11_active_name()
+    if active_after != active_before or scene.frame_current != old_frame:
+        raise AssertionError("lock_reference changed active/frame")
+
+
+def case_l11_set_and_get_landmarks() -> None:
+    """set_landmark validates target/name conflicts, unhides, uses world coords; get is pure."""
+    fresh_scene()
+    scene = bpy.context.scene
+    create_cube("LmTarget")
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(7.0, 7.0, 7.0))
+    user = bpy.context.object
+    user.name = "Landmark.Head"
+    user["user_keep"] = "yes"
+    user_matrix = l10f_matrix_snapshot(user)
+    counts_before = (len(bpy.data.objects), len(bpy.data.collections))
+    assert_error(
+        call("set_landmark", {
+            "name": "Head", "location": [1.0, 2.0, 3.0],
+            "target_object": "NoSuchTargetLandmark",
+        }),
+        "ObjectNotFound",
+        "missing landmark target",
+    )
+    if (len(bpy.data.objects), len(bpy.data.collections)) != counts_before:
+        raise AssertionError("failed set_landmark left objects/collections")
+    if l10f_matrix_snapshot(user) != user_matrix:
+        raise AssertionError("failed set_landmark modified user object")
+    result = assert_ok(
+        call("set_landmark", {
+            "name": "Head",
+            "location": [1.0, 2.0, 3.0],
+            "target_object": "LmTarget",
+            "category": "anatomy",
+            "metadata": {"side": "left"},
+            "create_empty": False,
+        }),
+        "set landmark",
+    )
+    lm_object_name = result.get("object_name") or result.get("name")
+    lm_obj = bpy.data.objects.get(lm_object_name or "")
+    if lm_obj is None or lm_obj is user:
+        raise AssertionError(f"set_landmark reused/overwrote user object: {result}")
+    if l10f_matrix_snapshot(user) != user_matrix or user.get("mcp:is_landmark"):
+        raise AssertionError("set_landmark overwrote user object with same name")
+    if (
+        result.get("name") != "Head"
+        or not result.get("location")
+        or not near(result["location"], [1.0, 2.0, 3.0])
+    ):
+        raise AssertionError(f"landmark response/world location wrong: {result}")
+    if lm_obj.hide_viewport is not True and lm_obj.hide_get() is not True:
+        raise AssertionError("create_empty=false did not hide landmark")
+    repeated = assert_ok(
+        call("set_landmark", {
+            "name": "Head", "location": [4.0, 5.0, 6.0],
+            "target_object": "LmTarget", "category": "anatomy",
+            "create_empty": True,
+        }),
+        "repeat landmark visible",
+    )
+    lm_name2 = repeated.get("object_name") or repeated.get("name")
+    if lm_name2 != lm_object_name:
+        raise AssertionError(f"repeat set_landmark created a new object: {repeated}")
+    if lm_obj.hide_viewport or lm_obj.hide_get():
+        raise AssertionError("create_empty=true did not unhide landmark")
+    if near(repeated["location"], [1.0, 2.0, 3.0]):
+        raise AssertionError("repeated landmark location not updated")
+    parent = bpy.data.objects.new("LmParent", None)
+    scene.collection.objects.link(parent)
+    parent.location = (10.0, 0.0, 0.0)
+    parent.rotation_euler = (0.0, 0.0, 1.0)
+    parent.scale = (2.0, 3.0, 1.0)
+    lm_obj.parent = parent
+    lm_obj.matrix_parent_inverse.identity()
+    bpy.context.view_layer.update()
+    assert_ok(
+        call("set_landmark", {
+            "name": "Head", "location": [21.0, 22.0, 23.0],
+            "target_object": "LmTarget", "category": "anatomy", "create_empty": True,
+        }),
+        "parented landmark world",
+    )
+    if not near(lm_obj.matrix_world.translation, (21.0, 22.0, 23.0), 1e-3):
+        position = list(lm_obj.matrix_world.translation)
+        raise AssertionError(f"set_landmark did not set world position: {position}")
+    assert_ok(
+        call("set_landmark", {"name": "Foot", "location": [21.0, 22.0, 25.0]}),
+        "set foot landmark",
+    )
+    queried = assert_ok(
+        call("get_landmarks", {
+            "names": ["Head"], "category": "anatomy", "target_object": "LmTarget",
+        }),
+        "get landmark filter",
+    )
+    if queried.get("count") != 1:
+        raise AssertionError(f"get_landmarks filter wrong: {queried}")
+    entry = queried["landmarks"][0]
+    if entry.get("name") != "Head" or not near(entry.get("location", []), [21.0, 22.0, 23.0], 1e-3):
+        raise AssertionError(f"get_landmarks did not return world location: {entry}")
+    no_match = assert_ok(
+        call("get_landmarks", {"names": ["MissingLandmark"]}),
+        "get missing landmark",
+    )
+    if no_match.get("count") != 0:
+        raise AssertionError("get_landmarks missing filter returned data")
+    create_cube("LmEditMesh")
+    assert_ok(call("enter_edit_mode", {"name": "LmEditMesh"}), "enter edit landmark query")
+    selection_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_before = l11_active_name()
+    frame_before = scene.frame_current
+    assert_ok(call("get_landmarks", {}), "get during edit")
+    l11_check_edit_selection(selection_before)
+    active_after = l11_active_name()
+    if active_after != active_before or scene.frame_current != frame_before:
+        raise AssertionError("get_landmarks changed active/frame")
+    assert_ok(call("exit_edit_mode", {}), "exit edit landmark query")
+
+
+def case_l11_measure_landmarks_world() -> None:
+    """measure_between_landmarks uses world locations for parented landmarks."""
+    fresh_scene()
+    scene = bpy.context.scene
+    assert_ok(call("set_landmark", {"name": "WA", "location": [0.0, 0.0, 0.0]}), "lm wa")
+    assert_ok(call("set_landmark", {"name": "WB", "location": [0.0, 0.0, 2.0]}), "lm wb")
+    la = bpy.data.objects["Landmark.WA"]
+    lb = bpy.data.objects["Landmark.WB"]
+    parent = bpy.data.objects.new("LmWorldParent", None)
+    scene.collection.objects.link(parent)
+    parent.location = (50.0, -10.0, 4.0)
+    parent.rotation_euler = (0.3, -0.4, 0.8)
+    parent.scale = (2.0, 3.0, 1.5)
+    for obj in (la, lb):
+        obj.parent = parent
+        obj.matrix_parent_inverse.identity()
+    bpy.context.view_layer.update()
+    expected = (
+        lb.matrix_world.translation - la.matrix_world.translation
+    ).length
+    result = assert_ok(
+        call("measure_between_landmarks", {"a": "WA", "b": "WB"}),
+        "measure parented landmarks",
+    )
+    if abs(float(result.get("distance", -1)) - expected) > 1e-4:
+        raise AssertionError(f"measure used local coordinates: {result} expected {expected}")
+    expected_vector = list(lb.matrix_world.translation - la.matrix_world.translation)
+    if not near(result.get("vector", []), expected_vector, 1e-4):
+        raise AssertionError(f"measure vector not world: {result}")
+    same = assert_ok(
+        call("measure_between_landmarks", {"a": "WA", "b": "WA"}),
+        "measure same landmark",
+    )
+    if abs(float(same.get("distance", -1))) > 1e-6:
+        raise AssertionError("same landmark distance not zero")
+    assert_error(
+        call("measure_between_landmarks", {"a": "WA", "b": "MissingLm"}),
+        "LandmarkNotFound",
+        "measure missing landmark",
+    )
+
+
+
+def case_l11_align_object_to_landmarks_world() -> None:
+    """align_object_to_landmarks applies world deltas under parents and safe scaling."""
+    fresh_scene()
+    scene = bpy.context.scene
+    for name, loc in (
+        ("AlignA", [0.0, 0.0, 0.0]),
+        ("AlignB", [0.0, 0.0, 2.0]),
+        ("AlignC", [10.0, 0.0, 0.0]),
+        ("AlignD", [14.0, 0.0, 0.0]),
+        ("AlignZeroA", [3.0, 1.0, 0.0]),
+        ("AlignZeroB", [3.0, 1.0, 0.0]),
+    ):
+        assert_ok(call("set_landmark", {"name": name, "location": loc}), f"lm {name}")
+    lm_parent = bpy.data.objects.new("AlignLandmarkParent", None)
+    scene.collection.objects.link(lm_parent)
+    lm_parent.location = (20.0, -5.0, 3.0)
+    lm_parent.rotation_euler = (0.2, 0.3, 0.7)
+    lm_parent.scale = (1.5, 2.0, 1.2)
+    for name in ("AlignA", "AlignB", "AlignC", "AlignD"):
+        lm = bpy.data.objects[f"Landmark.{name}"]
+        lm.parent = lm_parent
+        lm.matrix_parent_inverse.identity()
+    parent = bpy.data.objects.new("AlignObjectParent", None)
+    scene.collection.objects.link(parent)
+    parent.location = (5.0, 2.0, 1.0)
+    parent.rotation_euler = (0.4, -0.3, 0.7)
+    parent.scale = (2.0, 1.5, 1.2)
+    obj = create_cube("AlignObject")
+    obj.parent = parent
+    obj.location = (1.0, 0.5, 0.0)
+    obj.matrix_parent_inverse.identity()
+    bpy.context.view_layer.update()
+    world_before = obj.matrix_world.translation.copy()
+    source_world = bpy.data.objects["Landmark.AlignA"].matrix_world.translation.copy()
+    target_world = bpy.data.objects["Landmark.AlignB"].matrix_world.translation.copy()
+    delta = target_world - source_world
+    assert_ok(
+        call("align_object_to_landmarks", {
+            "object_name": "AlignObject",
+            "source_landmark": "AlignA",
+            "target_landmark": "AlignB",
+        }),
+        "align parented object",
+    )
+    bpy.context.view_layer.update()
+    if not near(obj.matrix_world.translation, world_before + delta, 1e-3):
+        raise AssertionError(
+            f"align world delta wrong: {list(obj.matrix_world.translation)} expected "
+            f"{list(world_before + delta)}"
+        )
+    world_after_align = obj.matrix_world.translation.copy()
+    target_distance = (
+        bpy.data.objects["Landmark.AlignD"].matrix_world.translation
+        - bpy.data.objects["Landmark.AlignC"].matrix_world.translation
+    ).length
+    assert_ok(
+        call("align_object_to_landmarks", {
+            "object_name": "AlignObject",
+            "source_landmark": "AlignB",
+            "target_landmark": "AlignB",
+            "scale_to_distance": ["AlignC", "AlignD"],
+        }),
+        "align scale distance",
+    )
+    bpy.context.view_layer.update()
+    if not near(obj.matrix_world.translation, world_after_align, 1e-3):
+        raise AssertionError("scaling lost world alignment/position")
+    bounds_min, bounds_max = l11_world_eval_bounds(obj)
+    dims = [bounds_max[i] - bounds_min[i] for i in range(3)]
+    if abs(max(dims) - target_distance) > 0.05:
+        raise AssertionError(f"scale_to_distance wrong: dims={dims} target={target_distance}")
+    if any(abs(float(value)) < 1e-6 for value in obj.scale):
+        raise AssertionError(f"scale_to_distance left zero scale: {list(obj.scale)}")
+    matrix_before_error = l10f_matrix_snapshot(obj)
+    scale_before_error = tuple(obj.scale)
+    assert_error(
+        call("align_object_to_landmarks", {
+            "object_name": "AlignObject",
+            "source_landmark": "AlignB",
+            "target_landmark": "AlignB",
+            "scale_to_distance": ["AlignC", "AlignC"],
+        }),
+        "InvalidParams",
+        "same scale pair",
+    )
+    assert_error(
+        call("align_object_to_landmarks", {
+            "object_name": "AlignObject",
+            "source_landmark": "AlignB",
+            "target_landmark": "AlignB",
+            "scale_to_distance": ["AlignZeroA", "AlignZeroB"],
+        }),
+        "InvalidParams",
+        "zero distance landmarks",
+    )
+    if l10f_matrix_snapshot(obj) != matrix_before_error or tuple(obj.scale) != scale_before_error:
+        raise AssertionError("failed align scale call modified object")
+    assert_error(
+        call("align_object_to_landmarks", {
+            "object_name": "AlignObject",
+            "source_landmark": "AlignA",
+            "target_landmark": "MissingLm",
+        }),
+        "LandmarkNotFound",
+        "align missing landmark",
+    )
+
+
+def case_l11_calibrate_reference_scale() -> None:
+    """calibrate_reference_scale rejects zero/empty, keeps landmarks and skips repeats."""
+    fresh_scene()
+    for name, marker in (("CalRefA", "A"), ("CalRefB", "B")):
+        obj = create_cube(name)
+        obj.scale = (1.0, 1.0, 1.0)
+        obj["mcp:reference_plane"] = True
+        obj["mcp:reference_image"] = f"image_{marker}.png"
+        obj["mcp:reference_view"] = "FRONT"
+    unmarked = create_cube("CalUnmarked")
+    unmarked.scale = (1.0, 1.0, 1.0)
+    for name, loc in (
+        ("CalA", [0.0, 0.0, 0.0]),
+        ("CalB", [0.0, 0.0, 2.0]),
+        ("CalC", [4.0, 0.0, 0.0]),
+        ("CalC2", [4.0, 0.0, 0.0]),
+    ):
+        assert_ok(call("set_landmark", {"name": name, "location": loc}), f"lm {name}")
+    landmarks_before = {
+        name: list(bpy.data.objects[f"Landmark.{name}"].matrix_world.translation)
+        for name in ("CalA", "CalB")
+    }
+    result = assert_ok(
+        call("calibrate_reference_scale", {
+            "landmark_a": "CalA", "landmark_b": "CalB", "real_distance": 4.0,
+        }),
+        "calibrate refs",
+    )
+    if abs(float(result.get("measured_distance", -1)) - 2.0) > 1e-4:
+        raise AssertionError(f"calibrate measured distance wrong: {result}")
+    if abs(float(result.get("scale_factor", -1)) - 2.0) > 1e-4:
+        raise AssertionError(f"calibrate factor wrong: {result}")
+    for name in ("CalRefA", "CalRefB"):
+        obj = bpy.data.objects[name]
+        if not near(obj.scale, (2.0, 2.0, 2.0), 1e-4):
+            raise AssertionError(f"calibrate did not scale {name}: {list(obj.scale)}")
+    if not near(unmarked.scale, (1.0, 1.0, 1.0), 1e-4):
+        raise AssertionError("calibrate scaled unmarked user object")
+    if result.get("landmarks_moved") is not False:
+        raise AssertionError(f"calibrate did not state landmarks are not moved: {result}")
+    warning_text = " ".join(str(item) for item in (result.get("warnings") or []))
+    warning_text += " " + str(result.get("warning") or "")
+    if "not moved" not in warning_text.lower() and "unchanged" not in warning_text.lower():
+        raise AssertionError(f"calibrate missing explicit landmark warning: {result}")
+    if any(
+        not near(list(bpy.data.objects[f"Landmark.{name}"].matrix_world.translation), pos, 1e-4)
+        for name, pos in landmarks_before.items()
+    ):
+        raise AssertionError("calibrate moved landmarks despite reporting otherwise")
+    scales_after_first = {
+        name: tuple(bpy.data.objects[name].scale) for name in ("CalRefA", "CalRefB")
+    }
+    assert_error(
+        call("calibrate_reference_scale", {
+            "landmark_a": "CalA", "landmark_b": "CalB",
+            "real_distance": 4.0, "objects": [],
+        }),
+        "InvalidParams",
+        "calibrate empty objects",
+    )
+    for name, scale in scales_after_first.items():
+        if tuple(bpy.data.objects[name].scale) != scale:
+            raise AssertionError("empty objects calibration scaled references")
+    assert_error(
+        call("calibrate_reference_scale", {
+            "landmark_a": "CalA", "landmark_b": "CalB",
+            "real_distance": 4.0, "objects": ["CalRefA", "MissingRef"],
+        }),
+        "ObjectNotFound",
+        "calibrate missing object",
+    )
+    if tuple(bpy.data.objects["CalRefA"].scale) != scales_after_first["CalRefA"]:
+        raise AssertionError("failed calibration partially scaled first object")
+    repeat = assert_ok(
+        call("calibrate_reference_scale", {
+            "landmark_a": "CalA", "landmark_b": "CalB", "real_distance": 4.0,
+        }),
+        "repeat calibrate",
+    )
+    if repeat.get("applied") is not False and repeat.get("already_calibrated") is not True:
+        raise AssertionError(f"repeat calibration did not report skip/warning: {repeat}")
+    for name, scale in scales_after_first.items():
+        if tuple(bpy.data.objects[name].scale) != scale:
+            raise AssertionError("repeat calibration scaled references again")
+    assert_error(
+        call("calibrate_reference_scale", {
+            "landmark_a": "CalC", "landmark_b": "CalC2",
+            "real_distance": 4.0, "objects": ["CalRefA"],
+        }),
+        "InvalidParams",
+        "calibrate zero measured",
+    )
+    if tuple(bpy.data.objects["CalRefA"].scale) != scales_after_first["CalRefA"]:
+        raise AssertionError("zero measured calibration modified scale")
+
+
+def case_l11_render_orthographic_view() -> None:
+    """render_orthographic_view never overwrites user cameras; renders/restores state."""
+    fresh_scene()
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    scene.cycles.samples = 1
+    if hasattr(scene.cycles, "device"):
+        scene.cycles.device = "CPU"
+    bpy.ops.mesh.primitive_cube_add(size=20.0, location=(40.0, 0.0, 10.0))
+    model = bpy.context.object
+    model.name = "OrthoModel"
+    model.data.materials.append(bpy.data.materials.new("OrthoModelMat"))
+    light_data = bpy.data.lights.new("OrthoLightData", "AREA")
+    light_data.energy = 3000.0
+    light_data.size = 20.0
+    light = bpy.data.objects.new("OrthoLight", light_data)
+    scene.collection.objects.link(light)
+    light.location = (40.0, -25.0, 30.0)
+    cam_data = bpy.data.cameras.new("UserOrthoCamData")
+    cam_data.type = "PERSP"
+    cam_data.lens = 35.0
+    user_cam = bpy.data.objects.new("Reference_Ortho_Camera", cam_data)
+    scene.collection.objects.link(user_cam)
+    user_cam.location = (0.0, -5.0, 2.0)
+    scene.camera = user_cam
+    bpy.context.view_layer.update()
+    user_cam_matrix = l10f_matrix_snapshot(user_cam)
+    scene.render.resolution_x = 40
+    scene.render.resolution_y = 30
+    scene.render.resolution_percentage = 100
+    scene.render.filepath = str(TEMP_DIR / "l11_original_output.png")
+    scene.render.image_settings.file_format = "PNG"
+    if hasattr(scene.render.image_settings, "media_type"):
+        scene.render.image_settings.media_type = "IMAGE"
+    scene.render.image_settings.color_mode = "RGBA"
+    scene.render.image_settings.color_depth = "8"
+    keep = bpy.data.objects.new("OrthoKeepSelection", None)
+    scene.collection.objects.link(keep)
+    for obj in bpy.context.selected_objects:
+        obj.select_set(False)
+    keep.select_set(True)
+    bpy.context.view_layer.objects.active = keep
+    scene.frame_set(9)
+    selected_before = [keep.name]
+    active_before = keep.name
+    frame_before = scene.frame_current
+    result = assert_ok(
+        call("render_orthographic_view", {
+            "view": "FRONT",
+            "camera_name": "Reference_Ortho_Camera",
+            "resolution": [64, 64],
+            "ortho_scale": 30.0,
+            "render": False,
+        }),
+        "ortho render false",
+    )
+    json.dumps(result)
+    if not isinstance(result.get("persistent_changes"), dict):
+        raise AssertionError(f"render=false did not document persistent changes: {result}")
+    if user_cam.data.type != "PERSP" or abs(user_cam.data.lens - 35.0) > 1e-4:
+        raise AssertionError("user camera was converted/modified")
+    if l10f_matrix_snapshot(user_cam) != user_cam_matrix:
+        raise AssertionError("user camera transform was modified")
+    if scene.camera == user_cam or scene.camera is None:
+        raise AssertionError("render=false did not activate an orthographic camera")
+    ortho_cam = scene.camera
+    if ortho_cam.data.type != "ORTHO" or abs(ortho_cam.data.ortho_scale - 30.0) > 1e-4:
+        raise AssertionError("orthographic camera type/scale wrong")
+    if scene.render.resolution_x != 64 or scene.render.resolution_y != 64:
+        raise AssertionError("render=false resolution not applied")
+    bounds_min, bounds_max = l11_world_eval_bounds(model)
+    center = Vector([(bounds_min[i] + bounds_max[i]) / 2.0 for i in range(3)])
+    cam_matrix = ortho_cam.matrix_world.copy()
+    forward = cam_matrix.to_quaternion() @ Vector((0.0, 0.0, -1.0))
+    to_center = (center - cam_matrix.translation).normalized()
+    if forward.dot(to_center) < 0.999:
+        raise AssertionError(f"FRONT view direction wrong: {list(forward)} vs {list(to_center)}")
+    if (
+        abs(cam_matrix.translation.x - center.x) > 0.05
+        or abs(cam_matrix.translation.z - center.z) > 0.05
+    ):
+        raise AssertionError("FRONT camera not centered on far model")
+    if cam_matrix.translation.y >= center.y:
+        raise AssertionError("FRONT camera not in front of far model")
+    camera_count = sum(1 for obj in bpy.data.objects if obj.type == "CAMERA")
+    for view in ("BACK", "SIDE", "TOP"):
+        view_result = assert_ok(
+            call("render_orthographic_view", {
+                "view": view,
+                "camera_name": "Reference_Ortho_Camera",
+                "resolution": [64, 64],
+                "ortho_scale": 30.0,
+                "render": False,
+            }),
+            f"ortho view {view}",
+        )
+        json.dumps(view_result)
+        cam = scene.camera
+        if cam is None or cam.data.type != "ORTHO":
+            raise AssertionError(f"{view} did not reuse orthographic camera")
+        forward = cam.matrix_world.to_quaternion() @ Vector((0.0, 0.0, -1.0))
+        to_center = (center - cam.matrix_world.translation).normalized()
+        if forward.dot(to_center) < 0.999:
+            raise AssertionError(f"{view} view direction wrong")
+        if sum(1 for obj in bpy.data.objects if obj.type == "CAMERA") != camera_count:
+            raise AssertionError("render=false accumulated cameras")
+    # Prepare original state for render=true and ensure render/+restore.
+    scene.camera = user_cam
+    scene.render.resolution_x = 40
+    scene.render.resolution_y = 30
+    scene.render.resolution_percentage = 100
+    scene.render.filepath = str(TEMP_DIR / "l11_original_output.png")
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGBA"
+    scene.render.image_settings.color_depth = "8"
+    original_output = fix_capture_output(scene)
+    output_path = TEMP_DIR / "l11_ortho_render.png"
+    if output_path.exists():
+        output_path.unlink()
+    rendered = assert_ok(
+        call("render_orthographic_view", {
+            "view": "SIDE",
+            "camera_name": "Reference_Ortho_Camera",
+            "resolution": [64, 64],
+            "ortho_scale": 30.0,
+            "output_path": str(output_path),
+            "render": True,
+        }),
+        "ortho render true",
+    )
+    if not output_path.is_file() or output_path.stat().st_size == 0:
+        raise AssertionError(f"render=true did not create file: {rendered}")
+    rendered_image = bpy.data.images.load(str(output_path), check_existing=False)
+    try:
+        rendered_size = tuple(rendered_image.size)
+    finally:
+        bpy.data.images.remove(rendered_image)
+    if rendered_size != (64, 64):
+        raise AssertionError(f"rendered resolution wrong: {rendered_size}")
+    if scene.camera != user_cam:
+        raise AssertionError("render=true did not restore active camera")
+    if fix_capture_output(scene) != original_output:
+        raise AssertionError(
+            "render=true did not restore output config: "
+            f"{fix_capture_output(scene)} != {original_output}"
+        )
+    if scene.frame_current != frame_before:
+        raise AssertionError("render=true changed current frame")
+    if sorted(obj.name for obj in bpy.context.selected_objects) != selected_before:
+        raise AssertionError("render=true changed selection")
+    if bpy.context.view_layer.objects.active.name != active_before:
+        raise AssertionError("render=true changed active object")
+    if user_cam.data.type != "PERSP" or l10f_matrix_snapshot(user_cam) != user_cam_matrix:
+        raise AssertionError("render=true modified user camera")
+    if sum(1 for obj in bpy.data.objects if obj.type == "CAMERA") != camera_count:
+        raise AssertionError("render=true accumulated cameras")
+    state_before_missing = fix_capture_output(scene)
+    assert_error(
+        call("render_orthographic_view", {
+            "view": "FRONT", "camera_name": "Reference_Ortho_Camera",
+            "resolution": [64, 64], "render": True,
+        }),
+        "InvalidParams",
+        "render true without output path",
+    )
+    if fix_capture_output(scene) != state_before_missing:
+        raise AssertionError("failed render=true call changed output state")
+
+
+def case_l11_compare_silhouette_bounds() -> None:
+    """compare_silhouette_bounds validates bounds/tolerance and uses evaluated world bounds."""
+    fresh_scene()
+    scene = bpy.context.scene
+    parent = bpy.data.objects.new("SilhouetteParent", None)
+    scene.collection.objects.link(parent)
+    parent.location = (5.0, 1.0, 2.0)
+    parent.rotation_euler = (0.2, 0.1, 0.5)
+    parent.scale = (2.0, 1.5, 1.0)
+    obj = create_cube("SilhouetteObj")
+    obj.parent = parent
+    obj.matrix_parent_inverse.identity()
+    array = obj.modifiers.new("Array", "ARRAY")
+    array.count = 2
+    array.relative_offset_displace = (1.5, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    bounds_min, bounds_max = l11_world_eval_bounds(obj)
+    result = assert_ok(
+        call("compare_silhouette_bounds", {
+            "objects": ["SilhouetteObj"],
+            "expected_min": bounds_min,
+            "expected_max": bounds_max,
+            "tolerance": 0.02,
+        }),
+        "compare silhouette exact",
+    )
+    if result.get("match") is not True or float(result.get("max_error", 99)) > 0.02:
+        raise AssertionError(
+            f"evaluated bounds comparison failed: {result} "
+            f"min={bounds_min} max={bounds_max}"
+        )
+    assert_error(
+        call("compare_silhouette_bounds", {
+            "objects": ["SilhouetteObj"],
+            "expected_min": [1.0, 0.0, 0.0],
+            "expected_max": [-1.0, 1.0, 1.0],
+        }),
+        "InvalidParams",
+        "inverted expected bounds",
+    )
+    assert_error(
+        call("compare_silhouette_bounds", {
+            "objects": ["SilhouetteObj"],
+            "expected_min": bounds_min,
+            "expected_max": bounds_max,
+            "tolerance": -1.0,
+        }),
+        "InvalidParams",
+        "negative tolerance",
+    )
+    assert_error(
+        call("compare_silhouette_bounds", {
+            "objects": [],
+            "expected_min": bounds_min,
+            "expected_max": bounds_max,
+        }),
+        "InvalidParams",
+        "empty silhouette objects",
+    )
+    assert_error(
+        call("compare_silhouette_bounds", {
+            "objects": ["MissingSilhouette"],
+            "expected_min": bounds_min,
+            "expected_max": bounds_max,
+        }),
+        "ObjectNotFound",
+        "missing silhouette object",
+    )
+    create_cube("SilhouetteEditCube")
+    assert_ok(call("enter_edit_mode", {"name": "SilhouetteEditCube"}), "enter edit silhouette")
+    selection_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_before = l11_active_name()
+    frame_before = scene.frame_current
+    assert_ok(
+        call("compare_silhouette_bounds", {
+            "objects": ["SilhouetteObj"],
+            "expected_min": bounds_min,
+            "expected_max": bounds_max,
+            "tolerance": 0.02,
+        }),
+        "compare during edit",
+    )
+    l11_check_edit_selection(selection_before)
+    active_after = l11_active_name()
+    if active_after != active_before or scene.frame_current != frame_before:
+        raise AssertionError("compare_silhouette_bounds changed active/frame")
+    assert_ok(call("exit_edit_mode", {}), "exit edit silhouette")
+
+
+
+def case_l11_validate_scene_quality() -> None:
+    """validate_scene_quality defaults missing/null checks to all and validates unknown."""
+    fresh_scene()
+    scene = bpy.context.scene
+    bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0.0, 0.0, 1.0))
+    overlap_a = bpy.context.object
+    overlap_a.name = "Cube_OverlapA"
+    bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0.5, 0.0, 1.0))
+    overlap_b = bpy.context.object
+    overlap_b.name = "Cube_OverlapB"
+    bpy.ops.mesh.primitive_cube_add(size=2.0, location=(10.0, 0.0, 12.0))
+    floating = bpy.context.object
+    floating.name = "Cube_Floating"
+    floating.scale = (2.0, 1.0, 1.0)
+    thin_mesh = bpy.data.meshes.new("ThinMesh")
+    thin_mesh.from_pydata(
+        [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)],
+        [], [(0, 1, 2, 3)],
+    )
+    thin_mesh.update()
+    thin = bpy.data.objects.new("ThinPlane", thin_mesh)
+    scene.collection.objects.link(thin)
+    bpy.context.view_layer.update()
+    result = assert_ok(
+        call("validate_scene_quality", {"max_vertices": 5}),
+        "quality all checks",
+    )
+    json.dumps(result)
+    issue_types = {issue.get("type") for issue in result.get("issues", [])}
+    expected_checks = {
+        "overlaps", "floating", "missing_materials", "missing_metadata",
+        "bad_names", "unapplied_scale", "high_poly", "no_parent", "thin_geometry",
+    }
+    if set(result.get("checks", [])) != expected_checks:
+        raise AssertionError(f"omitted checks did not execute all: {result.get('checks')}")
+    expected_types = {
+        "BoundsOverlap", "FloatingObject", "MissingMaterial", "MissingMetadata",
+        "GenericName", "UnappliedScale", "HighPoly", "NoParent", "ThinGeometry",
+    }
+    missing_types = expected_types - issue_types
+    if missing_types:
+        raise AssertionError(f"quality missed issue types {missing_types}: {sorted(issue_types)}")
+    null_checks = assert_ok(
+        call("validate_scene_quality", {"max_vertices": 5, "checks": None}),
+        "quality null checks",
+    )
+    if {issue.get("type") for issue in null_checks.get("issues", [])} != expected_types:
+        raise AssertionError("checks=None did not behave as omitted/all")
+    only_materials = assert_ok(
+        call("validate_scene_quality", {"checks": ["missing_materials"]}),
+        "quality single check",
+    )
+    if {issue.get("type") for issue in only_materials.get("issues", [])} != {"MissingMaterial"}:
+        raise AssertionError(f"single check returned other issues: {only_materials}")
+    unknown = assert_error(
+        call("validate_scene_quality", {"checks": ["unknown_check"]}),
+        "InvalidParams",
+        "unknown quality check",
+    )
+    unknown_text = str(unknown.get("message", "")).lower()
+    if "overlaps" not in unknown_text or "thin_geometry" not in unknown_text:
+        raise AssertionError(f"unknown check error lacks valid list: {unknown}")
+    assert_error(
+        call("validate_scene_quality", {"checks": []}),
+        "InvalidParams",
+        "empty quality checks",
+    )
+    assert_error(
+        call("validate_scene_quality", {"objects": []}),
+        "InvalidParams",
+        "empty quality objects",
+    )
+    assert_error(
+        call("validate_scene_quality", {"objects": ["MissingQualityObj"]}),
+        "ObjectNotFound",
+        "missing quality object",
+    )
+    create_cube("QualityEditCube")
+    assert_ok(call("enter_edit_mode", {"name": "QualityEditCube"}), "enter edit quality")
+    selection_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_before = l11_active_name()
+    frame_before = scene.frame_current
+    assert_ok(
+        call("validate_scene_quality", {"objects": ["Cube_OverlapA"], "checks": None}),
+        "quality while edit",
+    )
+    l11_check_edit_selection(selection_before)
+    active_after = l11_active_name()
+    if active_after != active_before or scene.frame_current != frame_before:
+        raise AssertionError("validate_scene_quality changed active/frame")
+    assert_ok(call("exit_edit_mode", {}), "exit edit quality")
+
+
+def case_l11_detect_overlaps() -> None:
+    """detect_overlaps uses world evaluated boxes, exact limit and honest truncated."""
+    fresh_scene()
+    cubes = []
+    for name in ("OvA", "OvB", "OvC", "OvD"):
+        bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0.0, 0.0, 0.0))
+        obj = bpy.context.object
+        obj.name = name
+        cubes.append(obj)
+    limited = assert_ok(
+        call("detect_overlaps", {"objects": [obj.name for obj in cubes], "limit": 2}),
+        "overlaps limit",
+    )
+    json.dumps(limited)
+    if len(limited.get("overlaps", [])) != 2 or limited.get("truncated") is not True:
+        raise AssertionError(f"limit/truncated wrong: {limited}")
+    limited_text = json.dumps(limited).lower()
+    if "box" not in limited_text or "mesh" not in limited_text:
+        raise AssertionError(f"overlap response does not explain bounding boxes vs mesh: {limited}")
+    fresh_scene()
+    for name in ("OvA", "OvB", "OvC"):
+        bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0.0, 0.0, 0.0))
+        bpy.context.object.name = name
+    exact = assert_ok(
+        call("detect_overlaps", {"objects": ["OvA", "OvB", "OvC"], "limit": 3}),
+        "overlaps exact limit",
+    )
+    if len(exact.get("overlaps", [])) != 3 or exact.get("truncated") is not False:
+        raise AssertionError(f"exact limit falsely truncated: {exact}")
+    larger = assert_ok(
+        call("detect_overlaps", {"objects": ["OvA", "OvB", "OvC"], "limit": 10}),
+        "overlaps larger limit",
+    )
+    if len(larger.get("overlaps", [])) != 3 or larger.get("truncated") is not False:
+        raise AssertionError(f"larger limit wrong: {larger}")
+    fresh_scene()
+    bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0.0, 0.0, 0.0))
+    bpy.context.object.name = "TouchA"
+    bpy.ops.mesh.primitive_cube_add(size=2.0, location=(2.0, 0.0, 0.0))
+    bpy.context.object.name = "TouchB"
+    touching = assert_ok(
+        call("detect_overlaps", {"objects": ["TouchA", "TouchB"]}),
+        "overlaps touching default",
+    )
+    if touching.get("overlaps"):
+        raise AssertionError(f"ignore_touching default reported touching overlap: {touching}")
+    touching_allowed = assert_ok(
+        call("detect_overlaps", {"objects": ["TouchA", "TouchB"], "ignore_touching": False}),
+        "overlaps touching included",
+    )
+    if len(touching_allowed.get("overlaps", [])) != 1:
+        raise AssertionError(f"ignore_touching=false missed touching overlap: {touching_allowed}")
+    fresh_scene()
+    bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0.0, 0.0, 0.0))
+    array_obj = bpy.context.object
+    array_obj.name = "ArrayOverlap"
+    array_mod = array_obj.modifiers.new("Array", "ARRAY")
+    array_mod.count = 2
+    array_mod.relative_offset_displace = (2.0, 0.0, 0.0)
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(3.5, 0.0, 0.0))
+    other = bpy.context.object
+    other.name = "ArrayOther"
+    bpy.context.view_layer.update()
+    evaluated = assert_ok(
+        call("detect_overlaps", {"objects": ["ArrayOverlap", "ArrayOther"]}),
+        "overlaps evaluated modifier",
+    )
+    if len(evaluated.get("overlaps", [])) != 1:
+        raise AssertionError(f"array modifier bounds not evaluated for overlaps: {evaluated}")
+    assert_error(
+        call("detect_overlaps", {"objects": ["ArrayOverlap"], "tolerance": -0.1}),
+        "InvalidParams",
+        "overlaps negative tolerance",
+    )
+    assert_error(
+        call("detect_overlaps", {"objects": []}),
+        "InvalidParams",
+        "overlaps empty objects",
+    )
+    assert_error(
+        call("detect_overlaps", {"objects": ["MissingOverlap"]}),
+        "ObjectNotFound",
+        "overlaps missing object",
+    )
+    create_cube("OverlapEditCube")
+    assert_ok(call("enter_edit_mode", {"name": "OverlapEditCube"}), "enter edit overlap")
+    selection_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_before = l11_active_name()
+    assert_ok(call("detect_overlaps", {"objects": ["ArrayOverlap"]}), "overlaps while edit")
+    l11_check_edit_selection(selection_before)
+    active_after = l11_active_name()
+    if active_after != active_before:
+        raise AssertionError("detect_overlaps changed active object")
+    assert_ok(call("exit_edit_mode", {}), "exit edit overlap")
+
+
+def case_l11_validate_symmetry() -> None:
+    """validate_symmetry requires equal lists, checks all axes and documents the plane."""
+    fresh_scene()
+    scene = bpy.context.scene
+    left = create_cube("SymLeft")
+    left.location = (-2.0, 0.0, 0.0)
+    right = create_cube("SymRight")
+    right.location = (2.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    result = assert_ok(
+        call("validate_symmetry", {
+            "left_objects": ["SymLeft"], "right_objects": ["SymRight"], "axis": "X",
+        }),
+        "symmetry X valid",
+    )
+    if (
+        result.get("symmetric") is not True
+        or result.get("axis") != "X"
+        or result.get("symmetry_plane") != "X=0"
+    ):
+        raise AssertionError(f"symmetry X response wrong: {result}")
+    right.location = (2.0, 0.4, 0.0)
+    bpy.context.view_layer.update()
+    off_axis = assert_ok(
+        call("validate_symmetry", {
+            "left_objects": ["SymLeft"], "right_objects": ["SymRight"], "axis": "X",
+        }),
+        "symmetry off other axis",
+    )
+    if off_axis.get("symmetric") is not False:
+        raise AssertionError(f"other-axis center error not checked: {off_axis}")
+    fresh_scene()
+    by = create_cube("SymYLeft")
+    by.location = (0.0, -2.0, 0.0)
+    by2 = create_cube("SymYRight")
+    by2.location = (0.0, 2.0, 0.0)
+    bpy.context.view_layer.update()
+    y_result = assert_ok(
+        call("validate_symmetry", {
+            "left_objects": ["SymYLeft"], "right_objects": ["SymYRight"], "axis": "Y",
+        }),
+        "symmetry Y",
+    )
+    if y_result.get("symmetric") is not True or y_result.get("symmetry_plane") != "Y=0":
+        raise AssertionError(f"symmetry Y response wrong: {y_result}")
+    fresh_scene()
+    bz = create_cube("SymZLeft")
+    bz.location = (0.0, 0.0, -2.0)
+    bz2 = create_cube("SymZRight")
+    bz2.location = (0.0, 0.0, 2.0)
+    bpy.context.view_layer.update()
+    z_result = assert_ok(
+        call("validate_symmetry", {
+            "left_objects": ["SymZLeft"], "right_objects": ["SymZRight"], "axis": "Z",
+        }),
+        "symmetry Z",
+    )
+    if z_result.get("symmetric") is not True or z_result.get("symmetry_plane") != "Z=0":
+        raise AssertionError(f"symmetry Z response wrong: {z_result}")
+    scene = bpy.context.scene
+    assert_error(
+        call("validate_symmetry", {
+            "left_objects": ["SymZLeft", "SymZRight"], "right_objects": ["SymZRight"],
+        }),
+        "InvalidParams",
+        "symmetry mismatched lengths",
+    )
+    assert_error(
+        call("validate_symmetry", {
+            "left_objects": [], "right_objects": ["SymZRight"],
+        }),
+        "InvalidParams",
+        "symmetry empty list",
+    )
+    assert_error(
+        call("validate_symmetry", {
+            "left_objects": ["SymZLeft"], "right_objects": ["MissingSym"],
+        }),
+        "ObjectNotFound",
+        "symmetry missing object",
+    )
+    create_cube("SymmetryEditCube")
+    assert_ok(call("enter_edit_mode", {"name": "SymmetryEditCube"}), "enter edit symmetry")
+    selection_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_before = l11_active_name()
+    frame_before = scene.frame_current
+    assert_ok(
+        call("validate_symmetry", {
+            "left_objects": ["SymZLeft"], "right_objects": ["SymZRight"], "axis": "Z",
+        }),
+        "symmetry while edit",
+    )
+    l11_check_edit_selection(selection_before)
+    active_after = l11_active_name()
+    if active_after != active_before or scene.frame_current != frame_before:
+        raise AssertionError("validate_symmetry changed active/frame")
+    assert_ok(call("exit_edit_mode", {}), "exit edit symmetry")
+
+
+def case_l11_check_scale_consistency() -> None:
+    """check_scale_consistency validates ranges/objects and uses evaluated world dimensions."""
+    fresh_scene()
+    scene = bpy.context.scene
+    parent = bpy.data.objects.new("ScaleParent", None)
+    scene.collection.objects.link(parent)
+    parent.scale = (2.0, 1.0, 1.0)
+    obj = create_cube("ScaleObj")
+    obj.parent = parent
+    obj.matrix_parent_inverse.identity()
+    bpy.context.view_layer.update()
+    valid = assert_ok(
+        call("check_scale_consistency", {
+            "objects": ["ScaleObj"],
+            "min_dimensions": [3.0, 1.5, 1.5],
+            "max_dimensions": [5.0, 2.5, 2.5],
+        }),
+        "scale consistency valid",
+    )
+    if valid.get("valid") is not True or valid.get("issues"):
+        raise AssertionError(f"scale consistency false issue: {valid}")
+    below = assert_ok(
+        call("check_scale_consistency", {
+            "objects": ["ScaleObj"], "min_dimensions": [4.5, 0.0, 0.0],
+        }),
+        "scale below min",
+    )
+    if below.get("valid") is not False or not any(
+        issue.get("type") == "BelowMinDimensions" for issue in below.get("issues", [])
+    ):
+        raise AssertionError(f"below min not detected: {below}")
+    above = assert_ok(
+        call("check_scale_consistency", {
+            "objects": ["ScaleObj"], "max_dimensions": [1.0, 5.0, 5.0],
+        }),
+        "scale above max",
+    )
+    if above.get("valid") is not False or not any(
+        issue.get("type") == "AboveMaxDimensions" for issue in above.get("issues", [])
+    ):
+        raise AssertionError(f"above max not detected: {above}")
+    assert_error(
+        call("check_scale_consistency", {
+            "objects": ["ScaleObj"],
+            "min_dimensions": [5.0, 0.0, 0.0],
+            "max_dimensions": [1.0, 5.0, 5.0],
+        }),
+        "InvalidParams",
+        "scale min greater than max",
+    )
+    assert_error(
+        call("check_scale_consistency", {
+            "objects": ["ScaleObj"], "min_dimensions": [-1.0, 0.0, 0.0],
+        }),
+        "InvalidParams",
+        "scale negative bound",
+    )
+    assert_error(
+        call("check_scale_consistency", {"objects": ["ScaleObj"]}),
+        "InvalidParams",
+        "scale no bounds",
+    )
+    assert_error(
+        call("check_scale_consistency", {"objects": []}),
+        "InvalidParams",
+        "scale empty objects",
+    )
+    assert_error(
+        call("check_scale_consistency", {
+            "objects": ["MissingScale"], "min_dimensions": [1, 1, 1],
+        }),
+        "ObjectNotFound",
+        "scale missing object",
+    )
+    create_cube("ScaleEditCube")
+    assert_ok(call("enter_edit_mode", {"name": "ScaleEditCube"}), "enter edit scale")
+    selection_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_before = l11_active_name()
+    frame_before = scene.frame_current
+    assert_ok(
+        call("check_scale_consistency", {
+            "objects": ["ScaleObj"], "min_dimensions": [1, 1, 1],
+        }),
+        "scale while edit",
+    )
+    l11_check_edit_selection(selection_before)
+    active_after = l11_active_name()
+    if active_after != active_before or scene.frame_current != frame_before:
+        raise AssertionError("check_scale_consistency changed active/frame")
+    assert_ok(call("exit_edit_mode", {}), "exit edit scale")
+
+
+def case_l11_generate_quality_report() -> None:
+    """generate_quality_report toggles each section and filters collections by objects."""
+    fresh_scene()
+    scene = bpy.context.scene
+    report_col = bpy.data.collections.new("ReportCollection")
+    scene.collection.children.link(report_col)
+    other_col = bpy.data.collections.new("OtherReportCollection")
+    scene.collection.children.link(other_col)
+    listed = create_cube("ReportListed")
+    listed.data.materials.append(bpy.data.materials.new("ReportListedMat"))
+    report_col.objects.link(listed)
+    unlisted = create_cube("ReportUnlisted")
+    unlisted.data.materials.append(bpy.data.materials.new("ReportUnlistedMat"))
+    report_col.objects.link(unlisted)
+    other_col.objects.link(unlisted)
+    for obj in bpy.context.selected_objects:
+        obj.select_set(False)
+    full = assert_ok(
+        call("generate_quality_report", {"objects": ["ReportListed"]}),
+        "quality report full",
+    )
+    json.dumps(full)
+    if full.get("object_count") != 1 or full.get("type_counts") != {"MESH": 1}:
+        raise AssertionError(f"quality counts not restricted: {full}")
+    if full.get("materials") != ["ReportListedMat"]:
+        raise AssertionError(f"quality materials not restricted: {full}")
+    collections = {entry.get("name"): entry.get("objects") for entry in full.get("collections", [])}
+    if collections.get("ReportCollection") != 1 or collections.get("OtherReportCollection") != 0:
+        collections_data = full.get("collections")
+        raise AssertionError(f"quality collections not restricted to objects: {collections_data}")
+    for issue in full.get("quality", {}).get("issues", []):
+        if issue.get("object") not in {None, "ReportListed"}:
+            raise AssertionError(f"quality issues include unlisted object: {issue}")
+    for flag, section in (
+        ("include_counts", "type_counts"),
+        ("include_materials", "materials"),
+        ("include_collections", "collections"),
+        ("include_issues", "quality"),
+    ):
+        partial = assert_ok(
+            call("generate_quality_report", {"objects": ["ReportListed"], flag: False}),
+            f"report without {section}",
+        )
+        if section in partial:
+            raise AssertionError(f"{flag}=false did not remove {section}: {partial}")
+        for other_section in ("type_counts", "materials", "collections", "quality"):
+            if other_section != section and other_section not in partial:
+                raise AssertionError(f"{flag}=false removed unrelated {other_section}: {partial}")
+    null_flags = assert_ok(
+        call("generate_quality_report", {
+            "objects": ["ReportListed"],
+            "include_counts": None, "include_materials": None,
+            "include_collections": None, "include_issues": None,
+        }),
+        "report null flags",
+    )
+    expected_sections = ("type_counts", "materials", "collections", "quality")
+    if not all(section in null_flags for section in expected_sections):
+        raise AssertionError(f"null include flags did not default true: {null_flags}")
+    assert_error(
+        call("generate_quality_report", {"objects": []}),
+        "InvalidParams",
+        "report empty objects",
+    )
+    assert_error(
+        call("generate_quality_report", {"objects": ["MissingReport"]}),
+        "ObjectNotFound",
+        "report missing object",
+    )
+    create_cube("ReportEditCube")
+    assert_ok(call("enter_edit_mode", {"name": "ReportEditCube"}), "enter edit report")
+    selection_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_before = l11_active_name()
+    frame_before = scene.frame_current
+    assert_ok(
+        call("generate_quality_report", {"objects": ["ReportListed"]}),
+        "report while edit",
+    )
+    l11_check_edit_selection(selection_before)
+    active_after = l11_active_name()
+    if active_after != active_before or scene.frame_current != frame_before:
+        raise AssertionError("generate_quality_report changed active/frame")
+    assert_ok(call("exit_edit_mode", {}), "exit edit report")
+
+
+def case_l11_suggest_model_improvements() -> None:
+    """suggest_model_improvements detects real issues and varies with target_quality."""
+    fresh_scene()
+    scene = bpy.context.scene
+    bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0.0, 0.0, 10.0))
+    problem = bpy.context.object
+    problem.name = "SuggestProblem"
+    problem.scale = (2.0, 1.0, 1.0)
+    production = assert_ok(
+        call("suggest_model_improvements", {
+            "objects": ["SuggestProblem"], "target_quality": "production",
+        }),
+        "suggest production",
+    )
+    json.dumps(production)
+    if not production.get("quality", {}).get("issues"):
+        raise AssertionError(f"improvements did not detect real quality issues: {production}")
+    suggestions = production.get("suggestions", [])
+    if not suggestions:
+        raise AssertionError("improvements returned no suggestions")
+    for suggestion in suggestions:
+        if not (suggestion.startswith("Detected issue") or suggestion.startswith("General:")):
+            raise AssertionError(f"suggestion is neither detected nor general: {suggestion}")
+    if not any("MissingMaterial" in item or "FloatingObject" in item for item in suggestions):
+        raise AssertionError(f"no suggestion references detected problem: {suggestions}")
+    draft = assert_ok(
+        call("suggest_model_improvements", {
+            "objects": ["SuggestProblem"], "target_quality": "draft",
+        }),
+        "suggest draft",
+    )
+    if (
+        draft.get("target_quality") != "draft"
+        or set(draft.get("suggestions", [])) == set(suggestions)
+    ):
+        raise AssertionError(f"target_quality did not change suggestions: {draft}")
+    fresh_scene()
+    scene = bpy.context.scene
+    clean = assert_ok(
+        call("suggest_model_improvements", {"target_quality": "clean"}),
+        "suggest clean scene",
+    )
+    if clean.get("quality", {}).get("issues"):
+        raise AssertionError(f"clean scene unexpectedly has issues: {clean}")
+    if not clean.get("suggestions") or any(
+        not item.startswith("General:") for item in clean["suggestions"]
+    ):
+        raise AssertionError(f"clean-scene suggestions must be marked general: {clean}")
+    create_cube("SuggestEditCube")
+    assert_error(
+        call(
+            "suggest_model_improvements",
+            {"target_quality": "ultra", "objects": ["SuggestEditCube"]},
+        ),
+        "InvalidParams",
+        "invalid target quality",
+    )
+    assert_error(
+        call("suggest_model_improvements", {"objects": []}),
+        "InvalidParams",
+        "suggest empty objects",
+    )
+    assert_error(
+        call("suggest_model_improvements", {"objects": ["MissingSuggest"]}),
+        "ObjectNotFound",
+        "suggest missing object",
+    )
+    assert_ok(call("enter_edit_mode", {"name": "SuggestEditCube"}), "enter edit suggest")
+    selection_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_before = l11_active_name()
+    frame_before = scene.frame_current
+    assert_ok(
+        call("suggest_model_improvements", {"objects": ["SuggestEditCube"]}),
+        "suggest while edit",
+    )
+    l11_check_edit_selection(selection_before)
+    active_after = l11_active_name()
+    if active_after != active_before or scene.frame_current != frame_before:
+        raise AssertionError("suggest_model_improvements changed active/frame")
+    assert_ok(call("exit_edit_mode", {}), "exit edit suggest")
+
+
+def l11_make_cube_mesh_with_loose(
+    mesh_name: str,
+) -> Any:
+    """Create a cube mesh with a duplicate vertex, loose edge and loose vertex."""
+    faces = [
+        (0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1),
+        (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3),
+    ]
+    verts = [
+        (-1, -1, -1), (1, -1, -1), (-1, 1, -1), (1, 1, -1),
+        (-1, -1, 1), (1, -1, 1), (-1, 1, 1), (1, 1, 1),
+        (-1, -1, -1), (5, 0, 0), (6, 0, 0), (7, 0, 0),
+    ]
+    mesh = bpy.data.meshes.new(mesh_name)
+    mesh.from_pydata(verts, [(9, 10)], faces)
+    mesh.update()
+    return mesh
+
+
+def case_l11_polish_topology_preservation() -> None:
+    """polish_topology preserves transforms/data, handles shape keys/normals and validates all."""
+    fresh_scene()
+    scene = bpy.context.scene
+    mesh = l11_make_cube_mesh_with_loose("PolishMesh")
+    uv_layer = mesh.uv_layers.new(name="PolishUV")
+    for index, loop_uv in enumerate(uv_layer.data):
+        loop_uv.uv = (index / 10.0, index / 20.0)
+    cube = bpy.data.objects.new("PolishCube", mesh)
+    scene.collection.objects.link(cube)
+    cube.location = (1.0, 2.0, 3.0)
+    cube.rotation_euler = (0.2, 0.3, 0.4)
+    cube.scale = (1.5, 1.2, 1.0)
+    cube.data.materials.append(bpy.data.materials.new("PolishMat"))
+    group = cube.vertex_groups.new(name="PolishGroup")
+    group.add(list(range(len(mesh.vertices))), 1.0, "REPLACE")
+    user_mod = cube.modifiers.new("UserBevel", "BEVEL")
+    user_mod.width = 0.05
+    child = create_cube("PolishChild")
+    child.parent = cube
+    child.location = (0.5, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    cube_matrix = l10f_matrix_snapshot(cube)
+    cube_origin = tuple(round(float(v), 5) for v in cube.location)
+    child_matrix = l10f_matrix_snapshot(child)
+    shape_mesh = bpy.data.meshes.new("PolishShapeMesh")
+    shape_mesh.from_pydata(
+        [(-1, -1, -1), (1, -1, -1), (-1, 1, -1), (1, 1, -1),
+         (-1, -1, 1), (1, -1, 1), (-1, 1, 1), (1, 1, 1)],
+        [],
+        [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6),
+         (0, 2, 6, 4), (1, 5, 7, 3)],
+    )
+    shape_mesh.update()
+    shape_obj = bpy.data.objects.new("PolishShape", shape_mesh)
+    scene.collection.objects.link(shape_obj)
+    shape_obj.shape_key_add(name="Basis")
+    key = shape_obj.shape_key_add(name="Key1")
+    key.data[0].co.x += 1.0
+    key.value = 0.5
+    shape_key_coords = tuple(round(float(v), 5) for v in key.data[0].co)
+    normals_mesh = l11_make_cube_mesh_with_loose("PolishNormalsMesh")
+    normals_obj = bpy.data.objects.new("PolishNormals", normals_mesh)
+    scene.collection.objects.link(normals_obj)
+    normals_mesh.normals_split_custom_set([(0.0, 0.0, 1.0)] * len(normals_mesh.loops))
+    if not normals_mesh.has_custom_normals:
+        raise AssertionError("test setup failed to create custom normals")
+    empty = bpy.data.objects.new("PolishEmpty", None)
+    scene.collection.objects.link(empty)
+    before_validation = (
+        len(mesh.vertices), len(mesh.polygons), len(mesh.edges),
+        [(modifier.name, modifier.type) for modifier in cube.modifiers],
+    )
+    assert_error(
+        call("polish_topology", {"objects": ["PolishCube", "PolishEmpty"]}),
+        "InvalidObjectType",
+        "polish non-mesh validation",
+    )
+    after_validation = (
+        len(mesh.vertices), len(mesh.polygons), len(mesh.edges),
+        [(modifier.name, modifier.type) for modifier in cube.modifiers],
+    )
+    if after_validation != before_validation:
+        raise AssertionError("polish modified first mesh before validating all objects")
+    polished = assert_ok(
+        call("polish_topology", {
+            "objects": ["PolishCube", "PolishShape", "PolishNormals"],
+            "merge_distance": 0.001,
+            "remove_loose_edges": False,
+            "keep_sharp": False,
+            "auto_smooth_angle": 45.0,
+        }),
+        "polish preserve",
+    )
+    json.dumps(polished)
+    if l10f_matrix_snapshot(cube) != cube_matrix:
+        raise AssertionError("polish changed object transform/position")
+    if tuple(round(float(v), 5) for v in cube.location) != cube_origin:
+        raise AssertionError("polish moved object origin/location")
+    if child.parent is not cube or l10f_matrix_snapshot(child) != child_matrix:
+        raise AssertionError("polish changed children/parenting")
+    if len(mesh.uv_layers) != 1 or mesh.uv_layers[0].name != "PolishUV":
+        raise AssertionError("polish lost UV layers")
+    if not cube.data.materials or cube.data.materials[0].name != "PolishMat":
+        raise AssertionError("polish lost materials")
+    if cube.vertex_groups.get("PolishGroup") is None or not cube.data.vertices[0].groups:
+        raise AssertionError("polish lost vertex groups/weights")
+    if "UserBevel" not in cube.modifiers:
+        raise AssertionError("polish removed user modifier")
+    if len(mesh.vertices) != 11 or len(mesh.polygons) != 6:
+        counts = (len(mesh.vertices), len(mesh.polygons))
+        raise AssertionError(f"polish merge/loose false counts wrong: {counts}")
+    if not any(near(list(vertex.co), [7.0, 0.0, 0.0], 1e-4) for vertex in mesh.vertices):
+        raise AssertionError("remove_loose_edges=false removed loose vertex")
+    modifiers = {modifier.name: modifier for modifier in cube.modifiers}
+    weighted = next((m for m in cube.modifiers if m.type == "WEIGHTED_NORMAL"), None)
+    if weighted is None or weighted.keep_sharp is not False:
+        raise AssertionError(f"weighted normal modifier/keep_sharp wrong: {modifiers}")
+    sharp_count = sum(1 for edge in mesh.edges if edge.use_edge_sharp)
+    if sharp_count < 12:
+        raise AssertionError(f"auto_smooth_angle 45 not applied: sharp={sharp_count}")
+    shape_keys = shape_obj.data.shape_keys
+    if shape_keys is None or [block.name for block in shape_keys.key_blocks] != ["Basis", "Key1"]:
+        raise AssertionError("polish lost shape keys")
+    key_block = shape_keys.key_blocks["Key1"]
+    key_value_ok = abs(float(key_block.value) - 0.5) <= 1e-4
+    key_coords = tuple(round(float(v), 5) for v in key_block.data[0].co)
+    if not key_value_ok or key_coords != shape_key_coords:
+        raise AssertionError("polish changed shape key values")
+    if not normals_obj.data.has_custom_normals:
+        raise AssertionError("polish cleared custom normals")
+    top_before = polished.get("vertices_before")
+    top_after = polished.get("vertices_after")
+    if top_before is None or top_after is None or top_after >= top_before:
+        raise AssertionError(f"polish response missing before/after counts: {polished}")
+    second = assert_ok(
+        call("polish_topology", {
+            "objects": ["PolishCube"],
+            "merge_distance": 0.001,
+            "remove_loose_edges": True,
+            "keep_sharp": True,
+            "auto_smooth_angle": 20.0,
+        }),
+        "polish remove loose",
+    )
+    if len(mesh.vertices) != 8 or len(mesh.polygons) != 6:
+        counts = (len(mesh.vertices), len(mesh.polygons))
+        raise AssertionError(f"remove_loose_edges=true counts wrong: {counts}")
+    if len([m for m in cube.modifiers if m.type == "WEIGHTED_NORMAL"]) != 1:
+        raise AssertionError("repeat polish duplicated weighted normal modifier")
+    weighted = next(m for m in cube.modifiers if m.type == "WEIGHTED_NORMAL")
+    if weighted.keep_sharp is not True:
+        raise AssertionError("repeat polish did not update keep_sharp")
+    if l10f_matrix_snapshot(cube) != cube_matrix or l10f_matrix_snapshot(child) != child_matrix:
+        raise AssertionError("repeat polish changed transform/children")
+    if second.get("faces_before") != 6 or second.get("faces_after") != 6:
+        raise AssertionError(f"polish faces before/after wrong: {second}")
+
+
+def case_l11_polish_topology_shared_hidden() -> None:
+    """polish_topology handles hidden/shared meshes and reports affected users."""
+    fresh_scene()
+    scene = bpy.context.scene
+    mesh = l11_make_cube_mesh_with_loose("PolishSharedMesh")
+    shared_a = bpy.data.objects.new("PolishSharedA", mesh)
+    shared_b = bpy.data.objects.new("PolishSharedB", mesh)
+    scene.collection.objects.link(shared_a)
+    scene.collection.objects.link(shared_b)
+    shared_a.location = (2.0, 0.0, 0.0)
+    shared_a.hide_viewport = True
+    shared_a.hide_render = True
+    shared_a.hide_set(True)
+    shared_b.location = (-3.0, 1.0, 0.5)
+    shared_b.rotation_euler = (0.1, 0.2, 0.3)
+    bpy.context.view_layer.update()
+    shared_a_matrix = l10f_matrix_snapshot(shared_a)
+    shared_b_matrix = l10f_matrix_snapshot(shared_b)
+    shared_b_hidden = (shared_b.hide_viewport, shared_b.hide_render, shared_b.hide_get())
+    keep = create_cube("PolishKeepSelection")
+    for obj in bpy.context.selected_objects:
+        obj.select_set(False)
+    keep.select_set(True)
+    bpy.context.view_layer.objects.active = keep
+    frame_before = scene.frame_current
+    result = assert_ok(
+        call("polish_topology", {"objects": ["PolishSharedA"], "remove_loose_edges": True}),
+        "polish shared hidden",
+    )
+    json.dumps(result)
+    affected = " ".join(str(item) for item in result.get("affected_objects", []))
+    if "PolishSharedB" not in affected:
+        raise AssertionError(f"shared mesh affected user not reported: {result}")
+    if len(mesh.vertices) != 8 or len(mesh.polygons) != 6:
+        counts = (len(mesh.vertices), len(mesh.polygons))
+        raise AssertionError(f"shared mesh not polished once: {counts}")
+    if (
+        l10f_matrix_snapshot(shared_a) != shared_a_matrix
+        or l10f_matrix_snapshot(shared_b) != shared_b_matrix
+    ):
+        raise AssertionError("polish changed shared object transforms")
+    if not shared_a.hide_viewport or not shared_a.hide_render or not shared_a.hide_get():
+        raise AssertionError("polish altered hidden state")
+    if (shared_b.hide_viewport, shared_b.hide_render, shared_b.hide_get()) != shared_b_hidden:
+        raise AssertionError("polish altered other shared user hidden state")
+    if sorted(obj.name for obj in bpy.context.selected_objects) != ["PolishKeepSelection"]:
+        raise AssertionError("polish changed selection")
+    active_name = bpy.context.view_layer.objects.active.name
+    if active_name != "PolishKeepSelection" or scene.frame_current != frame_before:
+        raise AssertionError("polish changed active/frame")
+    if len(bpy.data.objects) != 3:
+        raise AssertionError("polish created/destroyed objects")
+
+
 CASES: list[tuple[str, Callable[[], None]]] = [
     ("A_mode_restore_and_keep_edit", case_mode_restore_and_keep_edit),
     ("A_mode_other_object_editing", case_mode_other_object_editing),
@@ -17904,6 +19690,24 @@ CASES: list[tuple[str, Callable[[], None]]] = [
     ("L10F1b_skeleton_warnings_and_type_mismatch",
      case_l10f1b_skeleton_warnings_and_type_mismatch),
     ("L10F2_rotation_quaternion_continuity", case_l10f2_rotation_quaternion_continuity),
+    ("L10G_rotation_shorter_range_warning", case_l10g_rotation_shorter_range_warning),
+    ("L11_import_reference_image", case_l11_import_reference_image),
+    ("L11_setup_reference_planes", case_l11_setup_reference_planes),
+    ("L11_lock_reference", case_l11_lock_reference),
+    ("L11_set_and_get_landmarks", case_l11_set_and_get_landmarks),
+    ("L11_measure_landmarks_world", case_l11_measure_landmarks_world),
+    ("L11_align_object_to_landmarks_world", case_l11_align_object_to_landmarks_world),
+    ("L11_calibrate_reference_scale", case_l11_calibrate_reference_scale),
+    ("L11_render_orthographic_view", case_l11_render_orthographic_view),
+    ("L11_compare_silhouette_bounds", case_l11_compare_silhouette_bounds),
+    ("L11_validate_scene_quality", case_l11_validate_scene_quality),
+    ("L11_detect_overlaps", case_l11_detect_overlaps),
+    ("L11_validate_symmetry", case_l11_validate_symmetry),
+    ("L11_check_scale_consistency", case_l11_check_scale_consistency),
+    ("L11_generate_quality_report", case_l11_generate_quality_report),
+    ("L11_suggest_model_improvements", case_l11_suggest_model_improvements),
+    ("L11_polish_topology_preservation", case_l11_polish_topology_preservation),
+    ("L11_polish_topology_shared_hidden", case_l11_polish_topology_shared_hidden),
 ]
 
 

@@ -21,9 +21,13 @@ _MAIN_THREAD_ID = threading.get_ident()
 # Tools that never change the scene. Any other tool gets its own undo step.
 NO_UNDO_TOOLS = frozenset(
     {
+        "check_scale_consistency",
+        "compare_silhouette_bounds",
+        "detect_overlaps",
         "evaluate_expression",
         "export_file",
         "find_objects",
+        "generate_quality_report",
         "get_bounding_box",
         "get_landmarks",
         "get_material_info",
@@ -39,7 +43,10 @@ NO_UNDO_TOOLS = frozenset(
         "list_objects",
         "measure_between_landmarks",
         "render_viewport_to_base64",
+        "suggest_model_improvements",
         "validate_model",
+        "validate_scene_quality",
+        "validate_symmetry",
     }
 )
 
