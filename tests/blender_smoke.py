@@ -12,8 +12,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import bmesh
 import bpy
-from mathutils import Vector
+from mathutils import Euler, Quaternion, Vector
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -2737,6 +2738,1276 @@ def case_object_apply_transform() -> None:
     missing = call("apply_transform", {"name": "Missing"})
     assert_error(missing, "ObjectNotFound", "apply missing object")
 
+def orientation_close(obj: Any, expected: Any, tolerance: float = 1e-3) -> bool:
+    """Compare an object's world orientation with an expected quaternion."""
+    bpy.context.view_layer.update()
+    actual = obj.matrix_world.to_quaternion()
+    return actual.rotation_difference(expected).angle <= tolerance
+
+
+def set_initial_rotation(obj: Any, rotation_mode: str) -> None:
+    """Give an object a distinct orientation in the requested rotation mode."""
+    if rotation_mode == "XYZ":
+        obj.rotation_mode = "XYZ"
+        obj.rotation_euler = (0.2, 0.4, 0.6)
+    elif rotation_mode == "ZYX":
+        obj.rotation_mode = "ZYX"
+        obj.rotation_euler = (0.2, 0.4, 0.6)
+    elif rotation_mode == "QUATERNION":
+        obj.rotation_mode = "QUATERNION"
+        obj.rotation_quaternion = Euler((0.2, 0.4, 0.6), "XYZ").to_quaternion()
+    else:
+        obj.rotation_mode = "AXIS_ANGLE"
+        obj.rotation_axis_angle = (0.7, 0.0, 0.0, 1.0)
+    bpy.context.view_layer.update()
+
+
+def case_object_rotate_all_modes() -> None:
+    """rotate_object applies XYZ Euler/quaternion semantics from any start mode."""
+    cube = create_cube("Cube")
+    cube.location = (1.0, 2.0, 3.0)
+    cube.scale = (2.0, 1.5, 0.5)
+    modes = ("XYZ", "ZYX", "QUATERNION", "AXIS_ANGLE")
+
+    euler_values = (0.3, -0.4, 0.5)
+    expected_euler = Euler(euler_values, "XYZ").to_quaternion()
+    for rotation_mode in modes:
+        set_initial_rotation(cube, rotation_mode)
+        response = assert_ok(
+            call(
+                "rotate_object",
+                {"name": "Cube", "rotation": list(euler_values), "mode": "euler"},
+            ),
+            f"absolute euler from {rotation_mode}",
+        )
+        if cube.rotation_mode != "XYZ" or not orientation_close(cube, expected_euler):
+            raise AssertionError(
+                f"absolute euler from {rotation_mode} got mode {cube.rotation_mode}"
+            )
+        if not near(response.get("rotation", []), euler_values, 1e-3):
+            raise AssertionError(f"absolute euler response mismatch: {response}")
+
+    quaternion_values = (0.7071067811865476, 0.0, 0.7071067811865476, 0.0)
+    expected_quat = Quaternion(quaternion_values)
+    for rotation_mode in modes:
+        set_initial_rotation(cube, rotation_mode)
+        response = assert_ok(
+            call(
+                "rotate_object",
+                {"name": "Cube", "rotation": list(quaternion_values), "mode": "quaternion"},
+            ),
+            f"absolute quaternion from {rotation_mode}",
+        )
+        if cube.rotation_mode != "QUATERNION" or not orientation_close(cube, expected_quat):
+            raise AssertionError(
+                f"absolute quaternion from {rotation_mode} got mode {cube.rotation_mode}"
+            )
+        if not near(response.get("rotation", []), expected_quat.to_euler(), 1e-3):
+            raise AssertionError(f"absolute quaternion response mismatch: {response}")
+
+    euler_delta = Euler((0.15, -0.25, 0.35), "XYZ").to_quaternion()
+    for rotation_mode in modes:
+        set_initial_rotation(cube, rotation_mode)
+        initial = cube.matrix_basis.to_quaternion()
+        expected = initial @ euler_delta
+        assert_ok(
+            call(
+                "rotate_object",
+                {
+                    "name": "Cube",
+                    "rotation": [0.15, -0.25, 0.35],
+                    "mode": "euler",
+                    "relative": True,
+                },
+            ),
+            f"relative euler from {rotation_mode}",
+        )
+        if cube.rotation_mode != "XYZ" or not orientation_close(cube, expected):
+            raise AssertionError(
+                f"relative euler from {rotation_mode} got mode {cube.rotation_mode}"
+            )
+
+    quat_delta = Quaternion((0.9238795325112867, 0.0, 0.0, 0.3826834323650898))
+    for rotation_mode in modes:
+        set_initial_rotation(cube, rotation_mode)
+        initial = cube.matrix_basis.to_quaternion()
+        expected = initial @ quat_delta
+        expected.normalize()
+        response = assert_ok(
+            call(
+                "rotate_object",
+                {
+                    "name": "Cube",
+                    "rotation": [0.9238795325112867, 0.0, 0.0, 0.3826834323650898],
+                    "mode": "quaternion",
+                    "relative": True,
+                },
+            ),
+            f"relative quaternion from {rotation_mode}",
+        )
+        if (
+            cube.rotation_mode != "QUATERNION"
+            or not orientation_close(cube, expected)
+            or abs(cube.rotation_quaternion.dot(expected)) < 0.999
+        ):
+            raise AssertionError(
+                f"relative quaternion from {rotation_mode} got {list(cube.rotation_quaternion)}"
+            )
+        if not near(response.get("rotation", []), expected.to_euler(), 1e-3):
+            raise AssertionError(f"relative quaternion response mismatch: {response}")
+
+    cube.rotation_mode = "AXIS_ANGLE"
+    cube.rotation_axis_angle = (1.0, 0.0, 0.0, 1.0)
+    bpy.context.view_layer.update()
+    axis_angle_euler = Quaternion((0.0, 0.0, 1.0), 1.0).to_euler("XYZ")
+    info = assert_ok(call("get_object_info", {"name": "Cube"}), "axis angle summary")
+    if not near(info.get("rotation", []), axis_angle_euler, 1e-3):
+        raise AssertionError(f"AXIS_ANGLE summary rotation not real: {info.get('rotation')}")
+
+
+def case_object_hidden_and_separation_errors() -> None:
+    """Hidden objects, empty separations, and shared meshes fail clearly without changes."""
+    visible = create_cube("Visible")
+    hidden = create_cube("Hidden")
+    hidden.hide_set(True)
+    bpy.context.view_layer.update()
+    visible_before = mesh_snapshot(visible)
+    hidden_before = mesh_snapshot(hidden)
+    selection_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    response = call("join_objects", {"names": ["Visible", "Hidden"]})
+    error = assert_error(response, "ObjectHidden", "join hidden hide_set")
+    message = str(error.get("message", ""))
+    if "Hidden" not in message or "hidden" not in message.lower():
+        raise AssertionError(f"hidden join message lacks object name: {error}")
+    if not any(term in message for term in ("hide_set", "Alt+H", "hide_view_clear")):
+        raise AssertionError(f"hidden join message lacks how to show: {error}")
+    if (
+        not hidden.hide_get()
+        or mesh_snapshot(visible) != visible_before
+        or mesh_snapshot(hidden) != hidden_before
+    ):
+        raise AssertionError("hidden join error changed visibility or meshes")
+    if sorted(obj.name for obj in bpy.context.selected_objects) != selection_before:
+        raise AssertionError("hidden join error changed selection")
+
+    fresh_scene()
+    create_cube("Visible")
+    hidden_vp = create_cube("HiddenVP")
+    hidden_vp.hide_viewport = True
+    bpy.context.view_layer.update()
+    hidden_vp_before = mesh_snapshot(hidden_vp)
+    response = call("join_objects", {"names": ["Visible", "HiddenVP"]})
+    error = assert_error(response, "ObjectHidden", "join hidden hide_viewport")
+    message = str(error.get("message", ""))
+    if "HiddenVP" not in message or "hide_viewport" not in message:
+        raise AssertionError(f"hidden viewport join message unclear: {error}")
+    if not any(term in message for term in ("set_object_visibility", "show", "unhide")):
+        raise AssertionError(f"hidden viewport join message lacks how to show: {error}")
+    if not hidden_vp.hide_viewport or mesh_snapshot(hidden_vp) != hidden_vp_before:
+        raise AssertionError("hidden viewport join error changed object")
+
+    fresh_scene()
+    target = create_cube("Target")
+    hidden = create_cube("Hidden")
+    hidden.hide_viewport = True
+    bpy.context.view_layer.update()
+    target_before = mesh_snapshot(target)
+    hidden_before = mesh_snapshot(hidden)
+    response = call("separate_object", {"name": "Hidden", "method": "loose_parts"})
+    error = assert_error(response, "ObjectHidden", "separate hidden")
+    message = str(error.get("message", ""))
+    if (
+        "Hidden" not in message
+        or "hide_viewport" not in message
+        or "set_object_visibility" not in message
+    ):
+        raise AssertionError(f"separate hidden message unclear: {error}")
+    if (
+        not hidden.hide_viewport
+        or mesh_snapshot(target) != target_before
+        or mesh_snapshot(hidden) != hidden_before
+    ):
+        raise AssertionError("separate hidden error changed visibility or meshes")
+
+    fresh_scene()
+    target = create_cube("Target")
+    hidden = create_cube("Hidden")
+    hidden.hide_set(True)
+    bpy.context.view_layer.update()
+    response = call("separate_object", {"name": "Hidden", "method": "loose_parts"})
+    error = assert_error(response, "ObjectHidden", "separate hidden hide_set")
+    if (
+        "Hidden" not in str(error.get("message", ""))
+        or "hidden" not in str(error.get("message", "")).lower()
+    ):
+        raise AssertionError(f"separate hide_set message unclear: {error}")
+    if not hidden.hide_get():
+        raise AssertionError("separate hidden error changed hide_set state")
+
+    fresh_scene()
+    shared_owner = create_cube("SharedOwner")
+    other_hidden = create_cube("OtherHidden")
+    other_hidden.hide_viewport = True
+    bpy.context.view_layer.update()
+    owner_before = mesh_snapshot(shared_owner)
+    hidden_before = mesh_snapshot(other_hidden)
+    response = call("apply_transform", {"name": "OtherHidden"})
+    error = assert_error(response, "ObjectHidden", "apply hidden hide_viewport")
+    message = str(error.get("message", ""))
+    if (
+        "OtherHidden" not in message
+        or "hide_viewport" not in message
+        or "set_object_visibility" not in message
+    ):
+        raise AssertionError(f"apply hidden message unclear: {error}")
+    if (
+        not other_hidden.hide_viewport
+        or mesh_snapshot(shared_owner) != owner_before
+        or mesh_snapshot(other_hidden) != hidden_before
+    ):
+        raise AssertionError("apply hidden error changed visibility or meshes")
+
+    fresh_scene()
+    target = create_cube("Target")
+    hidden = create_cube("Hidden")
+    hidden.hide_set(True)
+    bpy.context.view_layer.update()
+    response = call("apply_transform", {"name": "Hidden"})
+    assert_error(response, "ObjectHidden", "apply hidden hide_set")
+    if not hidden.hide_get():
+        raise AssertionError("apply hidden hide_set error changed visibility")
+
+    fresh_scene()
+    single = create_cube("Single")
+    single_before = mesh_snapshot(single)
+    loose_response = call("separate_object", {"name": "Single", "method": "loose_parts"})
+    loose_error = assert_error(loose_response, "NothingToSeparate", "separate single loose")
+    loose_message = str(loose_error.get("message", "")).lower()
+    if (
+        "single" not in loose_message
+        or "loose" not in loose_message
+        or "cancelled" in loose_message
+    ):
+        raise AssertionError(f"loose nothing-to-separate message unclear: {loose_error}")
+    if mesh_snapshot(single) != single_before or len(bpy.data.objects) != 1:
+        raise AssertionError("separate nothing changed the object")
+
+    material_response = call("separate_object", {"name": "Single", "method": "material"})
+    material_error = assert_error(
+        material_response, "NothingToSeparate", "separate single material"
+    )
+    if "material" not in str(material_error.get("message", "")).lower():
+        raise AssertionError(f"material nothing-to-separate message unclear: {material_error}")
+    if mesh_snapshot(single) != single_before:
+        raise AssertionError("material nothing-to-separate changed the mesh")
+
+    assert_ok(
+        call("select_mesh_elements", {"name": "Single", "element_type": "face", "mode": "none"}),
+        "deselect all for separate selection",
+    )
+    selection_response = call("separate_object", {"name": "Single", "method": "selection"})
+    selection_error = assert_error(selection_response, "NothingToSeparate", "separate no selection")
+    selection_message = str(selection_error.get("message", "")).lower()
+    if "selected" not in selection_message and "selection" not in selection_message:
+        raise AssertionError(f"selection nothing-to-separate message unclear: {selection_error}")
+    if mesh_snapshot(single) != single_before or bpy.context.object.mode != "OBJECT":
+        raise AssertionError("selection nothing-to-separate changed mesh or mode")
+
+    fresh_scene()
+    owner = create_cube("Owner")
+    owner.location = (1.0, 0.0, 0.0)
+    owner.scale = (2.0, 2.0, 2.0)
+    shared = bpy.data.objects.new("SharedMeshObject", owner.data)
+    bpy.context.scene.collection.objects.link(shared)
+    shared.location = (4.0, 0.0, 0.0)
+    shared.scale = (1.5, 1.5, 1.5)
+    bpy.context.view_layer.update()
+    owner_before = mesh_snapshot(owner)
+    shared_before = mesh_snapshot(shared)
+    shared_response = call("apply_transform", {"name": "Owner"})
+    shared_error = assert_error(shared_response, "SharedMesh", "apply shared mesh")
+    shared_message = str(shared_error.get("message", "")).lower()
+    if (
+        "owner" not in shared_message
+        or "shared" not in shared_message
+        or "duplicate" not in shared_message
+    ):
+        raise AssertionError(f"shared mesh message unclear: {shared_error}")
+    if not near(owner.scale, (2.0, 2.0, 2.0)) or mesh_snapshot(owner) != owner_before:
+        raise AssertionError("shared mesh error changed owner")
+    if not near(shared.scale, (1.5, 1.5, 1.5)) or mesh_snapshot(shared) != shared_before:
+        raise AssertionError("shared mesh error changed shared object")
+
+
+def mesh_counts(obj: Any) -> dict[str, int]:
+    """Return vertex, edge, and face counts for a mesh object."""
+    return {
+        "vertices": len(obj.data.vertices),
+        "edges": len(obj.data.edges),
+        "faces": len(obj.data.polygons),
+    }
+
+
+def create_empty_mesh_object(name: str) -> Any:
+    """Create and link an empty mesh object."""
+    mesh = bpy.data.meshes.new(f"{name}Mesh")
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def create_mesh_object(
+    name: str,
+    vertices: list[tuple[float, float, float]],
+    edges: list[tuple[int, int]],
+    faces: list[tuple[int, ...]] | None = None,
+) -> Any:
+    """Create and link a custom mesh object."""
+    mesh = bpy.data.meshes.new(f"{name}Mesh")
+    mesh.from_pydata(vertices, edges, faces or [])
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def create_bridge_mesh(name: str) -> Any:
+    """Create two separate square edge loops for bridge_edge_loops."""
+    vertices = [
+        (0, 0, 0),
+        (1, 0, 0),
+        (1, 1, 0),
+        (0, 1, 0),
+        (0, 0, 1),
+        (1, 0, 1),
+        (1, 1, 1),
+        (0, 1, 1),
+    ]
+    edges = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4)]
+    obj = create_mesh_object(name, vertices, edges, [])
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
+    return obj
+
+
+def select_face_with_normal(name: str, axis: int = 2, sign: int = 1) -> None:
+    """Select the first face whose local normal points along an axis sign."""
+    obj = bpy.data.objects[name]
+    index = next(
+        polygon.index
+        for polygon in obj.data.polygons
+        if polygon.normal[axis] * sign > 0.5
+    )
+    assert_ok(
+        call(
+            "select_mesh_elements",
+            {"name": name, "element_type": "face", "mode": "indices", "indices": [index]},
+        ),
+        f"select face {index} on {name}",
+    )
+
+
+def assert_mesh_common_errors(tool: str, params: dict[str, Any]) -> None:
+    """Verify hidden, non-mesh, empty-mesh, and missing-target errors for a mesh tool."""
+    fresh_scene()
+    hidden = create_cube("Cube")
+    hidden.hide_viewport = True
+    bpy.context.view_layer.update()
+    before = mesh_snapshot(hidden)
+    response = call(tool, {**params, "name": "Cube"})
+    error = assert_error(response, "ObjectHidden", f"{tool} hidden")
+    message = str(error.get("message", ""))
+    if "Cube" not in message or "hide_viewport" not in message:
+        raise AssertionError(f"{tool} hidden message unclear: {error}")
+    if not hidden.hide_viewport or mesh_snapshot(hidden) != before:
+        raise AssertionError(f"{tool} hidden error changed the object")
+
+    fresh_scene()
+    assert_ok(call("create_light", {"name": "Lamp", "light_type": "POINT"}), "create lamp")
+    response = call(tool, {**params, "name": "Lamp"})
+    error = assert_error(response, "InvalidObjectType", f"{tool} non-mesh")
+    if "Lamp" not in str(error.get("message", "")):
+        raise AssertionError(f"{tool} non-mesh message unclear: {error}")
+    if "Lamp" not in bpy.data.objects:
+        raise AssertionError(f"{tool} removed non-mesh object")
+
+    fresh_scene()
+    create_empty_mesh_object("Empty")
+    response = call(tool, {**params, "name": "Empty"})
+    error = assert_error(response, "EmptyMesh", f"{tool} empty mesh")
+    if "Empty" not in str(error.get("message", "")):
+        raise AssertionError(f"{tool} empty-mesh message unclear: {error}")
+    if "Empty" not in bpy.data.objects:
+        raise AssertionError(f"{tool} removed empty mesh object")
+
+    fresh_scene()
+    response = call(tool, {**params, "name": "Missing"})
+    assert_error(response, "ObjectNotFound", f"{tool} missing object")
+
+
+def assert_other_edit_unchanged(
+    tool: str,
+    params: dict[str, Any],
+    prepare: Callable[[Any], None],
+) -> None:
+    """Run a mesh tool on Target while Edited is in EDIT mode."""
+    fresh_scene()
+    edited = create_cube("Edited")
+    target = create_cube("Target")
+    prepare(target)
+    edited_before = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "Edited"}), "enter Edited edit")
+    response = assert_ok(call(tool, {**params, "name": "Target"}), f"{tool} while other edited")
+    active_after = bpy.context.object
+    if active_after is None or active_after.mode != "OBJECT" or response.get("mode") != "OBJECT":
+        active_info = (
+            None if active_after is None else (active_after.name, active_after.mode)
+        )
+        raise AssertionError(
+            f"{tool} left wrong mode after other-edit run: {response} active={active_info}"
+        )
+    if mesh_snapshot(bpy.data.objects["Edited"]) != edited_before:
+        raise AssertionError(f"{tool} changed the object that was in EDIT mode")
+
+
+def assert_target_already_edit(
+    tool: str,
+    params: dict[str, Any],
+    prepare: Callable[[Any], None],
+) -> None:
+    """Run a mesh tool on a target that is already in EDIT mode."""
+    fresh_scene()
+    target = create_cube("Target")
+    prepare(target)
+    assert_ok(call("enter_edit_mode", {"name": "Target"}), "enter Target edit")
+    response = assert_ok(call(tool, {**params, "name": "Target"}), f"{tool} already edit")
+    if bpy.context.object.mode != "EDIT" or response.get("mode") != "EDIT":
+        raise AssertionError(f"{tool} left wrong mode on pre-existing EDIT: {response}")
+    assert_ok(call("exit_edit_mode", {}), "exit after target edit")
+
+
+def case_mesh_enter_edit_mode() -> None:
+    """enter_edit_mode switches only the target mesh and handles invalid targets."""
+    cube = create_cube("Cube")
+    other = create_cube("Other")
+    cube_before = mesh_snapshot(cube)
+    other_before = mesh_snapshot(other)
+    response = assert_ok(call("enter_edit_mode", {"name": "Cube"}), "enter Cube")
+    if bpy.context.object != cube or cube.mode != "EDIT" or response.get("mode") != "EDIT":
+        raise AssertionError(f"enter_edit_mode failed on Cube: {response}")
+    if not cube.select_get():
+        raise AssertionError("enter_edit_mode did not select Cube")
+    response = assert_ok(call("enter_edit_mode", {"name": "Other"}), "enter Other")
+    if bpy.context.object != other or other.mode != "EDIT" or response.get("mode") != "EDIT":
+        raise AssertionError("enter_edit_mode did not switch to Other")
+    if cube.mode != "OBJECT" or mesh_snapshot(cube) != cube_before:
+        raise AssertionError("switching edit target changed Cube")
+    if mesh_snapshot(other) != other_before:
+        raise AssertionError("enter_edit_mode changed Other geometry")
+    assert_ok(call("enter_edit_mode", {"name": "Other"}), "enter Other again")
+    fresh_scene()
+    hidden = create_cube("Hidden")
+    hidden.hide_viewport = True
+    bpy.context.view_layer.update()
+    hidden_before = mesh_snapshot(hidden)
+    error = assert_error(
+        call("enter_edit_mode", {"name": "Hidden"}),
+        "ObjectHidden",
+        "enter hidden",
+    )
+    if "Hidden" not in str(error.get("message", "")) or not hidden.hide_viewport:
+        raise AssertionError("enter_edit_mode hidden check failed")
+    if mesh_snapshot(hidden) != hidden_before:
+        raise AssertionError("enter_edit_mode changed hidden mesh")
+    fresh_scene()
+    assert_ok(call("create_light", {"name": "Lamp", "light_type": "POINT"}), "create lamp")
+    assert_error(
+        call("enter_edit_mode", {"name": "Lamp"}),
+        "InvalidObjectType",
+        "enter non-mesh",
+    )
+    assert_error(
+        call("enter_edit_mode", {"name": "Missing"}),
+        "ObjectNotFound",
+        "enter missing",
+    )
+    fresh_scene()
+    assert_error(call("enter_edit_mode", {}), "NoActiveObject", "enter without active object")
+
+
+def case_mesh_exit_edit_mode() -> None:
+    """exit_edit_mode returns to OBJECT safely without altering geometry."""
+    cube = create_cube("Cube")
+    other = create_cube("Other")
+    cube_before = mesh_snapshot(cube)
+    other_before = mesh_snapshot(other)
+    assert_ok(call("enter_edit_mode", {"name": "Cube"}), "enter Cube")
+    response = assert_ok(call("exit_edit_mode", {}), "exit Cube")
+    if bpy.context.object.mode != "OBJECT" or response.get("mode") != "OBJECT":
+        raise AssertionError(f"exit_edit_mode failed: {response}")
+    if mesh_snapshot(cube) != cube_before or mesh_snapshot(other) != other_before:
+        raise AssertionError("exit_edit_mode changed geometry")
+    response = assert_ok(call("exit_edit_mode", {}), "exit while already object")
+    if response.get("mode") != "OBJECT":
+        raise AssertionError("exit_edit_mode from OBJECT did not report OBJECT")
+    fresh_scene()
+    response = assert_ok(call("exit_edit_mode", {}), "exit empty scene")
+    if response.get("mode") != "OBJECT":
+        raise AssertionError("exit_edit_mode on empty scene did not report OBJECT")
+
+
+def case_mesh_select_mesh_elements() -> None:
+    """select_mesh_elements validates modes/indices and reports real selection."""
+    cube = create_cube("Cube")
+    response = assert_ok(
+        call(
+            "select_mesh_elements",
+            {"name": "Cube", "element_type": "face", "mode": "all"},
+        ),
+        "select all",
+    )
+    if response.get("selection") != "all" or response.get("mode") != "OBJECT":
+        raise AssertionError(f"select all response mismatch: {response}")
+    if not (
+        all(vertex.select for vertex in cube.data.vertices)
+        and all(edge.select for edge in cube.data.edges)
+        and all(polygon.select for polygon in cube.data.polygons)
+    ):
+        raise AssertionError("select all did not select all mesh elements")
+    assert_ok(
+        call("select_mesh_elements", {"name": "Cube", "element_type": "face", "mode": "none"}),
+        "deselect all",
+    )
+    if any(vertex.select for vertex in cube.data.vertices) or any(
+        polygon.select for polygon in cube.data.polygons
+    ):
+        raise AssertionError("select none did not deselect all elements")
+    assert_ok(
+        call(
+            "select_mesh_elements",
+            {"name": "Cube", "element_type": "vertex", "indices": [1]},
+        ),
+        "select vertex default mode",
+    )
+    selected = [vertex.index for vertex in cube.data.vertices if vertex.select]
+    if selected != [1]:
+        raise AssertionError(f"default indices mode selected {selected}")
+    assert_ok(
+        call(
+            "select_mesh_elements",
+            {"name": "Cube", "element_type": "edge", "mode": "indices", "indices": [0]},
+        ),
+        "select edge",
+    )
+    edge = cube.data.edges[0]
+    if not edge.select or not all(cube.data.vertices[index].select for index in edge.vertices):
+        raise AssertionError("edge selection did not select edge and vertices")
+    assert_ok(
+        call(
+            "select_mesh_elements",
+            {"name": "Cube", "element_type": "face", "mode": "indices", "indices": [0]},
+        ),
+        "select face 0",
+    )
+    assert_ok(
+        call("select_mesh_elements", {"name": "Cube", "element_type": "face", "mode": "invert"}),
+        "invert selection",
+    )
+    selected_faces = sorted(polygon.index for polygon in cube.data.polygons if polygon.select)
+    if selected_faces != [1, 2, 3, 4, 5]:
+        raise AssertionError(f"invert selected faces {selected_faces}")
+    bad_element = call(
+        "select_mesh_elements",
+        {"name": "Cube", "element_type": "NOPE", "mode": "all"},
+    )
+    assert_error(bad_element, "InvalidParams", "invalid element type mode all")
+    bad_empty = call(
+        "select_mesh_elements",
+        {"name": "Cube", "element_type": "vertex", "mode": "indices", "indices": []},
+    )
+    assert_error(bad_empty, "InvalidParams", "empty indices")
+    bad_index = call(
+        "select_mesh_elements",
+        {"name": "Cube", "element_type": "vertex", "mode": "indices", "indices": [999]},
+    )
+    assert_error(bad_index, "InvalidParams", "out of range vertex")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("select_mesh_elements left wrong mode after errors")
+    assert_mesh_common_errors(
+        "select_mesh_elements",
+        {"name": "Cube", "element_type": "vertex", "mode": "indices", "indices": [0]},
+    )
+    assert_other_edit_unchanged(
+        "select_mesh_elements",
+        {"element_type": "face", "mode": "all"},
+        lambda obj: None,
+    )
+    assert_target_already_edit(
+        "select_mesh_elements",
+        {"element_type": "face", "mode": "all"},
+        lambda obj: None,
+    )
+
+
+def case_mesh_extrude() -> None:
+    """extrude honors selection, local axis normalization, distance, and errors."""
+    cube = create_cube("Cube")
+    assert_ok(
+        call("select_mesh_elements", {"name": "Cube", "element_type": "face", "mode": "none"}),
+        "deselect all for extrude",
+    )
+    before = mesh_counts(cube)
+    empty = call("extrude", {"name": "Cube"})
+    error = assert_error(empty, "EmptySelection", "extrude empty selection")
+    if "select" not in str(error.get("message", "")).lower():
+        raise AssertionError(f"extrude empty message unclear: {error}")
+    if mesh_counts(cube) != before or bpy.context.object.mode != "OBJECT":
+        raise AssertionError("extrude empty selection changed mesh or mode")
+    fresh_scene()
+    cube = create_cube("Cube")
+    select_face_with_normal("Cube", 2, 1)
+    before = mesh_counts(cube)
+    response = assert_ok(call("extrude", {"name": "Cube"}), "extrude default axis")
+    after = mesh_counts(cube)
+    if after["vertices"] <= before["vertices"] or after["faces"] <= before["faces"]:
+        raise AssertionError(f"extrude did not add geometry: {before} -> {after}")
+    if abs(max(vertex.co.z for vertex in cube.data.vertices) - 2.0) > 1e-3:
+        raise AssertionError("extrude default axis/distance did not move local Z by 1m")
+    if (
+        response.get("vertices") != after["vertices"]
+        or response.get("edges") != after["edges"]
+        or response.get("faces") != after["faces"]
+        or response.get("mode") != "OBJECT"
+    ):
+        raise AssertionError(f"extrude response does not match mesh: {response}")
+    fresh_scene()
+    cube = create_cube("Cube")
+    select_face_with_normal("Cube", 0, 1)
+    before_max = max(vertex.co.x for vertex in cube.data.vertices)
+    assert_ok(
+        call("extrude", {"name": "Cube", "axis": [3.0, 0.0, 0.0], "distance": 0.5}),
+        "extrude normalized X",
+    )
+    after_max = max(vertex.co.x for vertex in cube.data.vertices)
+    if abs((after_max - before_max) - 0.5) > 1e-4:
+        raise AssertionError(f"extrude normalized axis mismatch: {after_max - before_max}")
+    before = mesh_counts(cube)
+    zero_axis = call("extrude", {"name": "Cube", "axis": [0.0, 0.0, 0.0]})
+    assert_error(zero_axis, "InvalidParams", "extrude zero axis")
+    if mesh_counts(cube) != before:
+        raise AssertionError("zero-axis extrude changed mesh")
+    fresh_scene()
+    cube = create_cube("Cube")
+    cube.location = (2.0, 0.0, 0.0)
+    cube.rotation_euler = (0.0, 0.0, 1.5707963267948966)
+    cube.scale = (2.0, 2.0, 2.0)
+    select_face_with_normal("Cube", 2, 1)
+    bpy.context.view_layer.update()
+    snapshot = mesh_snapshot(cube)
+    assert_ok(call("extrude", {"name": "Cube", "axis": [0.0, 0.0, 1.0]}), "extrude moved")
+    if abs(max(vertex.co.z for vertex in cube.data.vertices) - 2.0) > 1e-3:
+        raise AssertionError("extrude did not stay in local object space")
+    if mesh_snapshot(cube)[3] != snapshot[3] or mesh_snapshot(cube)[4] != snapshot[4]:
+        raise AssertionError("extrude changed object transform")
+    assert_mesh_common_errors("extrude", {})
+    assert_other_edit_unchanged("extrude", {}, lambda obj: select_face_with_normal(obj.name, 2, 1))
+    assert_target_already_edit("extrude", {}, lambda obj: select_face_with_normal(obj.name, 2, 1))
+
+
+def case_mesh_loop_cut() -> None:
+    """loop_cut validates indices/cuts/slide and subdivides the local ring."""
+    cube = create_cube("Cube")
+    assert_ok(
+        call("loop_cut", {"name": "Cube", "edge_index": 0, "cuts": 2, "slide": 0.0}),
+        "loop cut cuts 2",
+    )
+    counts = mesh_counts(cube)
+    if counts["vertices"] != 16 or counts["faces"] != 14 or counts["edges"] != 28:
+        raise AssertionError(f"loop_cut cuts=2 counts mismatch: {counts}")
+    if bpy.context.object.mode != "OBJECT":
+        raise AssertionError("loop_cut left wrong mode")
+    response = assert_ok(
+        call("loop_cut", {"name": "Cube", "edge_index": 0, "cuts": 1, "slide": 0.0}),
+        "loop cut cuts 1",
+    )
+    counts = mesh_counts(cube)
+    if counts["vertices"] != 20 or response.get("vertices") != counts["vertices"]:
+        raise AssertionError(f"loop_cut cuts=1 response/count mismatch: {counts} {response}")
+    fresh_scene()
+    cube = create_cube("Cube")
+    before = mesh_snapshot(cube)
+    bad_slide = call(
+        "loop_cut",
+        {"name": "Cube", "edge_index": 0, "cuts": 1, "slide": 2.0},
+    )
+    assert_error(bad_slide, "InvalidParams", "loop_cut slide out of range")
+    bad_cuts = call(
+        "loop_cut",
+        {"name": "Cube", "edge_index": 0, "cuts": 0, "slide": 0.0},
+    )
+    assert_error(bad_cuts, "InvalidParams", "loop_cut zero cuts")
+    if mesh_snapshot(cube) != before or bpy.context.object.mode != "OBJECT":
+        raise AssertionError("invalid loop_cut changed mesh or mode")
+    fresh_scene()
+    cube = create_cube("Cube")
+    cube.location = (2.0, 1.0, 0.0)
+    cube.rotation_euler = (0.0, 0.0, 0.5)
+    cube.scale = (2.0, 2.0, 2.0)
+    bpy.context.view_layer.update()
+    snapshot = mesh_snapshot(cube)
+    assert_ok(call("loop_cut", {"name": "Cube", "edge_index": 0}), "loop_cut moved")
+    if mesh_counts(cube) != {"vertices": 12, "edges": 20, "faces": 10}:
+        raise AssertionError("loop_cut defaults changed geometry counts")
+    if mesh_snapshot(cube)[3] != snapshot[3] or mesh_snapshot(cube)[4] != snapshot[4]:
+        raise AssertionError("loop_cut changed object transform")
+    assert_mesh_common_errors("loop_cut", {"edge_index": 0, "cuts": 1, "slide": 0.0})
+    assert_other_edit_unchanged("loop_cut", {"edge_index": 0}, lambda obj: None)
+    assert_target_already_edit("loop_cut", {"edge_index": 0}, lambda obj: None)
+
+
+def select_all_edges(obj: Any) -> None:
+    """Select all edges of an object for bevel/subdivide tests."""
+    assert_ok(
+        call(
+            "select_mesh_elements",
+            {"name": obj.name, "element_type": "edge", "mode": "all"},
+        ),
+        f"select all edges {obj.name}",
+    )
+
+
+def select_all_faces(obj: Any) -> None:
+    """Select all faces of an object for subdivide/recalculate tests."""
+    assert_ok(
+        call(
+            "select_mesh_elements",
+            {"name": obj.name, "element_type": "face", "mode": "all"},
+        ),
+        f"select all faces {obj.name}",
+    )
+
+
+def select_all_verts(obj: Any) -> None:
+    """Select all vertices of an object for merge tests."""
+    assert_ok(
+        call(
+            "select_mesh_elements",
+            {"name": obj.name, "element_type": "vertex", "mode": "all"},
+        ),
+        f"select all vertices {obj.name}",
+    )
+
+
+def case_mesh_bevel() -> None:
+    """bevel applies local width/segments/affect and validates selections."""
+    fresh_scene()
+    cube = create_cube("Cube")
+    select_all_edges(cube)
+    before = mesh_counts(cube)
+    response = assert_ok(call("bevel", {"name": "Cube", "width": 0.2}), "bevel default")
+    after = mesh_counts(cube)
+    if after["vertices"] <= before["vertices"] or after["faces"] <= before["faces"]:
+        raise AssertionError("bevel default did not add geometry")
+    if response.get("vertices") != after["vertices"] or response.get("mode") != "OBJECT":
+        raise AssertionError(f"bevel response mismatch: {response}")
+    width_one = {tuple(round(c, 3) for c in vertex.co) for vertex in cube.data.vertices}
+    fresh_scene()
+    cube_two = create_cube("Cube")
+    select_all_edges(cube_two)
+    assert_ok(call("bevel", {"name": "Cube", "width": 0.1, "segments": 2}), "bevel segments")
+    width_two = {tuple(round(c, 3) for c in vertex.co) for vertex in cube_two.data.vertices}
+    if width_one == width_two or mesh_counts(cube_two)["faces"] <= after["faces"]:
+        raise AssertionError("bevel width/segments did not change observable geometry")
+    fresh_scene()
+    cube = create_cube("Cube")
+    assert_ok(
+        call(
+            "select_mesh_elements",
+            {"name": "Cube", "element_type": "vertex", "mode": "indices", "indices": [0]},
+        ),
+        "select vertex for bevel",
+    )
+    before_vertex = mesh_counts(cube)
+    assert_ok(
+        call("bevel", {"name": "Cube", "width": 0.15, "affect": "vertices"}),
+        "bevel vertices",
+    )
+    if mesh_counts(cube)["vertices"] <= before_vertex["vertices"]:
+        raise AssertionError("bevel affect vertices did not add geometry")
+    fresh_scene()
+    cube = create_cube("Cube")
+    assert_ok(
+        call("select_mesh_elements", {"name": "Cube", "element_type": "face", "mode": "none"}),
+        "deselect for bevel",
+    )
+    before = mesh_snapshot(cube)
+    empty = call("bevel", {"name": "Cube", "width": 0.1})
+    error = assert_error(empty, "EmptySelection", "bevel empty selection")
+    if "select" not in str(error.get("message", "")).lower():
+        raise AssertionError(f"bevel empty selection message unclear: {error}")
+    if mesh_snapshot(cube) != before:
+        raise AssertionError("bevel empty selection changed mesh")
+    bad_width = call("bevel", {"name": "Cube", "width": 0.0})
+    assert_error(bad_width, "InvalidParams", "bevel zero width")
+    bad_affect = call("bevel", {"name": "Cube", "width": 0.1, "affect": "faces"})
+    assert_error(bad_affect, "InvalidParams", "bevel bad affect")
+    assert_mesh_common_errors("bevel", {"width": 0.1})
+    assert_other_edit_unchanged("bevel", {"width": 0.1}, select_all_edges)
+    assert_target_already_edit("bevel", {"width": 0.1}, select_all_edges)
+
+
+def case_mesh_subdivide() -> None:
+    """subdivide honors cuts and validates selection and modes."""
+    fresh_scene()
+    cube = create_cube("Cube")
+    select_all_faces(cube)
+    response = assert_ok(call("subdivide", {"name": "Cube"}), "subdivide default")
+    counts_one = mesh_counts(cube)
+    if counts_one["vertices"] <= 8 or counts_one["faces"] <= 6:
+        raise AssertionError("subdivide default did not add geometry")
+    if response.get("vertices") != counts_one["vertices"] or response.get("mode") != "OBJECT":
+        raise AssertionError(f"subdivide response mismatch: {response}")
+    fresh_scene()
+    cube_two = create_cube("Cube")
+    select_all_faces(cube_two)
+    assert_ok(call("subdivide", {"name": "Cube", "cuts": 2}), "subdivide cuts 2")
+    counts_two = mesh_counts(cube_two)
+    if counts_two["faces"] <= counts_one["faces"]:
+        raise AssertionError("subdivide cuts=2 did not add more faces than default")
+    fresh_scene()
+    cube = create_cube("Cube")
+    assert_ok(
+        call("select_mesh_elements", {"name": "Cube", "element_type": "face", "mode": "none"}),
+        "deselect for subdivide",
+    )
+    before = mesh_snapshot(cube)
+    empty = call("subdivide", {"name": "Cube"})
+    assert_error(empty, "EmptySelection", "subdivide empty selection")
+    if mesh_snapshot(cube) != before:
+        raise AssertionError("subdivide empty selection changed mesh")
+    bad_cuts = call("subdivide", {"name": "Cube", "cuts": 0})
+    assert_error(bad_cuts, "InvalidParams", "subdivide zero cuts")
+    assert_mesh_common_errors("subdivide", {})
+    assert_other_edit_unchanged("subdivide", {}, select_all_faces)
+    assert_target_already_edit("subdivide", {}, select_all_faces)
+
+
+def case_mesh_merge_vertices() -> None:
+    """merge_vertices implements by_distance/center and validates parameters."""
+    fresh_scene()
+    obj = create_mesh_object(
+        "MergeObj",
+        [(0.0, 0.0, 0.0), (0.05, 0.0, 0.0), (1.0, 0.0, 0.0)],
+        [(0, 1), (1, 2)],
+        [],
+    )
+    select_all_verts(obj)
+    response = assert_ok(
+        call("merge_vertices", {"name": "MergeObj", "method": "by_distance", "distance": 0.1}),
+        "merge by distance",
+    )
+    if len(obj.data.vertices) != 2 or response.get("vertices") != 2:
+        raise AssertionError(f"merge by_distance did not reduce vertices: {response}")
+    fresh_scene()
+    obj = create_mesh_object(
+        "CenterObj",
+        [(0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 2.0, 0.0), (2.0, 2.0, 0.0)],
+        [(0, 1), (0, 2), (1, 3), (2, 3)],
+        [(0, 1, 3, 2)],
+    )
+    assert_ok(
+        call(
+            "select_mesh_elements",
+            {"name": "CenterObj", "element_type": "vertex", "mode": "indices", "indices": [0, 1]},
+        ),
+        "select vertices for center merge",
+    )
+    assert_ok(
+        call("merge_vertices", {"name": "CenterObj", "method": "CENTER"}),
+        "merge center",
+    )
+    if len(obj.data.vertices) != 3:
+        raise AssertionError("merge center did not reduce vertex count")
+    if not any(near(vertex.co, (1.0, 0.0, 0.0), 1e-3) for vertex in obj.data.vertices):
+        raise AssertionError("merge center did not place merged vertex at average")
+    fresh_scene()
+    cube = create_cube("Cube")
+    before = mesh_snapshot(cube)
+    missing_distance = call(
+        "merge_vertices", {"name": "Cube", "method": "by_distance"}
+    )
+    assert_error(missing_distance, "InvalidParams", "merge missing distance")
+    bad_method = call("merge_vertices", {"name": "Cube", "method": "NOPE"})
+    assert_error(bad_method, "InvalidParams", "merge bad method")
+    center_with_distance = call(
+        "merge_vertices", {"name": "Cube", "method": "center", "distance": 0.1}
+    )
+    assert_error(center_with_distance, "InvalidParams", "merge center distance")
+    if mesh_snapshot(cube) != before:
+        raise AssertionError("invalid merge parameters changed mesh")
+    assert_ok(
+        call("select_mesh_elements", {"name": "Cube", "element_type": "vertex", "mode": "none"}),
+        "deselect for merge",
+    )
+    empty = call("merge_vertices", {"name": "Cube", "method": "by_distance", "distance": 0.1})
+    assert_error(empty, "EmptySelection", "merge empty selection")
+    assert_mesh_common_errors("merge_vertices", {"method": "by_distance", "distance": 0.1})
+    assert_other_edit_unchanged(
+        "merge_vertices",
+        {"method": "by_distance", "distance": 0.1},
+        select_all_verts,
+    )
+    assert_target_already_edit(
+        "merge_vertices",
+        {"method": "by_distance", "distance": 0.1},
+        select_all_verts,
+    )
+
+
+def case_mesh_set_vertex_position() -> None:
+    """set_vertex_position moves a local vertex by index and validates input."""
+    cube = create_cube("Cube")
+    other_before = tuple(cube.data.vertices[1].co)
+    response = assert_ok(
+        call(
+            "set_vertex_position",
+            {"name": "Cube", "index": 0, "position": [1.5, -2.0, 3.0]},
+        ),
+        "set vertex 0",
+    )
+    if not near(cube.data.vertices[0].co, (1.5, -2.0, 3.0), 1e-4):
+        raise AssertionError(f"vertex 0 not moved: {tuple(cube.data.vertices[0].co)}")
+    if not near(cube.data.vertices[1].co, other_before, 1e-4):
+        raise AssertionError("set_vertex_position changed another vertex")
+    if response.get("vertices") != 8 or response.get("mode") != "OBJECT":
+        raise AssertionError(f"set_vertex_position response mismatch: {response}")
+    fresh_scene()
+    cube = create_cube("Cube")
+    cube.location = (2.0, 3.0, 4.0)
+    cube.rotation_euler = (0.0, 0.0, 1.2)
+    cube.scale = (2.0, 1.5, 0.5)
+    bpy.context.view_layer.update()
+    snapshot = mesh_snapshot(cube)
+    assert_ok(
+        call(
+            "set_vertex_position",
+            {"name": "Cube", "index": 1, "position": [0.25, -0.5, 0.75]},
+        ),
+        "set vertex moved object",
+    )
+    if not near(cube.data.vertices[1].co, (0.25, -0.5, 0.75), 1e-4):
+        raise AssertionError("set_vertex_position did not use local coordinates")
+    if mesh_snapshot(cube)[3] != snapshot[3] or mesh_snapshot(cube)[4] != snapshot[4]:
+        raise AssertionError("set_vertex_position changed object transform")
+    fresh_scene()
+    cube = create_cube("Cube")
+    before = mesh_snapshot(cube)
+    invalid_index = call(
+        "set_vertex_position",
+        {"name": "Cube", "index": 999, "position": [0.0, 0.0, 0.0]},
+    )
+    assert_error(invalid_index, "InvalidParams", "vertex index out of range")
+    negative_index = call(
+        "set_vertex_position",
+        {"name": "Cube", "index": -1, "position": [0.0, 0.0, 0.0]},
+    )
+    assert_error(negative_index, "InvalidParams", "negative vertex index")
+    bad_position = call(
+        "set_vertex_position",
+        {"name": "Cube", "index": 0, "position": [1.0, 2.0]},
+    )
+    assert_error(bad_position, "InvalidParams", "bad vertex position length")
+    if mesh_snapshot(cube) != before:
+        raise AssertionError("invalid set_vertex_position changed mesh")
+    assert_mesh_common_errors(
+        "set_vertex_position",
+        {"index": 0, "position": [0.0, 0.0, 0.0]},
+    )
+    assert_other_edit_unchanged(
+        "set_vertex_position",
+        {"index": 0, "position": [0.0, 0.0, 0.0]},
+        lambda obj: None,
+    )
+    assert_target_already_edit(
+        "set_vertex_position",
+        {"index": 0, "position": [0.0, 0.0, 0.0]},
+        lambda obj: None,
+    )
+
+
+def case_mesh_knife_cut() -> None:
+    """knife_cut is limited, documents alternatives, and validates targets."""
+    cube = create_cube("Cube")
+    before = mesh_snapshot(cube)
+    response = call("knife_cut", {"name": "Cube", "points": [[0, 0, 0], [1, 0, 0]]})
+    error = assert_error(response, "UnsupportedOperation", "knife_cut limited")
+    message = str(error.get("message", "")).lower()
+    if not any(term in message for term in ("not supported", "limited")) or not any(
+        term in message
+        for term in ("loop_cut", "subdivide", "inset_faces", "bisect_plane", "execute_python")
+    ):
+        raise AssertionError(f"knife_cut message lacks alternative: {error}")
+    if mesh_snapshot(cube) != before or bpy.context.object.mode != "OBJECT":
+        raise AssertionError("knife_cut limited error changed mesh or mode")
+    assert_mesh_common_errors(
+        "knife_cut",
+        {"points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]},
+    )
+
+
+def case_mesh_inset_faces() -> None:
+    """inset_faces implements local thickness/depth and selection validation."""
+    fresh_scene()
+    cube = create_cube("Cube")
+    select_face_with_normal("Cube", 2, 1)
+    before = mesh_counts(cube)
+    response = assert_ok(
+        call("inset_faces", {"name": "Cube", "thickness": 0.25}),
+        "inset default depth",
+    )
+    after = mesh_counts(cube)
+    if after["vertices"] <= before["vertices"] or after["faces"] <= before["faces"]:
+        raise AssertionError("inset_faces did not add geometry")
+    if response.get("vertices") != after["vertices"] or response.get("mode") != "OBJECT":
+        raise AssertionError(f"inset_faces response mismatch: {response}")
+    top_z_default = max(vertex.co.z for vertex in cube.data.vertices)
+    coords_default = {tuple(round(c, 3) for c in vertex.co) for vertex in cube.data.vertices}
+    fresh_scene()
+    cube = create_cube("Cube")
+    select_face_with_normal("Cube", 2, 1)
+    assert_ok(
+        call("inset_faces", {"name": "Cube", "thickness": 0.25, "depth": 0.3}),
+        "inset with depth",
+    )
+    top_z_depth = max(vertex.co.z for vertex in cube.data.vertices)
+    coords_depth = {tuple(round(c, 3) for c in vertex.co) for vertex in cube.data.vertices}
+    if abs(top_z_depth - top_z_default) < 0.1 or coords_depth == coords_default:
+        raise AssertionError("inset depth did not change observable geometry")
+    fresh_scene()
+    cube = create_cube("Cube")
+    select_face_with_normal("Cube", 2, 1)
+    assert_ok(
+        call("inset_faces", {"name": "Cube", "thickness": 0.1}),
+        "inset thin",
+    )
+    coords_thin = {tuple(round(c, 3) for c in vertex.co) for vertex in cube.data.vertices}
+    if coords_thin == coords_default:
+        raise AssertionError("inset thickness did not change observable geometry")
+    fresh_scene()
+    cube = create_cube("Cube")
+    assert_ok(
+        call("select_mesh_elements", {"name": "Cube", "element_type": "face", "mode": "none"}),
+        "deselect for inset",
+    )
+    before = mesh_snapshot(cube)
+    empty = call("inset_faces", {"name": "Cube", "thickness": 0.2})
+    error = assert_error(empty, "EmptySelection", "inset empty selection")
+    if "face" not in str(error.get("message", "")).lower():
+        raise AssertionError(f"inset empty selection message unclear: {error}")
+    if mesh_snapshot(cube) != before:
+        raise AssertionError("inset empty selection changed mesh")
+    bad_thickness = call("inset_faces", {"name": "Cube", "thickness": 0.0})
+    assert_error(bad_thickness, "InvalidParams", "inset zero thickness")
+    assert_mesh_common_errors("inset_faces", {"thickness": 0.1})
+    assert_other_edit_unchanged(
+        "inset_faces",
+        {"thickness": 0.1},
+        lambda obj: select_face_with_normal(obj.name, 2, 1),
+    )
+    assert_target_already_edit(
+        "inset_faces",
+        {"thickness": 0.1},
+        lambda obj: select_face_with_normal(obj.name, 2, 1),
+    )
+
+
+def case_mesh_bridge_edge_loops() -> None:
+    """bridge_edge_loops validates loops and creates faces in local mesh space."""
+    bridge = create_bridge_mesh("Bridge")
+    response = assert_ok(
+        call(
+            "bridge_edge_loops",
+            {"name": "Bridge", "loop_a": [0, 1, 2, 3], "loop_b": [4, 5, 6, 7]},
+        ),
+        "bridge loops",
+    )
+    if (
+        len(bridge.data.polygons) != 4
+        or response.get("faces") != 4
+        or response.get("mode") != "OBJECT"
+    ):
+        raise AssertionError(f"bridge_edge_loops result mismatch: {response}")
+    fresh_scene()
+    bridge = create_bridge_mesh("Bridge")
+    before = mesh_snapshot(bridge)
+    empty_loop = call(
+        "bridge_edge_loops",
+        {"name": "Bridge", "loop_a": [], "loop_b": [4, 5, 6, 7]},
+    )
+    assert_error(empty_loop, "InvalidParams", "bridge empty loop")
+    duplicate = call(
+        "bridge_edge_loops",
+        {"name": "Bridge", "loop_a": [0, 1, 2, 3], "loop_b": [3, 4, 5, 6]},
+    )
+    assert_error(duplicate, "InvalidParams", "bridge duplicate edge")
+    single_edges = call(
+        "bridge_edge_loops",
+        {"name": "Bridge", "loop_a": [0], "loop_b": [4]},
+    )
+    assert_error(single_edges, "InvalidParams", "bridge single-edge loops")
+    if mesh_snapshot(bridge) != before or bpy.context.object.mode != "OBJECT":
+        raise AssertionError("invalid bridge_edge_loops changed mesh or mode")
+    fresh_scene()
+    bridge = create_bridge_mesh("Bridge")
+    bridge.location = (2.0, 1.0, 0.0)
+    bridge.rotation_euler = (0.0, 0.0, 0.7)
+    bridge.scale = (2.0, 2.0, 2.0)
+    bpy.context.view_layer.update()
+    snapshot = mesh_snapshot(bridge)
+    assert_ok(
+        call(
+            "bridge_edge_loops",
+            {"name": "Bridge", "loop_a": [0, 1, 2, 3], "loop_b": [4, 5, 6, 7]},
+        ),
+        "bridge moved object",
+    )
+    if mesh_snapshot(bridge)[3] != snapshot[3] or mesh_snapshot(bridge)[4] != snapshot[4]:
+        raise AssertionError("bridge_edge_loops changed object transform")
+    fresh_scene()
+    bridge = create_bridge_mesh("Bridge")
+    edited = create_cube("Edited")
+    assert_ok(call("enter_edit_mode", {"name": "Edited"}), "enter Edited for bridge")
+    edited_before = mesh_snapshot(edited)
+    response = assert_ok(
+        call(
+            "bridge_edge_loops",
+            {"name": "Bridge", "loop_a": [0, 1, 2, 3], "loop_b": [4, 5, 6, 7]},
+        ),
+        "bridge while other edited",
+    )
+    if bpy.context.object.mode != "OBJECT" or response.get("mode") != "OBJECT":
+        raise AssertionError("bridge while other edited left wrong mode")
+    if mesh_snapshot(bpy.data.objects["Edited"]) != edited_before:
+        raise AssertionError("bridge changed object in EDIT mode")
+    fresh_scene()
+    bridge = create_bridge_mesh("Bridge")
+    assert_ok(call("enter_edit_mode", {"name": "Bridge"}), "enter Bridge edit")
+    response = assert_ok(
+        call(
+            "bridge_edge_loops",
+            {"name": "Bridge", "loop_a": [0, 1, 2, 3], "loop_b": [4, 5, 6, 7]},
+        ),
+        "bridge in already edit",
+    )
+    if bpy.context.object.mode != "EDIT" or response.get("mode") != "EDIT":
+        raise AssertionError("bridge did not preserve pre-existing EDIT")
+    assert_ok(call("exit_edit_mode", {}), "exit bridge edit")
+    assert_mesh_common_errors(
+        "bridge_edge_loops",
+        {"loop_a": [0, 1], "loop_b": [2, 3]},
+    )
+
+
+def case_mesh_flip_normals() -> None:
+    """flip_normals reverses only selected face normals and validates selection."""
+    cube = create_cube("Cube")
+    index = next(polygon.index for polygon in cube.data.polygons if polygon.normal.x > 0.5)
+    other_index = next(polygon.index for polygon in cube.data.polygons if polygon.normal.x < -0.5)
+    assert_ok(
+        call(
+            "select_mesh_elements",
+            {"name": "Cube", "element_type": "face", "mode": "indices", "indices": [index]},
+        ),
+        "select +X face",
+    )
+    before_normal = Vector(cube.data.polygons[index].normal)
+    other_before = Vector(cube.data.polygons[other_index].normal)
+    response = assert_ok(call("flip_normals", {"name": "Cube"}), "flip normals")
+    after_normal = Vector(cube.data.polygons[index].normal)
+    if after_normal.dot(before_normal) > -0.99:
+        raise AssertionError(f"flipped normal mismatch: {before_normal} -> {after_normal}")
+    if Vector(cube.data.polygons[other_index].normal).dot(other_before) < 0.99:
+        raise AssertionError("flip_normals changed an unselected face")
+    if response.get("mode") != "OBJECT" or response.get("faces") != 6:
+        raise AssertionError(f"flip_normals response mismatch: {response}")
+    fresh_scene()
+    cube = create_cube("Cube")
+    assert_ok(
+        call("select_mesh_elements", {"name": "Cube", "element_type": "face", "mode": "none"}),
+        "deselect for flip",
+    )
+    before = mesh_snapshot(cube)
+    empty = call("flip_normals", {"name": "Cube"})
+    error = assert_error(empty, "EmptySelection", "flip empty selection")
+    if "face" not in str(error.get("message", "")).lower():
+        raise AssertionError(f"flip empty selection message unclear: {error}")
+    if mesh_snapshot(cube) != before:
+        raise AssertionError("flip empty selection changed mesh")
+    assert_mesh_common_errors("flip_normals", {})
+    assert_other_edit_unchanged(
+        "flip_normals",
+        {},
+        lambda obj: select_face_with_normal(obj.name, 0, 1),
+    )
+    assert_target_already_edit(
+        "flip_normals",
+        {},
+        lambda obj: select_face_with_normal(obj.name, 0, 1),
+    )
+
+
+def case_mesh_recalculate_normals() -> None:
+    """recalculate_normals applies outside true/false and validates selection."""
+    cube = create_cube("Cube")
+    bm = bmesh.new()
+    bm.from_mesh(cube.data)
+    bm.faces.ensure_lookup_table()
+    bmesh.ops.reverse_faces(bm, faces=[bm.faces[0]])
+    bm.to_mesh(cube.data)
+    bm.free()
+    cube.data.update()
+    select_all_faces(cube)
+    response = assert_ok(
+        call("recalculate_normals", {"name": "Cube"}),
+        "recalculate default outside",
+    )
+    if any(polygon.normal.dot(polygon.center) <= 0 for polygon in cube.data.polygons):
+        raise AssertionError("recalculate default did not make normals point outward")
+    if response.get("mode") != "OBJECT" or response.get("faces") != 6:
+        raise AssertionError(f"recalculate response mismatch: {response}")
+    select_all_faces(cube)
+    assert_ok(
+        call("recalculate_normals", {"name": "Cube", "outside": False}),
+        "recalculate inside",
+    )
+    if any(polygon.normal.dot(polygon.center) >= 0 for polygon in cube.data.polygons):
+        raise AssertionError("outside=False did not make normals point inward")
+    fresh_scene()
+    cube = create_cube("Cube")
+    assert_ok(
+        call("select_mesh_elements", {"name": "Cube", "element_type": "face", "mode": "none"}),
+        "deselect for recalc",
+    )
+    before = mesh_snapshot(cube)
+    empty = call("recalculate_normals", {"name": "Cube"})
+    error = assert_error(empty, "EmptySelection", "recalculate empty selection")
+    if "face" not in str(error.get("message", "")).lower():
+        raise AssertionError(f"recalculate empty selection message unclear: {error}")
+    if mesh_snapshot(cube) != before:
+        raise AssertionError("recalculate empty selection changed mesh")
+    assert_mesh_common_errors("recalculate_normals", {"outside": True})
+    assert_other_edit_unchanged(
+        "recalculate_normals",
+        {"outside": True},
+        select_all_faces,
+    )
+    assert_target_already_edit(
+        "recalculate_normals",
+        {"outside": True},
+        select_all_faces,
+    )
+
+
 CASES: list[tuple[str, Callable[[], None]]] = [
     ("A_mode_restore_and_keep_edit", case_mode_restore_and_keep_edit),
     ("A_mode_other_object_editing", case_mode_other_object_editing),
@@ -2808,6 +4079,22 @@ CASES: list[tuple[str, Callable[[], None]]] = [
     ("O_set_object_visibility", case_object_set_object_visibility),
     ("O_parent_object", case_object_parent_object),
     ("O_apply_transform", case_object_apply_transform),
+    ("O_rotate_all_modes", case_object_rotate_all_modes),
+    ("O_hidden_and_separation_errors", case_object_hidden_and_separation_errors),
+    ("M_enter_edit_mode", case_mesh_enter_edit_mode),
+    ("M_exit_edit_mode", case_mesh_exit_edit_mode),
+    ("M_select_mesh_elements", case_mesh_select_mesh_elements),
+    ("M_extrude", case_mesh_extrude),
+    ("M_loop_cut", case_mesh_loop_cut),
+    ("M_bevel", case_mesh_bevel),
+    ("M_subdivide", case_mesh_subdivide),
+    ("M_merge_vertices", case_mesh_merge_vertices),
+    ("M_set_vertex_position", case_mesh_set_vertex_position),
+    ("M_knife_cut", case_mesh_knife_cut),
+    ("M_inset_faces", case_mesh_inset_faces),
+    ("M_bridge_edge_loops", case_mesh_bridge_edge_loops),
+    ("M_flip_normals", case_mesh_flip_normals),
+    ("M_recalculate_normals", case_mesh_recalculate_normals),
 ]
 
 

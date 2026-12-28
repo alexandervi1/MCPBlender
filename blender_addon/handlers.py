@@ -160,6 +160,61 @@ def _object(name: str) -> bpy.types.Object:
     return obj
 
 
+def _hidden_state(obj: Any) -> list[str]:
+    """Return active viewport-hide flags for an object."""
+    states: list[str] = []
+    if getattr(obj, "hide_viewport", False):
+        states.append("hide_viewport=True")
+    try:
+        if obj.hide_get():
+            states.append("hide_set(True)")
+    except Exception:  # noqa: BLE001 - hide_get is unavailable without a view layer
+        pass
+    return states
+
+
+def _raise_if_hidden(obj: Any, operation: str) -> None:
+    """Reject hidden objects with instructions for showing them without changing state."""
+    states = _hidden_state(obj)
+    if not states:
+        return
+    advice: list[str] = []
+    if "hide_viewport=True" in states:
+        advice.append("set_object_visibility(viewport=True) or set obj.hide_viewport=False")
+    if "hide_set(True)" in states:
+        advice.append("obj.hide_set(False), Alt+H, or bpy.ops.object.hide_view_clear()")
+    raise CommandError(
+        "ObjectHidden",
+        f"Object '{obj.name}' is hidden ({' and '.join(states)}); cannot {operation}. "
+        f"Show it first with {'; '.join(advice)}. Visibility was not changed.",
+        409,
+    )
+
+
+def _mesh_loose_component_count(mesh: Any) -> int:
+    """Count connected vertex components in a mesh without changing it."""
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.verts.ensure_lookup_table()
+        remaining = set(bm.verts)
+        count = 0
+        while remaining:
+            count += 1
+            seed = remaining.pop()
+            stack = [seed]
+            while stack:
+                vertex = stack.pop()
+                for edge in vertex.link_edges:
+                    other = edge.other_vert(vertex)
+                    if other in remaining:
+                        remaining.remove(other)
+                        stack.append(other)
+        return count
+    finally:
+        bm.free()
+
+
 def _material(name: str) -> bpy.types.Material:
     material = bpy.data.materials.get(name)
     if material is None:
@@ -231,7 +286,14 @@ def _object_summary(obj: bpy.types.Object) -> dict[str, Any]:
         matches = True
 
     if obj.rotation_mode == "QUATERNION":
-        rotation = list(obj.rotation_quaternion.to_euler())
+        rotation = list(obj.rotation_quaternion.to_euler("XYZ"))
+    elif obj.rotation_mode == "AXIS_ANGLE":
+        angle, axis_x, axis_y, axis_z = obj.rotation_axis_angle
+        axis = Vector((axis_x, axis_y, axis_z))
+        if axis.length > 1e-12:
+            rotation = list(mathutils.Quaternion(axis, angle).to_euler("XYZ"))
+        else:
+            rotation = [0.0, 0.0, 0.0]
     else:
         rotation = list(obj.rotation_euler)
     return {
@@ -756,10 +818,8 @@ def rotate_object(params: dict[str, Any]) -> dict[str, Any]:
             )
         quaternion.normalize()
         if relative:
-            if obj.rotation_mode == "QUATERNION":
-                current = obj.rotation_quaternion.copy()
-            else:
-                current = obj.rotation_euler.to_quaternion()
+            bpy.context.view_layer.update()
+            current = obj.matrix_basis.to_quaternion().normalized()
             quaternion = current @ quaternion
             quaternion.normalize()
         obj.rotation_mode = "QUATERNION"
@@ -771,15 +831,15 @@ def rotate_object(params: dict[str, Any]) -> dict[str, Any]:
                 f"mode='euler' requires 3 radians (X, Y, Z); got {len(values)}.",
                 400,
             )
-        if obj.rotation_mode == "QUATERNION":
-            converted = obj.rotation_quaternion.to_euler()
-            obj.rotation_mode = "XYZ"
-            obj.rotation_euler = converted
         if relative:
-            obj.rotation_euler.rotate_axis("X", values[0])
-            obj.rotation_euler.rotate_axis("Y", values[1])
-            obj.rotation_euler.rotate_axis("Z", values[2])
+            bpy.context.view_layer.update()
+            current = obj.matrix_basis.to_quaternion().normalized()
+            delta = mathutils.Euler(values, "XYZ").to_quaternion()
+            result_quaternion = (current @ delta).normalized()
+            obj.rotation_mode = "XYZ"
+            obj.rotation_euler = result_quaternion.to_euler("XYZ")
         else:
+            obj.rotation_mode = "XYZ"
             obj.rotation_euler = values
     else:
         raise CommandError(
@@ -864,6 +924,7 @@ def join_objects(params: dict[str, Any]) -> dict[str, Any]:
                 "Convert or choose mesh targets.",
                 400,
             )
+        _raise_if_hidden(obj, "join_objects")
     previous_selection = list(bpy.context.selected_objects)
     previous_active = bpy.context.view_layer.objects.active
     try:
@@ -917,6 +978,31 @@ def separate_object(params: dict[str, Any]) -> dict[str, Any]:
             f"separate_object requires a mesh object; '{obj.name}' is {obj.type}.",
             400,
         )
+    _raise_if_hidden(obj, "separate_object")
+    if len(obj.data.vertices) == 0:
+        raise CommandError(
+            "EmptyMesh",
+            f"Mesh object '{obj.name}' has no geometry to separate; create mesh data first.",
+            400,
+        )
+    separated_type = method_map[method]
+    if separated_type == "LOOSE" and _mesh_loose_component_count(obj.data) <= 1:
+        raise CommandError(
+            "NothingToSeparate",
+            f"Nothing to separate in '{obj.name}' with method 'loose_parts': "
+            "the mesh has no loose parts. Use method 'material' or 'selection', "
+            "or edit the geometry first.",
+            400,
+        )
+    if separated_type == "MATERIAL":
+        used_materials = {polygon.material_index for polygon in obj.data.polygons}
+        if len(used_materials) <= 1:
+            raise CommandError(
+                "NothingToSeparate",
+                f"Nothing to separate in '{obj.name}' with method 'material': "
+                "faces use only one material index. Assign at least two materials to faces first.",
+                400,
+            )
     previous_selection = list(bpy.context.selected_objects)
     previous_active = bpy.context.view_layer.objects.active
     try:
@@ -924,8 +1010,28 @@ def separate_object(params: dict[str, Any]) -> dict[str, Any]:
         bpy.context.view_layer.objects.active = obj
         obj.select_set(True)
         bpy.ops.object.mode_set(mode="EDIT")
+        if method_map[method] == "SELECTED":
+            bm = bmesh.from_edit_mesh(obj.data)
+            if not (
+                any(vertex.select for vertex in bm.verts)
+                or any(edge.select for edge in bm.edges)
+                or any(face.select for face in bm.faces)
+            ):
+                raise CommandError(
+                    "NothingToSeparate",
+                    f"Nothing selected in '{obj.name}' for method 'selection'; "
+                    "select vertices, edges, or faces with select_mesh_elements first.",
+                    400,
+                )
         separate_result = bpy.ops.mesh.separate(type=method_map[method])
         if "FINISHED" not in separate_result:
+            if "CANCELLED" in separate_result:
+                raise CommandError(
+                    "NothingToSeparate",
+                    f"Nothing to separate in '{obj.name}' with method '{method}'; "
+                    "check the selected geometry or choose another separation method.",
+                    400,
+                )
             raise CommandError(
                 "SeparateFailed",
                 f"Blender did not separate '{obj.name}' (result: {sorted(separate_result)}).",
@@ -1021,6 +1127,24 @@ def apply_transform(params: dict[str, Any]) -> dict[str, Any]:
     for flag_name, flag_value in flags.items():
         if not isinstance(flag_value, bool):
             raise CommandError("InvalidParams", f"{flag_name} must be a boolean.", 400)
+    _raise_if_hidden(obj, "apply_transform")
+    if obj.type == "MESH" and obj.data is not None:
+        sharing = [
+            other.name
+            for other in bpy.data.objects
+            if other is not obj and other.data == obj.data
+        ]
+        if sharing:
+            names_text = ", ".join(sharing[:5])
+            if len(sharing) > 5:
+                names_text += f", ... ({len(sharing)} total)"
+            raise CommandError(
+                "SharedMesh",
+                f"Cannot apply transform to '{obj.name}': mesh '{obj.data.name}' is shared with "
+                f"{names_text}. Duplicate the object first with duplicate_object (or make the mesh "
+                "single-user) and apply the transform to the independent copy.",
+                409,
+            )
     previous_selection = list(bpy.context.selected_objects)
     previous_active = bpy.context.view_layer.objects.active
     try:
@@ -1057,32 +1181,329 @@ def apply_transform(params: dict[str, Any]) -> dict[str, Any]:
     return _object_summary(obj)
 
 
+def _parse_vector3(value: Any, label: str) -> tuple[float, float, float]:
+    """Parse a 3-number XYZ vector with a clear parameter error."""
+    if not isinstance(value, list | tuple) or len(value) != 3:
+        raise CommandError(
+            "InvalidParams",
+            f"{label} must be 3 numeric XYZ values in local object space (X/Y/Z, Z up).",
+            400,
+        )
+    try:
+        numbers = [float(item) for item in value]
+    except (TypeError, ValueError) as exc:
+        raise CommandError(
+            "InvalidParams",
+            f"{label} must contain numeric XYZ values (meters, local object space).",
+            400,
+        ) from exc
+    if any(not math.isfinite(number) for number in numbers):
+        raise CommandError("InvalidParams", f"{label} values must be finite numbers.", 400)
+    return numbers[0], numbers[1], numbers[2]
+
+
+def _require_number(
+    value: Any,
+    label: str,
+    *,
+    positive: bool = False,
+    nonnegative: bool = False,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float:
+    """Validate a finite numeric parameter and optional bounds."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise CommandError("InvalidParams", f"{label} must be a number.", 400)
+    number = float(value)
+    if not math.isfinite(number):
+        raise CommandError("InvalidParams", f"{label} must be a finite number.", 400)
+    if positive and number <= 0:
+        raise CommandError("InvalidParams", f"{label} must be greater than 0.", 400)
+    if nonnegative and number < 0:
+        raise CommandError("InvalidParams", f"{label} must be non-negative.", 400)
+    if minimum is not None and number < minimum:
+        raise CommandError("InvalidParams", f"{label} must be at least {minimum:g}.", 400)
+    if maximum is not None and number > maximum:
+        raise CommandError("InvalidParams", f"{label} must be at most {maximum:g}.", 400)
+    return number
+
+
+def _require_integer(value: Any, label: str, *, minimum: int | None = None) -> int:
+    """Validate an integer parameter and optional lower bound."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise CommandError("InvalidParams", f"{label} must be an integer.", 400)
+    if minimum is not None and value < minimum:
+        raise CommandError("InvalidParams", f"{label} must be at least {minimum}.", 400)
+    return value
+
+
+def _validate_mesh_target(target: Any, operation: str, *, allow_empty: bool = False) -> None:
+    """Validate a mesh target before changing mode or geometry."""
+    target_type = getattr(target, "type", "MESH")
+    if target_type != "MESH":
+        raise CommandError(
+            "InvalidObjectType",
+            f"{operation} requires a mesh object; '{target.name}' is {target_type}. "
+            "Choose or convert a mesh object.",
+            400,
+        )
+    _raise_if_hidden(target, operation)
+    data = getattr(target, "data", None)
+    if data is not None and not allow_empty and len(data.vertices) == 0:
+        raise CommandError(
+            "EmptyMesh",
+            f"Mesh object '{target.name}' has no geometry for {operation}; "
+            "add vertices and faces before using this tool.",
+            400,
+        )
+
+
+def _selected_counts(bm: Any) -> dict[str, int]:
+    """Return selected vertex, edge, and face counts in a bmesh."""
+    return {
+        "selected_vertices": sum(1 for vertex in bm.verts if vertex.select),
+        "selected_edges": sum(1 for edge in bm.edges if edge.select),
+        "selected_faces": sum(1 for face in bm.faces if face.select),
+    }
+
+
+def _require_selection(bm: Any, target: Any, operation: str, kind: str) -> None:
+    """Require a non-empty selection of the requested mesh element kind."""
+    if kind == "verts":
+        selected = any(vertex.select for vertex in bm.verts)
+        label = "vertices"
+        hint = "Select vertices with select_mesh_elements first."
+    elif kind == "edges":
+        selected = any(edge.select for edge in bm.edges)
+        label = "edges"
+        hint = "Select edges with select_mesh_elements first, or use affect='vertices'."
+    elif kind == "faces":
+        selected = any(face.select for face in bm.faces)
+        label = "faces"
+        hint = "Select faces with select_mesh_elements first."
+    else:
+        selected = (
+            any(vertex.select for vertex in bm.verts)
+            or any(edge.select for edge in bm.edges)
+            or any(face.select for face in bm.faces)
+        )
+        label = "mesh elements"
+        hint = "Select faces, edges, or vertices with select_mesh_elements first."
+    if not selected:
+        raise CommandError(
+            "EmptySelection",
+            f"No {label} are selected in '{target.name}' for {operation}; {hint}",
+            400,
+        )
+
+
+def _mesh_counts_payload(target: Any) -> dict[str, int]:
+    """Return current vertex, edge, and face counts for a mesh object."""
+    data = getattr(target, "data", None)
+    if data is None:
+        return {"vertices": 0, "edges": 0, "faces": 0}
+    return {
+        "vertices": len(data.vertices),
+        "edges": len(data.edges),
+        "faces": len(data.polygons),
+    }
+
+
 def enter_edit_mode(params: dict[str, Any]) -> dict[str, Any]:
-    """Enter edit mode."""
-    if params.get("name"):
-        bpy.context.view_layer.objects.active = _object(params["name"])
+    """Enter edit mode on a named mesh or the active mesh object."""
+    name = params.get("name")
+    target = _object(name) if name else bpy.context.object
+    if target is None:
+        raise CommandError(
+            "NoActiveObject",
+            "No active object to edit; pass 'name' or activate a mesh object first.",
+            400,
+        )
+    _validate_mesh_target(target, "enter_edit_mode")
+    active = bpy.context.object
+    if active is target and target.mode == "EDIT":
+        return {"mode": "EDIT", "object": target.name, **_mesh_counts_payload(target)}
+    if active is not None and active.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.ops.object.select_all(action="DESELECT")
+    bpy.context.view_layer.objects.active = target
+    target.select_set(True)
     bpy.ops.object.mode_set(mode="EDIT")
-    return {"mode": bpy.context.object.mode}
+    return {"mode": target.mode, "object": target.name, **_mesh_counts_payload(target)}
 
 
 def exit_edit_mode(params: dict[str, Any]) -> dict[str, Any]:
-    """Exit edit mode."""
+    """Exit edit mode back to OBJECT mode safely."""
+    active = bpy.context.object
+    if active is None:
+        return {"mode": "OBJECT", "object": None}
+    if active.mode != "EDIT":
+        return {"mode": active.mode, "object": active.name}
     bpy.ops.object.mode_set(mode="OBJECT")
-    return {"mode": bpy.context.object.mode if bpy.context.object else "OBJECT"}
+    return {"mode": active.mode, "object": active.name}
 
 
 def _mesh_op(name: str, params: dict[str, Any]) -> dict[str, Any]:
-    """Run a named mesh operator in edit mode."""
-    if name == "knife_cut":
-        raise CommandError(
-            "UnsupportedOperation",
-            "knife_cut is not supported by this addon; interactive knife cuts require viewport input.",
-            400,
-        )
+    """Run a named mesh operator in edit mode with local-space validation."""
     active = bpy.context.object
     target = _object(params["name"]) if params.get("name") else active
     if target is None:
-        raise CommandError("InvalidObjectType", "No active object is available for mesh editing.", 400)
+        raise CommandError(
+            "NoActiveObject",
+            "No active mesh object is available; pass 'name' or activate a mesh object first.",
+            400,
+        )
+    _validate_mesh_target(target, name)
+    if name == "knife_cut":
+        raise CommandError(
+            "UnsupportedOperation",
+            "knife_cut with freehand point lists is a limited operation and is not supported "
+            "reliably in this background addon. points use local object-space XYZ meters "
+            "(X/Y/Z, Z up). Use loop_cut, subdivide, or inset_faces for common topology edits, "
+            "or execute_python with bmesh.ops.bisect_plane(plane_co=..., plane_no=...) for an "
+            "explicit plane cut.",
+            400,
+        )
+
+    validated: dict[str, Any] = {}
+    if name == "select_mesh_elements":
+        element_type = str(params.get("element_type") or "").upper()
+        if element_type not in {"VERTEX", "VERT", "EDGE", "FACE"}:
+            raise CommandError(
+                "InvalidParams",
+                f"Unsupported element_type '{params.get('element_type')}'; "
+                "use vertex, edge, or face.",
+                400,
+            )
+        mode = params.get("mode", "indices")
+        if mode not in {"indices", "all", "none", "invert"}:
+            raise CommandError(
+                "InvalidParams",
+                f"mode must be 'indices', 'all', 'none', or 'invert'; got '{mode}'.",
+                400,
+            )
+        indices = params.get("indices")
+        if mode == "indices":
+            if not isinstance(indices, list) or not indices:
+                raise CommandError(
+                    "InvalidParams",
+                    "indices must be a non-empty list of integer indices when mode is 'indices'.",
+                    400,
+                )
+            validated["indices"] = [
+                _require_integer(index, "indices", minimum=0) for index in indices
+            ]
+        elif indices is not None:
+            raise CommandError(
+                "InvalidParams",
+                "indices are only used with mode='indices'; omit indices for all/none/invert.",
+                400,
+            )
+        validated["element_type"] = element_type
+        validated["mode"] = mode
+    elif name == "extrude":
+        raw_axis = params.get("axis")
+        if raw_axis is None:
+            axis = (0.0, 0.0, 1.0)
+        else:
+            axis = _parse_vector3(raw_axis, "axis")
+        magnitude = math.sqrt(sum(component * component for component in axis))
+        if magnitude == 0:
+            raise CommandError(
+                "InvalidParams",
+                "axis must be a non-zero local-space XYZ vector in meters.",
+                400,
+            )
+        distance = _require_number(params.get("distance", 1.0), "distance")
+        validated["axis"] = axis
+        validated["distance"] = distance
+        validated["vector"] = tuple(component / magnitude * distance for component in axis)
+    elif name == "loop_cut":
+        if "edge_index" not in params:
+            raise CommandError(
+                "InvalidParams",
+                "edge_index is required and is a 0-based local mesh edge index.",
+                400,
+            )
+        validated["edge_index"] = _require_integer(params["edge_index"], "edge_index", minimum=0)
+        validated["cuts"] = _require_integer(params.get("cuts", 1), "cuts", minimum=1)
+        validated["slide"] = _require_number(
+            params.get("slide", 0.0), "slide", minimum=-1.0, maximum=1.0
+        )
+    elif name == "bevel":
+        if "width" not in params:
+            raise CommandError(
+                "InvalidParams", "width is required in local object-space meters.", 400
+            )
+        validated["width"] = _require_number(params["width"], "width", positive=True)
+        validated["segments"] = _require_integer(params.get("segments", 1), "segments", minimum=1)
+        affect = params.get("affect", "edges")
+        if not isinstance(affect, str) or affect.lower() not in {"edges", "vertices"}:
+            raise CommandError(
+                "InvalidParams", "affect must be 'edges' or 'vertices'.", 400
+            )
+        validated["affect"] = affect.upper()
+    elif name == "subdivide":
+        validated["cuts"] = _require_integer(params.get("cuts", 1), "cuts", minimum=1)
+    elif name == "merge_vertices":
+        method = params.get("method")
+        if method not in {"by_distance", "BY_DISTANCE", "center", "CENTER"}:
+            raise CommandError(
+                "InvalidParams", f"method must be by_distance or center; got '{method}'.", 400
+            )
+        normalized_method = "BY_DISTANCE" if method.upper() == "BY_DISTANCE" else "CENTER"
+        distance = params.get("distance")
+        if normalized_method == "BY_DISTANCE":
+            if distance is None:
+                raise CommandError(
+                    "InvalidParams",
+                    "distance is required for by_distance merging and uses local "
+                    "object-space meters.",
+                    400,
+                )
+            validated["distance"] = _require_number(distance, "distance", nonnegative=True)
+        elif distance is not None:
+            raise CommandError(
+                "InvalidParams",
+                "distance only applies to method='by_distance'; omit it for center merging.",
+                400,
+            )
+        validated["method"] = normalized_method
+    elif name == "set_vertex_position":
+        if "index" not in params:
+            raise CommandError("InvalidParams", "index is required for set_vertex_position.", 400)
+        validated["index"] = _require_integer(params["index"], "index", minimum=0)
+        if "position" not in params:
+            raise CommandError(
+                "InvalidParams", "position is required as local object-space XYZ meters.", 400
+            )
+        validated["position"] = _parse_vector3(params["position"], "position")
+    elif name == "inset_faces":
+        if "thickness" not in params:
+            raise CommandError("InvalidParams", "thickness is required in local meters.", 400)
+        validated["thickness"] = _require_number(params["thickness"], "thickness", positive=True)
+        validated["depth"] = _require_number(params.get("depth", 0.0), "depth")
+    elif name == "bridge_edge_loops":
+        for key in ("loop_a", "loop_b"):
+            value = params.get(key)
+            if not isinstance(value, list) or len(value) < 2:
+                raise CommandError(
+                    "InvalidParams",
+                    f"{key} must be a list of at least two local mesh edge indices.",
+                    400,
+                )
+            validated[key] = [_require_integer(index, key, minimum=0) for index in value]
+        all_indices = validated["loop_a"] + validated["loop_b"]
+        if len(set(all_indices)) != len(all_indices):
+            raise CommandError(
+                "InvalidParams", "loop_a and loop_b must not contain duplicate edges.", 400
+            )
+    elif name == "recalculate_normals":
+        outside = params.get("outside", True)
+        if not isinstance(outside, bool):
+            raise CommandError("InvalidParams", "outside must be a boolean.", 400)
+        validated["outside"] = outside
+
     initial_target_edit = (
         active is not None
         and active == target
@@ -1099,86 +1520,124 @@ def _mesh_op(name: str, params: dict[str, Any]) -> dict[str, Any]:
         target.select_set(True)
     if target.mode != "EDIT":
         bpy.ops.object.mode_set(mode="EDIT")
+
+    result_payload: dict[str, Any] = {"operation": name, "object": target.name}
     try:
-        if name == "select_mesh_elements":
-            mode = params.get("mode", "indices")
-            if mode in {"all", "none", "invert"}:
-                action = {"all": "SELECT", "none": "DESELECT", "invert": "INVERT"}[mode]
-                bpy.ops.mesh.select_all(action=action)
-                return {"mode": "EDIT", "operation": name, "selection": mode}
-            bm = bmesh.from_edit_mesh(target.data)
-            element_type = str(params.get("element_type") or "VERT").upper()
-            element_map = {
-                "VERTEX": ("verts", "Vertex"),
-                "VERT": ("verts", "Vertex"),
-                "EDGE": ("edges", "Edge"),
-                "FACE": ("faces", "Face"),
-            }
-            if element_type not in element_map:
-                raise CommandError(
-                    "InvalidParams", f"Unsupported element_type '{element_type}'.", 400
-                )
-            attribute, label = element_map[element_type]
-            collection = getattr(bm, attribute)
-            collection.ensure_lookup_table()
-            indices = params.get("indices")
-            if indices is None:
-                raise CommandError(
-                    "InvalidParams", "indices are required when mode is 'indices'.", 400
-                )
-            count = len(collection)
-            for index in indices:
-                if not 0 <= index < count:
-                    raise CommandError(
-                        "InvalidParams",
-                        f"{label} index {index} is out of range (0-{count - 1}).",
-                        400,
-                    )
-            for vert in bm.verts:
-                vert.select = False
-            for edge in bm.edges:
-                edge.select = False
-            for face in bm.faces:
-                face.select = False
-            if element_type in {"VERTEX", "VERT"}:
-                for index in indices:
-                    bm.verts[index].select = True
-            elif element_type == "EDGE":
-                for index in indices:
-                    edge = bm.edges[index]
-                    edge.select = True
-                    for vertex in edge.verts:
-                        vertex.select = True
-            else:
-                for index in indices:
-                    face = bm.faces[index]
-                    face.select = True
-                    for vertex in face.verts:
-                        vertex.select = True
-                    for edge in face.edges:
-                        edge.select = True
-            bmesh.update_edit_mesh(target.data)
-            return {"mode": "EDIT", "operation": name, "selected": list(indices)}
-        if name == "extrude":
-            axis = _vec(params.get("axis"), (0.0, 0.0, 1.0))
-            magnitude = math.sqrt(sum(component * component for component in axis))
-            if magnitude == 0:
-                raise CommandError("InvalidParams", "axis must be a non-zero vector.", 400)
-            distance = float(params.get("distance", 1.0))
-            value = tuple(component / magnitude * distance for component in axis)
-            bpy.ops.mesh.extrude_region_move(TRANSFORM_OT_translate={"value": value})
-        elif name == "loop_cut":
-            bm = bmesh.from_edit_mesh(target.data)
+        mesh_data = getattr(target, "data", None)
+        bm = None
+        if mesh_data is not None:
+            bm = bmesh.from_edit_mesh(mesh_data)
+            bm.verts.ensure_lookup_table()
             bm.edges.ensure_lookup_table()
-            edge_index = int(params["edge_index"])
+            bm.faces.ensure_lookup_table()
+        if name == "select_mesh_elements":
+            mode = validated["mode"]
+            element_type = validated["element_type"]
+            if mode in {"all", "none"}:
+                action = "SELECT" if mode == "all" else "DESELECT"
+                bpy.ops.mesh.select_all(action=action)
+                bm = bmesh.from_edit_mesh(target.data)
+                bm.verts.ensure_lookup_table()
+                bm.edges.ensure_lookup_table()
+                bm.faces.ensure_lookup_table()
+                result_payload.update({"selection": mode, **_selected_counts(bm)})
+            elif mode == "invert":
+                attribute = {
+                    "VERTEX": "verts",
+                    "VERT": "verts",
+                    "EDGE": "edges",
+                    "FACE": "faces",
+                }[element_type]
+                collection = getattr(bm, attribute)
+                for item in collection:
+                    item.select = not item.select
+                if attribute == "verts":
+                    for edge in bm.edges:
+                        edge.select = False
+                    for face in bm.faces:
+                        face.select = False
+                elif attribute == "edges":
+                    for vertex in bm.verts:
+                        vertex.select = any(edge.select for edge in vertex.link_edges)
+                    for face in bm.faces:
+                        face.select = False
+                else:
+                    for vertex in bm.verts:
+                        vertex.select = any(face.select for face in vertex.link_faces)
+                    for edge in bm.edges:
+                        edge.select = any(face.select for face in edge.link_faces)
+                bmesh.update_edit_mesh(target.data)
+                result_payload.update({"selection": mode, **_selected_counts(bm)})
+            else:
+                element_map = {"VERTEX": "verts", "VERT": "verts", "EDGE": "edges", "FACE": "faces"}
+                label_map = {"verts": "Vertex", "edges": "Edge", "faces": "Face"}
+                attribute = element_map[element_type]
+                label = label_map[attribute]
+                collection = getattr(bm, attribute)
+                count = len(collection)
+                for index in validated["indices"]:
+                    if not 0 <= index < count:
+                        raise CommandError(
+                            "InvalidParams",
+                            f"{label} index {index} is out of range (0-{count - 1}).",
+                            400,
+                        )
+                for vert in bm.verts:
+                    vert.select = False
+                for edge in bm.edges:
+                    edge.select = False
+                for face in bm.faces:
+                    face.select = False
+                if attribute == "verts":
+                    for index in validated["indices"]:
+                        bm.verts[index].select = True
+                elif attribute == "edges":
+                    for index in validated["indices"]:
+                        edge = bm.edges[index]
+                        edge.select = True
+                        for vertex in edge.verts:
+                            vertex.select = True
+                else:
+                    for index in validated["indices"]:
+                        face = bm.faces[index]
+                        face.select = True
+                        for vertex in face.verts:
+                            vertex.select = True
+                        for edge in face.edges:
+                            edge.select = True
+                bmesh.update_edit_mesh(target.data)
+                result_payload.update(
+                    {
+                        "selection": "indices",
+                        "selected": list(validated["indices"]),
+                        **_selected_counts(bm),
+                    }
+                )
+        elif name == "extrude":
+            _require_selection(bm, target, name, "any")
+            local_vector = Vector(validated["vector"])
+            world_vector = target.matrix_world.to_3x3() @ local_vector
+            extrude_result = bpy.ops.mesh.extrude_region_move(
+                TRANSFORM_OT_translate={"value": tuple(world_vector)}
+            )
+            if "FINISHED" not in extrude_result:
+                raise CommandError(
+                    "ExtrudeFailed",
+                    f"Blender did not extrude selected geometry on '{target.name}'.",
+                    500,
+                )
+            result_payload["vector"] = list(local_vector)
+            result_payload["world_vector"] = list(world_vector)
+        elif name == "loop_cut":
+            edge_index = validated["edge_index"]
             if not 0 <= edge_index < len(bm.edges):
                 raise CommandError(
                     "InvalidParams",
                     f"Edge index {edge_index} is out of range (0-{len(bm.edges) - 1}).",
                     400,
                 )
-            cuts = int(params.get("cuts", 1))
-            slide = max(-1.0, min(1.0, float(params.get("slide", 0.0))))
+            cuts = validated["cuts"]
+            slide = validated["slide"]
             ring: set[Any] = set()
             start = bm.edges[edge_index]
             ring.add(start)
@@ -1235,10 +1694,7 @@ def _mesh_op(name: str, params: dict[str, Any]) -> dict[str, Any]:
                             continue
                         t_value = max(
                             0.0,
-                            min(
-                                1.0,
-                                (vertex.co - edge_start).dot(edge_direction) / length_sq,
-                            ),
+                            min(1.0, (vertex.co - edge_start).dot(edge_direction) / length_sq),
                         )
                         closest = edge_start + edge_direction * t_value
                         distance = (vertex.co - closest).length
@@ -1258,35 +1714,98 @@ def _mesh_op(name: str, params: dict[str, Any]) -> dict[str, Any]:
                         new_t = max(0.001, min(0.999, new_t))
                         vertex.co = edge_start + (edge_end - edge_start) * new_t
             bmesh.update_edit_mesh(target.data)
+            result_payload.update({"edge_index": edge_index, "cuts": cuts, "slide": slide})
         elif name == "bevel":
-            bpy.ops.mesh.bevel(
-                offset=params["width"],
-                segments=params.get("segments", 1),
-                affect=params.get("affect", "edges").upper(),
+            if bm is not None:
+                _require_selection(
+                    bm,
+                    target,
+                    name,
+                    "edges" if validated["affect"] == "EDGES" else "verts",
+                )
+            bevel_result = bpy.ops.mesh.bevel(
+                offset=validated["width"],
+                segments=validated["segments"],
+                affect=validated["affect"],
+            )
+            if "FINISHED" not in bevel_result:
+                raise CommandError(
+                    "BevelFailed",
+                    f"Blender did not bevel selected geometry on '{target.name}'.",
+                    500,
+                )
+            result_payload.update(
+                {
+                    "width": validated["width"],
+                    "segments": validated["segments"],
+                    "affect": validated["affect"],
+                }
             )
         elif name == "subdivide":
-            bpy.ops.mesh.subdivide(number_cuts=params.get("cuts", 1))
+            _require_selection(bm, target, name, "any")
+            before_vertices = len(bm.verts)
+            subdivide_result = bpy.ops.mesh.subdivide(number_cuts=validated["cuts"])
+            if "FINISHED" not in subdivide_result:
+                raise CommandError(
+                    "SubdivideFailed",
+                    f"Blender did not subdivide selected geometry on '{target.name}'.",
+                    500,
+                )
+            check_bm = bmesh.from_edit_mesh(target.data)
+            if len(check_bm.verts) <= before_vertices:
+                raise CommandError(
+                    "EmptySelection",
+                    f"No selected edges or faces in '{target.name}' were subdivided; "
+                    "select edges or faces with select_mesh_elements first.",
+                    400,
+                )
+            result_payload["cuts"] = validated["cuts"]
         elif name == "merge_vertices":
-            if params.get("method") in {"by_distance", "BY_DISTANCE"}:
-                bpy.ops.mesh.remove_doubles(threshold=params.get("distance", 0.0001))
+            _require_selection(bm, target, name, "verts")
+            before_vertices = len(bm.verts)
+            if validated["method"] == "BY_DISTANCE":
+                merge_result = bpy.ops.mesh.remove_doubles(threshold=validated["distance"])
             else:
-                bpy.ops.mesh.merge(type="CENTER")
+                merge_result = bpy.ops.mesh.merge(type="CENTER")
+            if "FINISHED" not in merge_result:
+                raise CommandError(
+                    "NothingToMerge",
+                    f"Nothing to merge in '{target.name}'; "
+                    "select at least two vertices or adjust distance.",
+                    400,
+                )
+            check_bm = bmesh.from_edit_mesh(target.data)
+            result_payload["removed_vertices"] = max(0, before_vertices - len(check_bm.verts))
+            result_payload["method"] = validated["method"]
+        elif name == "set_vertex_position":
+            index = validated["index"]
+            if not 0 <= index < len(bm.verts):
+                raise CommandError(
+                    "InvalidParams",
+                    f"Vertex index {index} is out of range (0-{len(bm.verts) - 1}).",
+                    400,
+                )
+            bm.verts[index].co = Vector(validated["position"])
+            bmesh.update_edit_mesh(target.data)
+            result_payload.update(
+                {"index": index, "position": list(validated["position"])}
+            )
         elif name == "inset_faces":
-            bpy.ops.mesh.inset(thickness=params["thickness"], depth=params.get("depth", 0.0))
+            _require_selection(bm, target, name, "faces")
+            inset_result = bpy.ops.mesh.inset(
+                thickness=validated["thickness"], depth=validated["depth"]
+            )
+            if "FINISHED" not in inset_result:
+                raise CommandError(
+                    "InsetFailed",
+                    f"Blender did not inset selected faces on '{target.name}'.",
+                    500,
+                )
+            result_payload.update(
+                {"thickness": validated["thickness"], "depth": validated["depth"]}
+            )
         elif name == "bridge_edge_loops":
-            loop_a = [int(index) for index in params.get("loop_a") or []]
-            loop_b = [int(index) for index in params.get("loop_b") or []]
-            if not loop_a or not loop_b:
-                raise CommandError(
-                    "InvalidParams", "loop_a and loop_b must be non-empty edge index lists.", 400
-                )
-            bm = bmesh.from_edit_mesh(target.data)
-            bm.edges.ensure_lookup_table()
-            all_indices = loop_a + loop_b
-            if len(set(all_indices)) != len(all_indices):
-                raise CommandError(
-                    "InvalidParams", "loop_a and loop_b must not contain duplicate edges.", 400
-                )
+            all_indices = validated["loop_a"] + validated["loop_b"]
             edge_count = len(bm.edges)
             for index in all_indices:
                 if not 0 <= index < edge_count:
@@ -1296,25 +1815,56 @@ def _mesh_op(name: str, params: dict[str, Any]) -> dict[str, Any]:
                         400,
                     )
             bridge_edges = [bm.edges[index] for index in all_indices]
-            bmesh.ops.bridge_loops(bm, edges=bridge_edges)
-            bmesh.update_edit_mesh(target.data)
-        elif name == "flip_normals":
-            bpy.ops.mesh.flip_normals()
-        elif name == "recalculate_normals":
-            bpy.ops.mesh.normals_make_consistent(inside=not params.get("outside", True))
-        elif name == "set_vertex_position":
-            bm = bmesh.from_edit_mesh(target.data)
-            bm.verts.ensure_lookup_table()
-            index = int(params["index"])
-            if not 0 <= index < len(bm.verts):
+            before_faces = len(bm.faces)
+            try:
+                bmesh.ops.bridge_loops(bm, edges=bridge_edges)
+            except Exception as exc:  # noqa: BLE001 - expose clear geometry guidance
                 raise CommandError(
-                    "InvalidParams",
-                    f"Vertex index {index} is out of range (0-{len(bm.verts) - 1}).",
+                    "NothingToBridge",
+                    f"Could not bridge loops on '{target.name}': {exc}. Provide two compatible "
+                    "closed edge loops with matching edge counts.",
+                    400,
+                ) from exc
+            bmesh.update_edit_mesh(target.data)
+            if len(bm.faces) <= before_faces:
+                raise CommandError(
+                    "NothingToBridge",
+                    f"Nothing was bridged on '{target.name}': loop_a/loop_b must be two "
+                    "compatible closed edge loops with matching edge counts.",
                     400,
                 )
-            bm.verts[index].co = Vector(params["position"])
+            result_payload.update(
+                {
+                    "loop_a": validated["loop_a"],
+                    "loop_b": validated["loop_b"],
+                    "bridged_faces": len(bm.faces) - before_faces,
+                }
+            )
+        elif name == "flip_normals":
+            _require_selection(bm, target, name, "faces")
+            selected_faces = sum(1 for face in bm.faces if face.select)
+            flip_result = bpy.ops.mesh.flip_normals()
+            if "FINISHED" not in flip_result:
+                raise CommandError(
+                    "FlipNormalsFailed",
+                    f"Blender did not flip selected face normals on '{target.name}'.",
+                    500,
+                )
             bmesh.update_edit_mesh(target.data)
-        return {"mode": "EDIT", "operation": name}
+            result_payload["flipped_faces"] = selected_faces
+        elif name == "recalculate_normals":
+            _require_selection(bm, target, name, "faces")
+            recalc_result = bpy.ops.mesh.normals_make_consistent(
+                inside=not validated["outside"]
+            )
+            if "FINISHED" not in recalc_result:
+                raise CommandError(
+                    "RecalculateNormalsFailed",
+                    f"Blender did not recalculate selected face normals on '{target.name}'.",
+                    500,
+                )
+            bmesh.update_edit_mesh(target.data)
+            result_payload["outside"] = validated["outside"]
     finally:
         restore_mode = "EDIT" if initial_target_edit else "OBJECT"
         current = bpy.context.object
@@ -1324,6 +1874,10 @@ def _mesh_op(name: str, params: dict[str, Any]) -> dict[str, Any]:
                 current = bpy.context.object
             if current is not None and current.mode != restore_mode:
                 bpy.ops.object.mode_set(mode=restore_mode)
+    current_object = bpy.context.object
+    result_payload["mode"] = current_object.mode if current_object is not None else "OBJECT"
+    result_payload.update(_mesh_counts_payload(target))
+    return result_payload
 
 
 def create_material(params: dict[str, Any]) -> dict[str, Any]:

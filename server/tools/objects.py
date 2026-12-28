@@ -225,15 +225,31 @@ class ApplyTransformParams(NameModel):
 class EditModeParams(ToolModel):
     """Enter or exit edit mode."""
 
-    name: str | None = None
+    name: str | None = Field(
+        None,
+        min_length=1,
+        description="Mesh object name to edit; omit to use the active mesh object.",
+    )
 
 
 class SelectMeshElementsParams(NameModel):
     """Select mesh elements by index or mode."""
 
-    element_type: Literal["vertex", "edge", "face", "VERT", "EDGE", "FACE"]
-    mode: Literal["indices", "all", "none", "invert"] = "indices"
-    indices: list[int] | None = None
+    element_type: Literal["vertex", "edge", "face", "VERT", "EDGE", "FACE"] = Field(
+        ...,
+        description="Mesh element kind to select: vertex, edge, or face.",
+    )
+    mode: Literal["indices", "all", "none", "invert"] = Field(
+        "indices",
+        description="Selection mode: indices (explicit list), all, none, or invert.",
+    )
+    indices: list[int] | None = Field(
+        None,
+        description=(
+            "Zero-based index list for the selected vertex/edge/face elements in the object's "
+            "local mesh; required only when mode is 'indices'."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_indices(self) -> "SelectMeshElementsParams":
@@ -248,89 +264,200 @@ class SelectMeshElementsParams(NameModel):
 class ExtrudeParams(NameModel):
     """Extrude selected elements."""
 
-    axis: Vector3 | None = None
-    distance: float = 1.0
+    axis: Vector3 | None = Field(
+        None,
+        description=(
+            "Local object-space orientation/direction (X/Y/Z axes with Z up); normalized "
+            "before scaling. Default is local +Z."
+        ),
+    )
+    distance: float = Field(
+        1.0,
+        description=(
+            "Extrusion distance in local object-space meters along axis; negative extrudes "
+            "opposite the axis direction."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_axis(self) -> "ExtrudeParams":
+        """Reject a zero extrusion direction."""
+        if self.axis is not None and all(float(component) == 0.0 for component in self.axis):
+            raise ValueError("axis must be a non-zero local-space XYZ vector.")
+        return self
 
 
 class LoopCutParams(NameModel):
     """Add loop cuts."""
 
-    edge_index: int = Field(..., ge=0)
-    cuts: int = Field(1, ge=1)
-    slide: float = 0.0
+    edge_index: int = Field(
+        ...,
+        ge=0,
+        description="Zero-based edge index in the object's local mesh; selects the edge ring.",
+    )
+    cuts: int = Field(
+        1,
+        ge=1,
+        description="Number of new cuts to add along each edge of the ring.",
+    )
+    slide: float = Field(
+        0.0,
+        ge=-1.0,
+        le=1.0,
+        description=(
+            "Slide of the new cuts along ring edges from -1 to 1; 0 keeps them centered. "
+            "Positions are in local object-space meters."
+        ),
+    )
 
 
 class BevelParams(NameModel):
     """Bevel selected edges or vertices."""
 
-    width: float = Field(..., gt=0)
-    segments: int = Field(1, ge=1)
-    affect: Literal["edges", "vertices", "EDGES", "VERTICES"] = "edges"
+    width: float = Field(
+        ...,
+        gt=0,
+        description="Bevel width in local object-space meters (X/Y/Z axes, Z up).",
+    )
+    segments: int = Field(
+        1,
+        ge=1,
+        description="Number of bevel segments per selected element.",
+    )
+    affect: Literal["edges", "vertices", "EDGES", "VERTICES"] = Field(
+        "edges",
+        description="Bevel selected edges (default) or selected vertices.",
+    )
 
 
 class SubdivideParams(NameModel):
     """Subdivide selected faces."""
 
-    cuts: int = Field(1, ge=1)
+    cuts: int = Field(
+        1,
+        ge=1,
+        description=(
+            "Number of cuts to insert per selected edge/face; geometry stays in local "
+            "object-space meters (X/Y/Z axes, Z up)."
+        ),
+    )
 
 
 class MergeVerticesParams(NameModel):
     """Merge selected vertices."""
 
-    method: Literal["by_distance", "center", "BY_DISTANCE", "CENTER"]
-    distance: float | None = None
+    method: Literal["by_distance", "center", "BY_DISTANCE", "CENTER"] = Field(
+        ...,
+        description="Merge selected vertices by distance threshold or to their center.",
+    )
+    distance: float | None = Field(
+        None,
+        description=(
+            "Merge distance in local object-space meters (X/Y/Z axes, Z up); required and "
+            "non-negative for by_distance, must be omitted for center."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_distance(self) -> "MergeVerticesParams":
-        """Require a non-negative merge distance for distance merging."""
+        """Require non-negative distance for distance merging and forbid it for center."""
         if self.method in {"by_distance", "BY_DISTANCE"}:
             if self.distance is None:
                 raise ValueError("distance is required for by-distance merging.")
             if self.distance < 0:
                 raise ValueError("distance must be non-negative.")
+        elif self.distance is not None:
+            raise ValueError("distance only applies to by_distance merging.")
         return self
 
 
 class SetVertexPositionParams(NameModel):
     """Move a vertex by index."""
 
-    index: int = Field(..., ge=0)
-    position: Vector3
+    index: int = Field(
+        ...,
+        ge=0,
+        description="Zero-based vertex index in the object's local mesh.",
+    )
+    position: Vector3 = Field(
+        ...,
+        description=(
+            "Local object-space XYZ position in meters (X/Y/Z axes with Z up); the object's "
+            "world transform is not baked into the mesh."
+        ),
+    )
 
 
 class KnifeCutParams(NameModel):
     """Cut a mesh with points."""
 
-    points: list[Vector3] = Field(..., min_length=2)
+    points: list[Vector3] = Field(
+        ...,
+        min_length=2,
+        description=(
+            "Local object-space XYZ points in meters (X/Y/Z axes, Z up). Limited operation: "
+            "freehand knife cuts are not supported; use loop_cut/subdivide/inset_faces or "
+            "bmesh.ops.bisect_plane via execute_python."
+        ),
+    )
 
 
 class InsetFacesParams(NameModel):
     """Inset selected faces."""
 
-    thickness: float = Field(..., gt=0)
-    depth: float = 0.0
+    thickness: float = Field(
+        ...,
+        gt=0,
+        description="Inset thickness in local object-space meters (X/Y/Z axes, Z up).",
+    )
+    depth: float = Field(
+        0.0,
+        description=(
+            "Depth offset in local object-space meters along selected face normals; default 0."
+        ),
+    )
 
 
 class BridgeEdgeLoopsParams(NameModel):
     """Bridge two explicit edge loops."""
 
-    loop_a: list[int]
-    loop_b: list[int]
+    loop_a: list[int] = Field(
+        ...,
+        description=(
+            "First closed loop as at least two local mesh edge indices (zero-based, object-space "
+            "meters, X/Y/Z axes, Z up)."
+        ),
+    )
+    loop_b: list[int] = Field(
+        ...,
+        description=(
+            "Second closed loop as at least two local mesh edge indices matching loop_a's count."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_loops(self) -> "BridgeEdgeLoopsParams":
-        """Require two non-empty loops with non-negative edge indices."""
-        if not self.loop_a or not self.loop_b:
-            raise ValueError("loop_a and loop_b must be non-empty.")
-        if any(index < 0 for index in [*self.loop_a, *self.loop_b]):
+        """Require two disjoint loops with at least two non-negative edge indices each."""
+        if len(self.loop_a) < 2 or len(self.loop_b) < 2:
+            raise ValueError("loop_a and loop_b must each contain at least two edge indices.")
+        all_indices = [*self.loop_a, *self.loop_b]
+        if any(index < 0 for index in all_indices):
             raise ValueError("edge-loop indices must be non-negative.")
+        if len(set(all_indices)) != len(all_indices):
+            raise ValueError("loop_a and loop_b must not contain duplicate edge indices.")
         return self
 
 
 class RecalculateNormalsParams(NameModel):
     """Recalculate selected normals."""
 
-    outside: bool = True
+    outside: bool = Field(
+        True,
+        description=(
+            "outside=true makes selected face normals point outward; outside=false points them "
+            "inward. Normals are recalculated in local mesh space (X/Y/Z axes, Z up)."
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -426,7 +553,9 @@ _SPECS: list[tuple[str, str, type[BaseModel]]] = [
     ),
     (
         "rotate_object",
-        "Rotate an object using Euler radians or quaternion (w, x, y, z) mode, absolute or relative. "
+        "Rotate an object using Euler XYZ radians or quaternion (w, x, y, z), absolute or relative. "
+        "Euler mode always applies XYZ order; relative rotations compose with the object's real "
+        "orientation regardless of its prior rotation mode (XYZ, ZYX, QUATERNION, AXIS_ANGLE). "
         "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
         RotateObjectParams,
     ),
@@ -490,20 +619,104 @@ _SPECS: list[tuple[str, str, type[BaseModel]]] = [
         "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
         ApplyTransformParams,
     ),
-    ("enter_edit_mode", "Enter edit mode.", EditModeParams),
-    ("exit_edit_mode", "Exit edit mode.", EmptyParams),
-    ("select_mesh_elements", "Select vertices, edges, or faces.", SelectMeshElementsParams),
-    ("extrude", "Extrude selected elements.", ExtrudeParams),
-    ("loop_cut", "Add loop cuts.", LoopCutParams),
-    ("bevel", "Bevel mesh elements.", BevelParams),
-    ("subdivide", "Subdivide selected faces.", SubdivideParams),
-    ("merge_vertices", "Merge vertices.", MergeVerticesParams),
-    ("set_vertex_position", "Move a vertex.", SetVertexPositionParams),
-    ("knife_cut", "Knife cut mesh geometry.", KnifeCutParams),
-    ("inset_faces", "Inset faces.", InsetFacesParams),
-    ("bridge_edge_loops", "Bridge edge loops.", BridgeEdgeLoopsParams),
-    ("flip_normals", "Flip normals.", NameModel),
-    ("recalculate_normals", "Recalculate normals.", RecalculateNormalsParams),
+    (
+        "enter_edit_mode",
+        "Enter mesh edit mode on a named mesh object or the active mesh for manual topology work. "
+        "Mesh coordinates and distances use local object-space meters (Blender units) on X/Y/Z axes "
+        "with Z up; the object's world transform is not baked.",
+        EditModeParams,
+    ),
+    (
+        "exit_edit_mode",
+        "Exit mesh edit mode back to OBJECT mode, committing edit-mode changes. "
+        "Mesh coordinates and distances use local object-space meters (Blender units) on X/Y/Z axes "
+        "with Z up; the object's world transform is not changed.",
+        EmptyParams,
+    ),
+    (
+        "select_mesh_elements",
+        "Select local mesh vertices, edges, or faces by explicit index list or all/none/invert before "
+        "other mesh tools. Indices refer to local object-space data (meters; X/Y/Z axes with Z up); "
+        "world transforms are not applied to indices or coordinates.",
+        SelectMeshElementsParams,
+    ),
+    (
+        "extrude",
+        "Extrude selected faces, edges, or vertices; use select_mesh_elements first. axis and distance "
+        "are in local object-space meters along local X/Y/Z axes with Z up (world transforms are not "
+        "applied to geometry), defaulting to local +Z by 1 m.",
+        ExtrudeParams,
+    ),
+    (
+        "loop_cut",
+        "Insert cuts around a local mesh edge ring, optionally slid along ring edges. edge_index is "
+        "a local mesh edge index, cuts is per-edge, and slide (-1..1) places new vertices in local "
+        "object-space meters (X/Y/Z axes, Z up); world transforms are unchanged.",
+        LoopCutParams,
+    ),
+    (
+        "bevel",
+        "Bevel selected edges or vertices of one mesh; use select_mesh_elements first. width is a "
+        "local object-space distance in meters (X/Y/Z axes with Z up), segments controls roundness, "
+        "and affect chooses edges or vertices; the object's world transform is untouched.",
+        BevelParams,
+    ),
+    (
+        "subdivide",
+        "Subdivide selected faces/edges of one mesh; use select_mesh_elements first. cuts is the "
+        "number of cuts per selected element; all geometry stays in local object-space meters "
+        "(X/Y/Z axes with Z up) and the object transform is unchanged.",
+        SubdivideParams,
+    ),
+    (
+        "merge_vertices",
+        "Merge selected vertices of one mesh by local distance (meters, X/Y/Z axes with Z up) or to "
+        "their center; select vertices first. distance applies only to by_distance and must be omitted "
+        "for center; world transforms are not baked.",
+        MergeVerticesParams,
+    ),
+    (
+        "set_vertex_position",
+        "Move one vertex by local mesh index to an explicit position in local object-space meters "
+        "(X/Y/Z axes with Z up); the object's world transform is not modified. No selection is required.",
+        SetVertexPositionParams,
+    ),
+    (
+        "knife_cut",
+        "Limited operation: freehand point-list knife cuts are not supported reliably in this background "
+        "addon and return UnsupportedOperation. points are interpreted as local object-space XYZ meters "
+        "(X/Y/Z axes, Z up); use loop_cut, subdivide, inset_faces, or execute_python with "
+        "bmesh.ops.bisect_plane(plane_co=..., plane_no=...) instead.",
+        KnifeCutParams,
+    ),
+    (
+        "inset_faces",
+        "Inset selected faces of one mesh; use select_mesh_elements first. thickness and depth are "
+        "local object-space distances in meters (X/Y/Z axes with Z up) with depth along selected face "
+        "normals; the object's world transform is untouched.",
+        InsetFacesParams,
+    ),
+    (
+        "bridge_edge_loops",
+        "Bridge two explicit closed edge loops on one mesh; loop_a and loop_b are lists of local "
+        "mesh edge indices (at least two each, matching edge counts). New faces use local object-space "
+        "meters (X/Y/Z axes with Z up); no selection is required and world transforms are unchanged.",
+        BridgeEdgeLoopsParams,
+    ),
+    (
+        "flip_normals",
+        "Reverse the normals of selected faces on one mesh; select faces with select_mesh_elements "
+        "first. Normals are local mesh-space vectors on X/Y/Z axes with Z up; coordinates remain in "
+        "local object-space meters and the object transform is unchanged.",
+        NameModel,
+    ),
+    (
+        "recalculate_normals",
+        "Recalculate selected face normals consistently for one mesh; select faces first. outside=true "
+        "points normals outward and false inward in local mesh space (X/Y/Z axes with Z up); mesh "
+        "coordinates stay in local object-space meters and transforms are unchanged.",
+        RecalculateNormalsParams,
+    ),
 ]
 
 TOOLS: dict[str, ToolDefinition] = {}
