@@ -10390,6 +10390,116 @@ def _ensure_node_group_io(node_group: Any) -> None:
             node_group.links.new(input_socket, output_socket)
 
 
+def _geonode_modifier_and_group(
+    obj: Any, modifier_name: str | None, *, required: bool = True
+) -> tuple[Any | None, Any | None]:
+    name = modifier_name or "Geometry Nodes"
+    modifier = obj.modifiers.get(name)
+    if modifier is None or modifier.type != "NODES":
+        if required:
+            raise CommandError(
+                "InvalidParams",
+                f"Geometry Nodes modifier '{name}' is not set up on object '{obj.name}'.",
+                400,
+            )
+        return None, None
+    group = getattr(modifier, "node_group", None)
+    if group is None:
+        if required:
+            raise CommandError(
+                "InvalidParams",
+                f"Geometry Nodes modifier '{name}' on '{obj.name}' has no node group.",
+                400,
+            )
+        return None, None
+    if group.bl_idname != "GeometryNodeTree":
+        raise CommandError(
+            "InvalidObjectType",
+            f"Node group '{group.name}' is not a GeometryNodeTree.",
+            400,
+        )
+    return modifier, group
+
+
+def _node_group_users(group: Any) -> list[str]:
+    users: list[str] = []
+    for obj in bpy.data.objects:
+        for mod in obj.modifiers:
+            if (
+                mod.type == "NODES"
+                and getattr(mod, "node_group", None) == group
+                and obj.name not in users
+            ):
+                users.append(obj.name)
+    return sorted(users)
+
+
+def _node_group_shared_fields(
+    group: Any, target_obj: Any, *, affects_all_users: bool = True
+) -> dict[str, Any]:
+    users = _node_group_users(group)
+    others = [name for name in users if name != target_obj.name]
+    warnings: list[str] = []
+    if others and affects_all_users:
+        warnings.append(
+            f"Node group '{group.name}' is shared with {others}; this change affects them."
+        )
+    elif others:
+        warnings.append(
+            f"Node group '{group.name}' is also used by {others}; this change is limited "
+            "to the targeted parameter."
+        )
+    return {
+        "node_group": group.name,
+        "shared_group": bool(others),
+        "affected_objects": users if affects_all_users else [target_obj.name],
+        "other_affected_objects": others,
+        "group_shared_with": others,
+        "warnings": warnings,
+    }
+
+
+def _json_safe_socket_value(value: Any) -> Any:
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    if hasattr(value, "name") and not hasattr(value, "__len__"):
+        return value.name
+    if hasattr(value, "to_list"):
+        with contextlib.suppress(Exception):
+            return [_json_safe_socket_value(item) for item in value.to_list()]
+    if hasattr(value, "__len__") and hasattr(value, "__getitem__") and not isinstance(
+        value, str | bytes | bytearray | dict
+    ):
+        try:
+            return [_json_safe_socket_value(value[index]) for index in range(len(value))]
+        except Exception:
+            pass
+    if hasattr(value, "__iter__") and not isinstance(value, bytes | bytearray | dict):
+        try:
+            return [_json_safe_socket_value(item) for item in value]
+        except Exception:
+            pass
+    if hasattr(value, "name"):
+        return value.name
+    try:
+        return float(value)
+    except Exception:
+        return str(value)
+
+
+def _refresh_all_node_group_users(group: Any) -> None:
+    for obj_name in _node_group_users(group):
+        obj = bpy.data.objects.get(obj_name)
+        if obj is None:
+            continue
+        with contextlib.suppress(Exception):
+            obj.update_tag()
+        if obj.type == "MESH" and getattr(obj, "data", None) is not None:
+            with contextlib.suppress(Exception):
+                obj.data.update()
+    bpy.context.view_layer.update()
+
+
 def add_geometry_nodes_modifier(params: dict[str, Any]) -> dict[str, Any]:
     obj = _object(params.get("object_name"))
     raw_modifier_name = params.get("modifier_name", "Geometry Nodes")
@@ -10847,6 +10957,141 @@ def connect_nodes(params: dict[str, Any]) -> dict[str, Any]:
     }
     response.update(shared)
     return response
+
+
+def _normalize_socket_kind(raw: Any) -> str:
+    text = str(raw or "").upper()
+    mapping = {
+        "VALUE": "VALUE", "FLOAT": "VALUE", "NODESOCKETFLOAT": "VALUE",
+        "INT": "INT", "NODESOCKETINT": "INT",
+        "BOOLEAN": "BOOLEAN", "BOOL": "BOOLEAN", "NODESOCKETBOOL": "BOOLEAN",
+        "VECTOR": "VECTOR", "NODESOCKETVECTOR": "VECTOR",
+        "RGBA": "RGBA", "COLOR": "RGBA", "NODESOCKETCOLOR": "RGBA",
+        "STRING": "STRING", "NODESOCKETSTRING": "STRING",
+        "OBJECT": "OBJECT", "NODESOCKETOBJECT": "OBJECT",
+        "COLLECTION": "COLLECTION", "NODESOCKETCOLLECTION": "COLLECTION",
+        "MATERIAL": "MATERIAL", "NODESOCKETMATERIAL": "MATERIAL",
+        "MENU": "MENU", "NODESOCKETMENU": "MENU",
+        "GEOMETRY": "GEOMETRY", "NODESOCKETGEOMETRY": "GEOMETRY",
+    }
+    return mapping.get(text, text)
+
+
+def _convert_socket_value(kind: str, value: Any, label: str) -> Any:
+    if kind == "GEOMETRY":
+        raise CommandError(
+            "InvalidParams",
+            f"Invalid value for {label}: socket type GEOMETRY does not accept a "
+            "default value.",
+            400,
+        )
+    if kind in {"OBJECT", "COLLECTION", "MATERIAL"}:
+        if value is None:
+            return None
+        if isinstance(value, str) and value.strip():
+            datablocks = {
+                "OBJECT": bpy.data.objects,
+                "COLLECTION": bpy.data.collections,
+                "MATERIAL": bpy.data.materials,
+            }[kind]
+            found = datablocks.get(value)
+            if found is None and kind == "COLLECTION":
+                scene = bpy.context.scene
+                if scene is not None and scene.collection.name == value:
+                    found = scene.collection
+            if found is None:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Invalid value for {label}: {kind.title().lower()} '{value}' not found.",
+                    400,
+                )
+            return found
+        expected = {
+            "OBJECT": bpy.types.Object,
+            "COLLECTION": bpy.types.Collection,
+            "MATERIAL": bpy.types.Material,
+        }[kind]
+        if isinstance(value, expected):
+            return value
+        raise CommandError(
+            "InvalidParams",
+            f"Invalid value for {label}: expected a {kind.lower()} name string or null.",
+            400,
+        )
+    if value is None:
+        raise CommandError("InvalidParams", f"Invalid value for {label}: value is required.", 400)
+    if kind == "VALUE":
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise CommandError("InvalidParams", f"Invalid value for {label}: expected float.", 400)
+        number = float(value)
+        if not math.isfinite(number):
+            raise CommandError("InvalidParams", f"Invalid value for {label}: must be finite.", 400)
+        return number
+    if kind == "INT":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise CommandError("InvalidParams", f"Invalid value for {label}: expected int.", 400)
+        return value
+    if kind == "BOOLEAN":
+        if not isinstance(value, bool):
+            raise CommandError("InvalidParams", f"Invalid value for {label}: expected bool.", 400)
+        return value
+    if kind == "STRING":
+        if not isinstance(value, str):
+            raise CommandError("InvalidParams", f"Invalid value for {label}: expected string.", 400)
+        return value
+    if kind == "MENU":
+        if not isinstance(value, str) or not value:
+            raise CommandError(
+                "InvalidParams", f"Invalid value for {label}: menu value must be non-empty string.", 400
+            )
+        return value
+    if kind in {"VECTOR", "RGBA"}:
+        if not isinstance(value, list | tuple):
+            raise CommandError("InvalidParams", f"Invalid value for {label}: expected list.", 400)
+        if kind == "VECTOR":
+            if len(value) != 3:
+                raise CommandError(
+                    "InvalidParams", f"Invalid value for {label}: vector must have 3 numbers.", 400
+                )
+            expected_len = 3
+        else:
+            if len(value) not in {3, 4}:
+                raise CommandError(
+                    "InvalidParams", f"Invalid value for {label}: color must have 3 or 4 numbers.", 400
+                )
+            expected_len = 4
+        numbers: list[float] = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, int | float):
+                raise CommandError(
+                    "InvalidParams", f"Invalid value for {label}: elements must be numbers.", 400
+                )
+            number = float(item)
+            if not math.isfinite(number):
+                raise CommandError(
+                    "InvalidParams", f"Invalid value for {label}: elements must be finite.", 400
+                )
+            if kind == "RGBA" and not 0.0 <= number <= 1.0:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Invalid value for {label}: color elements must be in 0..1.",
+                    400,
+                )
+            numbers.append(number)
+        if kind == "RGBA" and len(numbers) == 3:
+            numbers.append(1.0)
+        if len(numbers) != expected_len:
+            raise CommandError("InvalidParams", f"Invalid value for {label}.", 400)
+        return numbers
+    raise CommandError(
+        "InvalidParams",
+        f"Invalid value for {label}: unsupported socket type '{kind}'.",
+        400,
+    )
+
+
+def _socket_value_json(value: Any) -> Any:
+    return _json_safe_socket_value(value)
 
 
 def set_node_input(params: dict[str, Any]) -> dict[str, Any]:
