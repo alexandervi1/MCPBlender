@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import struct
 import sys
 import tempfile
 import threading
@@ -13977,6 +13978,1627 @@ def case_cam_add_camera_constraint_types() -> None:
         raise AssertionError("add_camera_constraint changed edited mesh")
 
 
+def assert_light_aims_at(light: Any, target: Vector, label: str) -> None:
+    """Assert a light's local -Z points at world target via matrix_world."""
+    bpy.context.view_layer.update()
+    origin = light.matrix_world.translation
+    expected = (target - origin).normalized()
+    actual = (light.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+    if actual.dot(expected) < 0.999:
+        raise AssertionError(f"{label} aims {actual} instead of {expected}")
+
+
+def case_l9_a1_export_selected_empty() -> None:
+    """export_file selected_only with no selection errors before touching files."""
+    fresh_scene()
+    create_primitive_object("Unselected", "cube", (1.0, 1.0, 1.0))
+    for obj in bpy.data.objects:
+        obj.select_set(False)
+    bpy.context.view_layer.objects.active = None
+    for fmt in ("OBJ", "FBX", "GLTF", "GLB", "STL", "PLY", "ABC", "USD", "SVG", "DXF"):
+        existing = TEMP_DIR / f"a1_existing_{fmt}.dat"
+        payload = f"KEEP-{fmt}".encode()
+        existing.write_bytes(payload)
+        err = assert_error(
+            call("export_file", {"file_path": str(existing), "file_format": fmt,
+                                 "selected_only": True}),
+            "NoSelection",
+            f"a1 existing {fmt}",
+        )
+        if "select" not in str(err.get("message", "")).lower():
+            raise AssertionError(f"a1 unclear message: {err}")
+        if existing.read_bytes() != payload:
+            raise AssertionError(f"a1 overwrote existing file for {fmt}")
+        new_path = TEMP_DIR / f"a1_new_{fmt}.dat"
+        assert_error(
+            call("export_file", {"file_path": str(new_path), "file_format": fmt,
+                                 "selected_only": True}),
+            "NoSelection",
+            f"a1 new {fmt}",
+        )
+        if new_path.exists():
+            raise AssertionError(f"a1 created file with empty selection for {fmt}")
+
+
+def case_l9_a2_constraint_self_and_curve() -> None:
+    """add_camera_constraint rejects self target and FOLLOW_PATH non-curve."""
+    fresh_scene()
+    assert_ok(call("create_camera", {"name": "ConstraintSelfCam"}), "a2 camera")
+    create_primitive_object("ConstraintMesh", "cube", (1.0, 1.0, 1.0))
+    curve = bpy.data.curves.new("ConstraintCurveData", "CURVE")
+    curve_obj = bpy.data.objects.new("ConstraintCurve", curve)
+    bpy.context.scene.collection.objects.link(curve_obj)
+    for ctype in ("TRACK_TO", "COPY_ROTATION", "FOLLOW_PATH"):
+        err = assert_error(
+            call("add_camera_constraint", {"name": "ConstraintSelfCam",
+                                           "constraint_type": ctype,
+                                           "target_name": "ConstraintSelfCam"}),
+            "InvalidParams",
+            f"a2 self {ctype}",
+        )
+        message = str(err.get("message", "")).lower()
+        if "camera" not in message and "itself" not in message and "same" not in message:
+            raise AssertionError(f"a2 self error unclear: {err}")
+    err = assert_error(
+        call("add_camera_constraint", {"name": "ConstraintSelfCam",
+                                       "constraint_type": "FOLLOW_PATH",
+                                       "target_name": "ConstraintMesh"}),
+        "InvalidParams",
+        "a2 follow non-curve",
+    )
+    if "curve" not in str(err.get("message", "")).lower():
+        raise AssertionError(f"a2 curve error unclear: {err}")
+    cam = bpy.data.objects["ConstraintSelfCam"]
+    if len(cam.constraints) != 0:
+        raise AssertionError("a2 invalid constraints left data")
+    assert_ok(
+        call("add_camera_constraint", {"name": "ConstraintSelfCam",
+                                       "constraint_type": "FOLLOW_PATH",
+                                       "target_name": "ConstraintCurve"}),
+        "a2 valid follow",
+    )
+    if len(cam.constraints) != 1 or cam.constraints[0].target != curve_obj:
+        raise AssertionError("a2 valid follow constraint missing")
+    assert_error(
+        call("add_camera_constraint", {"name": "ConstraintSelfCam",
+                                       "constraint_type": "FOLLOW_PATH",
+                                       "target_name": "ConstraintMesh"}),
+        "InvalidParams",
+        "a2 follow non-curve repeat",
+    )
+    if len(cam.constraints) != 1 or cam.constraints[0].target != curve_obj:
+        raise AssertionError("a2 invalid repeat mutated constraint")
+
+
+def case_l9_create_light() -> None:
+    """create_light handles all types, color spaces, sizes, reuse and errors."""
+    fresh_scene()
+    cases = [
+        ("PointL4", "POINT", 0.25, "#808080", "shadow_soft_size"),
+        ("SunL4", "SUN", 0.12, [0.2, 0.4, 0.6], "angle"),
+        ("SpotL4", "SPOT", 0.15, "#ffffff", "shadow_soft_size"),
+        ("AreaL4", "AREA", 2.5, "#ff0000", "size"),
+    ]
+    for name, ltype, size, color, attr in cases:
+        res = assert_ok(
+            call("create_light", {
+                "name": name, "light_type": ltype,
+                "location": [1.0, 2.0, 3.0], "rotation": [0.1, 0.2, 0.3],
+                "energy": 123.0, "color": color, "size": size,
+            }),
+            f"create light {ltype}",
+        )
+        obj = bpy.data.objects[name]
+        if obj.type != "LIGHT" or obj.data.type != ltype:
+            raise AssertionError(f"light type mismatch {res}")
+        if not near(obj.location, (1.0, 2.0, 3.0)) or not near(obj.rotation_euler, (0.1, 0.2, 0.3)):
+            raise AssertionError(f"light transform mismatch {name}")
+        if abs(obj.data.energy - 123.0) > 1e-4:
+            raise AssertionError(f"light energy mismatch {name}")
+        if abs(getattr(obj.data, attr) - size) > 1e-4:
+            raise AssertionError(f"light size property {attr} mismatch {name}")
+        expected_color = hex_rgb_linear("#808080") if color == "#808080" else (
+            (0.2, 0.4, 0.6) if isinstance(color, list) else hex_rgb_linear(color)
+        )
+        if not near(obj.data.color, expected_color, 1e-3):
+            raise AssertionError(f"light color mismatch {name}: {list(obj.data.color)}")
+    default_res = assert_ok(
+        call("create_light", {"name": "LightDef4", "light_type": "POINT"}), "light defaults"
+    )
+    default = bpy.data.objects["LightDef4"]
+    if not near(default.location, (0.0, 0.0, 5.0)) or not near(
+        default.rotation_euler, (0.0, 0.0, 0.0)
+    ):
+        raise AssertionError(f"light defaults mismatch: {default_res}")
+    if abs(default.data.energy - 500.0) > 1e-4 or not near(default.data.color, (1.0, 1.0, 1.0)):
+        raise AssertionError("light default energy/color mismatch")
+    objects_before = len(bpy.data.objects)
+    lights_before = len(bpy.data.lights)
+    assert_ok(
+        call("create_light", {"name": "PointL4", "light_type": "POINT", "energy": 77.0}),
+        "light repeat",
+    )
+    if len(bpy.data.objects) != objects_before or len(bpy.data.lights) != lights_before:
+        raise AssertionError("repeating create_light accumulated lights")
+    if abs(bpy.data.objects["PointL4"].data.energy - 77.0) > 1e-4:
+        raise AssertionError("repeating create_light did not update")
+    create_primitive_object("NotALight4", "cube", (1.0, 1.0, 1.0))
+    assert_error(call("create_light", {"name": "NotALight4", "light_type": "POINT"}),
+                 "InvalidObjectType", "light name conflict")
+    for bad, expected in (
+        ({"name": "BadLight4", "light_type": "FISHEYE"}, "InvalidParams"),
+        ({"name": "BadLight4", "light_type": "POINT", "energy": -1.0}, "InvalidParams"),
+        ({"name": "BadLight4", "light_type": "POINT", "size": 0.0}, "InvalidParams"),
+        ({"name": "BadLight4", "light_type": "POINT", "color": "not-a-color"}, "InvalidColor"),
+        ({"name": "BadLight4", "light_type": "POINT", "location": [1.0, 2.0]}, "InvalidParams"),
+    ):
+        assert_error(call("create_light", bad), expected, f"light bad {bad}")
+        if "BadLight4" in bpy.data.objects:
+            raise AssertionError(f"bad light created object: {bad}")
+    edited = create_cube("LightEdited4")
+    snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "LightEdited4"}), "edit light test")
+    assert_ok(
+        call("create_light", {"name": "EditLight4", "light_type": "AREA"}),
+        "light during edit",
+    )
+    if mesh_snapshot(bpy.data.objects["LightEdited4"]) != snapshot:
+        raise AssertionError("create_light changed edited mesh")
+
+
+def case_l9_set_light_property() -> None:
+    """set_light_property validates paths/types/ranges and reports old_value."""
+    fresh_scene()
+    assert_ok(call("create_light", {"name": "PropLight4", "light_type": "POINT"}), "prop light")
+    light_obj = bpy.data.objects["PropLight4"]
+    res = assert_ok(
+        call(
+            "set_light_property",
+            {"name": "PropLight4", "property_name": "energy", "value": 250.0},
+        ),
+        "set light energy",
+    )
+    if abs(light_obj.data.energy - 250.0) > 1e-4 or abs(res.get("old_value", -1) - 500.0) > 1e-4:
+        raise AssertionError(f"light energy old/value mismatch: {res}")
+    if abs(res.get("value", -1) - 250.0) > 1e-4:
+        raise AssertionError(f"light energy value mismatch: {res}")
+    assert_ok(call("set_light_property", {"name": "PropLight4", "property_name": "color",
+                                          "value": [0.2, 0.4, 0.6]}), "light color list")
+    if not near(light_obj.data.color, (0.2, 0.4, 0.6)):
+        raise AssertionError("light color list not applied")
+    assert_ok(call("set_light_property", {"name": "PropLight4", "property_name": "color",
+                                          "value": "#808080"}), "light color hex")
+    if not near(light_obj.data.color, hex_rgb_linear("#808080"), 1e-3):
+        raise AssertionError("light color hex not linearized")
+    assert_ok(call("set_light_property", {"name": "PropLight4", "property_name": "shadow_soft_size",
+                                          "value": 0.4}), "light soft size")
+    assert_ok(call("set_light_property", {"name": "PropLight4", "property_name": "use_shadow",
+                                          "value": False}), "light shadow")
+    if abs(light_obj.data.shadow_soft_size - 0.4) > 1e-4 or light_obj.data.use_shadow:
+        raise AssertionError("light property changes not applied")
+    before_energy = light_obj.data.energy
+    before_color = list(light_obj.data.color)
+    readonly = readonly_property_name(light_obj.data)
+    for params, expected in (
+        ({"name": "PropLight4", "property_name": "no_such_prop", "value": 1}, "InvalidParams"),
+        ({"name": "PropLight4", "property_name": readonly, "value": False}, "InvalidParams"),
+        ({"name": "PropLight4", "property_name": "energy", "value": -5.0}, "InvalidParams"),
+        ({"name": "PropLight4", "property_name": "energy", "value": "bright"}, "InvalidParams"),
+        (
+            {"name": "PropLight4", "property_name": "color", "value": [2.0, 0.0, 0.0]},
+            "InvalidParams",
+        ),
+        (
+            {"name": "PropLight4", "property_name": "color", "value": "not-a-color"},
+            "InvalidColor",
+        ),
+        (
+            {"name": "PropLight4", "property_name": "shadow_soft_size", "value": -1.0},
+            "InvalidParams",
+        ),
+    ):
+        err = assert_error(
+            call("set_light_property", params), expected, f"light bad {params['property_name']}"
+        )
+        if not str(err.get("message", "")).strip():
+            raise AssertionError("light bad property error empty")
+    if (
+        abs(light_obj.data.energy - before_energy) > 1e-4
+        or list(light_obj.data.color) != before_color
+    ):
+        raise AssertionError("invalid set_light_property left changes")
+    assert_error(call("set_light_property", {"name": "MissingLight4", "property_name": "energy",
+                                             "value": 1.0}), "ObjectNotFound", "light missing")
+    create_primitive_object("NotLightProp4", "cube", (1.0, 1.0, 1.0))
+    assert_error(call("set_light_property", {"name": "NotLightProp4", "property_name": "energy",
+                                             "value": 1.0}), "InvalidObjectType", "light nonlight")
+    edited = create_cube("LightPropEdited4")
+    snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "LightPropEdited4"}), "edit light prop")
+    assert_ok(call("set_light_property", {"name": "PropLight4", "property_name": "energy",
+                                          "value": 300.0}), "light prop edit")
+    if mesh_snapshot(bpy.data.objects["LightPropEdited4"]) != snapshot:
+        raise AssertionError("set_light_property changed edited mesh")
+
+
+def case_l9_delete_and_list_lights() -> None:
+    """delete_light validates types/orphans; list_lights is read-only and complete."""
+    fresh_scene()
+    assert_ok(
+        call("create_light", {"name": "ListLightA4", "light_type": "POINT", "energy": 111.0}),
+        "list a",
+    )
+    assert_ok(
+        call("create_light", {"name": "ListLightB4", "light_type": "SUN", "energy": 2.5}),
+        "list b",
+    )
+    create_primitive_object("ListCube4", "cube", (1.0, 1.0, 1.0))
+    frame_before = bpy.context.scene.frame_current
+    assert_ok(call("enter_edit_mode", {"name": "ListCube4"}), "edit list lights")
+    selected_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_before = bpy.context.view_layer.objects.active.name
+    lights = assert_ok(call("list_lights", {}), "list lights")
+    if not isinstance(lights, list) or {entry["name"] for entry in lights} != {
+        "ListLightA4",
+        "ListLightB4",
+    }:
+        raise AssertionError(f"list_lights mismatch: {lights}")
+    entry = next(item for item in lights if item["name"] == "ListLightA4")
+    if entry.get("light_type") != "POINT" or abs(entry.get("energy", 0.0) - 111.0) > 1e-4:
+        raise AssertionError(f"list_lights details missing: {entry}")
+    if not isinstance(entry.get("color"), list):
+        raise AssertionError(f"list_lights color missing: {entry}")
+    if bpy.context.object.mode != "EDIT" or bpy.context.object.name != active_before:
+        raise AssertionError("list_lights changed mode/active")
+    if sorted(obj.name for obj in bpy.context.selected_objects) != selected_before:
+        raise AssertionError("list_lights changed selection")
+    if bpy.context.scene.frame_current != frame_before:
+        raise AssertionError("list_lights changed frame")
+    assert_ok(call("exit_edit_mode", {}), "exit list edit")
+    assert_ok(call("delete_light", {"name": "ListLightA4"}), "delete light")
+    if "ListLightA4" in bpy.data.objects or "ListLightA4" in bpy.data.lights:
+        raise AssertionError("delete_light left object/data")
+    if "ListLightB4" not in bpy.data.objects or "ListLightB4" not in bpy.data.lights:
+        raise AssertionError("delete_light removed other light")
+    assert_error(
+        call("delete_light", {"name": "ListLightA4"}), "ObjectNotFound", "delete missing light"
+    )
+    err = assert_error(
+        call("delete_light", {"name": "ListCube4"}), "InvalidObjectType", "delete nonlight"
+    )
+    if not str(err.get("message", "")).strip() or "ListCube4" not in bpy.data.objects:
+        raise AssertionError("delete_light nonlight behaviour mismatch")
+
+
+def case_l9_lighting_rigs() -> None:
+    """Three-point, HDRI and studio helpers validate targets, aim world and repeat."""
+    fresh_scene()
+    parent = create_primitive_object("TPParent4", "cube", (1.0, 1.0, 1.0))
+    parent.location = (2.0, 1.0, 3.0)
+    parent.rotation_euler = (0.2, 0.3, 0.4)
+    parent.scale = (2.0, 2.0, 2.0)
+    target = create_primitive_object("TPTarget4", "cube", (1.0, 1.0, 1.0))
+    target.parent = parent
+    target.location = (0.5, 0.2, 0.1)
+    bpy.context.view_layer.update()
+    target_world = target.matrix_world.translation.copy()
+    assert_ok(call("create_light", {"name": "UserKeepLight4", "light_type": "POINT"}), "user light")
+    res = assert_ok(
+        call("create_three_point_lighting", {
+            "target_object": "TPTarget4", "distance": 6.0,
+            "key_energy": 700.0, "fill_energy": 400.0, "rim_energy": 350.0,
+        }),
+        "three point",
+    )
+    for key in ("Key_Light", "Fill_Light", "Rim_Light"):
+        if key not in bpy.data.objects:
+            raise AssertionError(f"three point missing {key}: {res}")
+        light_obj = bpy.data.objects[key]
+        if light_obj.type != "LIGHT":
+            raise AssertionError(f"three point {key} not light")
+        assert_light_aims_at(light_obj, target_world, f"three point {key}")
+    if abs(bpy.data.objects["Key_Light"].data.energy - 700.0) > 1e-4:
+        raise AssertionError("three point key energy mismatch")
+    if "UserKeepLight4" not in bpy.data.objects:
+        raise AssertionError("three point removed user light")
+    count_before = len(bpy.data.objects)
+    light_count_before = len(bpy.data.lights)
+    assert_ok(
+        call("create_three_point_lighting", {
+            "target_object": "TPTarget4", "distance": 4.0,
+            "key_energy": 200.0, "fill_energy": 150.0, "rim_energy": 100.0,
+        }),
+        "three point repeat",
+    )
+    if len(bpy.data.objects) != count_before or len(bpy.data.lights) != light_count_before:
+        raise AssertionError("repeating three point accumulated lights")
+    if abs(bpy.data.objects["Key_Light"].data.energy - 200.0) > 1e-4:
+        raise AssertionError("three point repeat did not update")
+    assert_light_aims_at(bpy.data.objects["Key_Light"], target_world, "three point key repeat")
+    count_before = len(bpy.data.objects)
+    assert_error(
+        call("create_three_point_lighting", {"target_object": "MissingTP4"}),
+        "ObjectNotFound",
+        "tp missing",
+    )
+    assert_error(
+        call("create_three_point_lighting", {"target_object": "TPTarget4", "distance": 0.0}),
+        "InvalidParams",
+        "tp distance",
+    )
+    if len(bpy.data.objects) != count_before:
+        raise AssertionError("three point error created lights")
+    # HDRI lighting
+    world = bpy.data.worlds.new("HDRIWorld4")
+    bpy.context.scene.world = world
+    world.use_nodes = True
+    world.node_tree.nodes.clear()
+    world.node_tree.nodes.new("ShaderNodeValue").name = "UserWorld4"
+    png = write_png("l9_hdri.png")
+    hdri = assert_ok(call("create_hdri_lighting", {"hdri_path": png, "strength": 0.6,
+                                                   "rotation": 0.7}), "hdri lighting")
+    assert_removed_node_warning(hdri, "UserWorld4", "hdri")
+    nodes = world.node_tree.nodes
+    mapping = nodes.get("HDRI Mapping")
+    environment = nodes.get("HDRI Environment")
+    background = nodes.get("HDRI Background")
+    if mapping is None or environment is None or background is None:
+        raise AssertionError(f"hdri nodes missing: {[n.name for n in nodes]}")
+    if abs(mapping.inputs["Rotation"].default_value[2] - 0.7) > 1e-4:
+        raise AssertionError("hdri rotation not applied")
+    if abs(background.inputs["Strength"].default_value - 0.6) > 1e-4:
+        raise AssertionError("hdri strength not applied")
+    image_count = len(bpy.data.images)
+    node_count = len(nodes)
+    repeat = assert_ok(call("create_hdri_lighting", {"hdri_path": png, "strength": 0.3,
+                                                     "rotation": 1.1}), "hdri repeat")
+    if (
+        repeat.get("warnings")
+        or len(bpy.data.images) != image_count
+        or len(world.node_tree.nodes) != node_count
+    ):
+        raise AssertionError("hdri repeat accumulated or warned")
+    snapshot_nodes = [node.name for node in world.node_tree.nodes]
+    snapshot_strength = world.node_tree.nodes["HDRI Background"].inputs["Strength"].default_value
+    assert_error(
+        call("create_hdri_lighting", {"hdri_path": str(TEMP_DIR / "missing_hdri.exr")}),
+        "HDRILoadFailed",
+        "hdri missing",
+    )
+    if [node.name for node in world.node_tree.nodes] != snapshot_nodes:
+        raise AssertionError("missing HDRI changed world nodes")
+    background_strength = world.node_tree.nodes["HDRI Background"].inputs["Strength"].default_value
+    if abs(background_strength - snapshot_strength) > 1e-4:
+        raise AssertionError("missing HDRI changed strength")
+    assert_error(call("create_hdri_lighting", {"hdri_path": png, "strength": -1.0}),
+                 "InvalidParams", "hdri bad strength")
+    # Studio setup
+    fresh_scene()
+    subject = create_primitive_object("StudioSubject4", "cube", (1.0, 1.0, 1.0))
+    subject.location = (1.0, 2.0, 0.0)
+    assert_ok(call("create_camera", {"name": "StudioCam4"}), "studio camera")
+    assert_ok(
+        call("create_light", {"name": "StudioUserLight4", "light_type": "POINT"}),
+        "studio user light",
+    )
+    create_primitive_object("BadStudioCamObj4", "cube", (1.0, 1.0, 1.0))
+    baseline_names = set(bpy.data.objects.keys())
+    baseline_collections = set(bpy.data.materials.keys())
+    baseline_meshes = set(bpy.data.meshes.keys())
+    for bad in (
+        {"backdrop_name": "BadStudio4", "target_object": "MissingStudioTarget4"},
+        {"backdrop_name": "BadStudio4", "camera_name": "MissingStudioCam4"},
+        {"backdrop_name": "BadStudio4", "camera_name": "BadStudioCamObj4"},
+        {"backdrop_name": "BadStudio4", "target_object": "StudioSubject4",
+         "view_transform": "BAD_VIEW"},
+        {"backdrop_name": "BadStudio4", "backdrop_size": 0.0},
+    ):
+        if bad.get("camera_name") == "BadStudioCamObj4":
+            expected = "InvalidObjectType"
+        elif "backdrop_size" in bad or "view_transform" in bad:
+            expected = "InvalidParams"
+        else:
+            expected = "ObjectNotFound"
+        assert_error(call("setup_studio_backdrop_and_lighting", bad), expected, f"studio bad {bad}")
+        if (
+            set(bpy.data.objects.keys()) != baseline_names
+            or set(bpy.data.materials.keys()) != baseline_collections
+        ):
+            raise AssertionError(f"studio error left objects/materials: {bad}")
+        if set(bpy.data.meshes.keys()) != baseline_meshes:
+            raise AssertionError(f"studio error left meshes: {bad}")
+    studio_res = assert_ok(
+        call("setup_studio_backdrop_and_lighting", {
+            "backdrop_name": "StudioCyc4", "backdrop_size": 6.0, "backdrop_curve_radius": 1.0,
+            "backdrop_color": "#808080", "target_object": "StudioSubject4",
+            "light_distance": 5.0, "key_size": 2.0, "key_size_y": 1.0, "key_energy": 700.0,
+            "fill_size": 3.0, "fill_energy": 400.0, "rim_size": 1.5, "rim_energy": 350.0,
+            "camera_name": "StudioCam4", "aperture_fstop": 4.0,
+            "view_transform": "AgX", "look": "AgX - Medium High Contrast",
+        }),
+        "studio setup",
+    )
+    backdrop = bpy.data.objects["StudioCyc4"]
+    if backdrop.type != "MESH" or len(backdrop.data.materials) != 1:
+        raise AssertionError("studio backdrop mesh/material missing")
+    if not near(backdrop.data.materials[0].diffuse_color[:3], hex_rgb_linear("#808080"), 1e-3):
+        raise AssertionError("studio backdrop color mismatch")
+    bev = backdrop.modifiers.get("Curve_Bevel")
+    if bev is None or abs(bev.width - 1.0) > 1e-4:
+        raise AssertionError("studio backdrop bevel missing")
+    if "StudioUserLight4" not in bpy.data.objects:
+        raise AssertionError("studio removed user light")
+    target_world = subject.matrix_world.translation.copy()
+    for name, energy in (("Studio_Key", 700.0), ("Studio_Fill", 400.0), ("Studio_Rim", 350.0)):
+        if name not in bpy.data.objects:
+            raise AssertionError(f"studio light missing: {name}")
+        assert_light_aims_at(bpy.data.objects[name], target_world, f"studio {name}")
+        if abs(bpy.data.objects[name].data.energy - energy) > 1e-4:
+            raise AssertionError(f"studio light energy mismatch: {name}")
+    cam = bpy.data.objects["StudioCam4"]
+    if bpy.context.scene.camera != cam or not cam.data.dof.use_dof:
+        raise AssertionError("studio camera/dof not configured")
+    if abs(cam.data.dof.aperture_fstop - 4.0) > 1e-4 or cam.data.dof.focus_object != subject:
+        raise AssertionError("studio camera dof values mismatch")
+    vs = bpy.context.scene.view_settings
+    if vs.view_transform != "AgX" or vs.look != "AgX - Medium High Contrast":
+        raise AssertionError(f"studio view settings mismatch: {studio_res}")
+    if not bpy.context.scene.eevee:
+        raise AssertionError("studio eevee missing")
+    counts = (len(bpy.data.objects), len(bpy.data.materials), len(bpy.data.meshes),
+              len(bpy.data.lights), len(bpy.data.cameras), len(cam.constraints))
+    assert_ok(
+        call("setup_studio_backdrop_and_lighting", {
+            "backdrop_name": "StudioCyc4", "backdrop_size": 8.0, "backdrop_curve_radius": 1.5,
+            "backdrop_color": "#ff0000", "target_object": "StudioSubject4",
+            "light_distance": 7.0, "key_size": 2.5, "key_size_y": 1.5, "key_energy": 500.0,
+            "fill_size": 3.5, "fill_energy": 300.0, "rim_size": 1.0, "rim_energy": 250.0,
+            "camera_name": "StudioCam4", "aperture_fstop": 5.6,
+            "view_transform": "AgX", "look": "AgX - Medium High Contrast",
+        }),
+        "studio repeat",
+    )
+    counts_after = (len(bpy.data.objects), len(bpy.data.materials), len(bpy.data.meshes),
+                    len(bpy.data.lights), len(bpy.data.cameras), len(cam.constraints))
+    if counts_after != counts:
+        raise AssertionError(f"studio repeat accumulated data: {counts} -> {counts_after}")
+    if abs(cam.data.dof.aperture_fstop - 5.6) > 1e-4:
+        raise AssertionError("studio repeat did not update camera")
+    assert_light_aims_at(bpy.data.objects["Studio_Key"], target_world, "studio repeat key")
+    edited = create_cube("StudioEdited4")
+    snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "StudioEdited4"}), "edit studio")
+    assert_ok(call("setup_studio_backdrop_and_lighting", {
+        "backdrop_name": "StudioCyc4", "target_object": "StudioSubject4",
+        "camera_name": "StudioCam4",
+    }), "studio during edit")
+    if mesh_snapshot(bpy.data.objects["StudioEdited4"]) != snapshot:
+        raise AssertionError("setup_studio changed edited mesh")
+
+
+def png_dimensions(path: Path) -> tuple[int, int]:
+    """Validate a PNG signature and return (width, height)."""
+    data = path.read_bytes()
+    if len(data) < 24 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise AssertionError(f"not a PNG file: {path}")
+    return int(struct.unpack(">I", data[16:20])[0]), int(struct.unpack(">I", data[20:24])[0])
+
+
+def setup_l9_render_scene(cam_name: str) -> Any:
+    """Create a minimal 64x64 1-sample Cycles scene for render tests."""
+    create_primitive_object("RenderCube4", "cube", (2.0, 2.0, 2.0))
+    assert_ok(call("create_camera", {"name": cam_name, "location": [0.0, -4.0, 2.0]}),
+              "render setup camera")
+    assert_ok(call("point_camera_at", {"name": cam_name, "target_location": [0.0, 0.0, 0.0]}),
+              "render setup aim")
+    scene = bpy.context.scene
+    scene.camera = bpy.data.objects[cam_name]
+    scene.render.engine = "CYCLES"
+    scene.cycles.samples = 1
+    scene.cycles.device = "CPU"
+    scene.cycles.use_denoising = False
+    scene.render.resolution_x = 64
+    scene.render.resolution_y = 64
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.media_type = "IMAGE"
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGBA"
+    scene.render.image_settings.color_depth = "8"
+    assert_ok(call("create_light", {"name": "RenderKey4", "light_type": "POINT",
+                                    "location": [2.0, -2.0, 4.0], "energy": 1000.0}),
+              "render setup light")
+    scene.frame_set(1)
+    return scene
+
+
+def case_l9_set_render_engine() -> None:
+    """set_render_engine maps aliases, reports GPU/CPU truthfully and validates."""
+    fresh_scene()
+    scene = bpy.context.scene
+    res = assert_ok(call("set_render_engine", {"engine": "EEVEE"}), "engine eevee")
+    if scene.render.engine != "BLENDER_EEVEE" or res.get("engine") != "BLENDER_EEVEE":
+        raise AssertionError(f"EEVEE alias mismatch: {res}")
+    for alias in ("BLENDER_EEVEE_NEXT", "WORKBENCH", "BLENDER_WORKBENCH"):
+        assert_ok(call("set_render_engine", {"engine": alias}), f"engine alias {alias}")
+    if scene.render.engine != "BLENDER_WORKBENCH":
+        raise AssertionError("workbench alias mismatch")
+    assert_ok(call("set_render_engine", {"engine": "CYCLES", "device": "CPU"}), "engine cycles cpu")
+    if scene.render.engine != "CYCLES" or scene.cycles.device != "CPU":
+        raise AssertionError("cycles cpu not applied")
+    assert_error(call("set_render_engine", {"engine": "NOT_ENGINE"}), "InvalidParams", "engine bad")
+    assert_error(call("set_render_engine", {"engine": "CYCLES", "device": "TPU"}),
+                 "InvalidParams", "engine bad device")
+    assert_error(call("set_render_engine", {"engine": "EEVEE", "device": "GPU"}),
+                 "InvalidParams", "engine noncycles gpu")
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    prefs.refresh_devices()
+    saved_uses = [(device, bool(device.use)) for device in prefs.devices]
+    try:
+        for device, _ in saved_uses:
+            device.use = False
+        no_gpu = call("set_render_engine", {"engine": "CYCLES", "device": "GPU"})
+        if no_gpu.get("success") is False:
+            message = str(no_gpu.get("message", "")).lower()
+            if "gpu" not in message or "cpu" not in message:
+                raise AssertionError(f"no-GPU error unclear: {no_gpu}")
+        else:
+            result = no_gpu.get("result", {})
+            if result.get("device") == "GPU" or scene.cycles.device == "GPU":
+                raise AssertionError(f"claimed GPU without devices: {no_gpu}")
+            if not str(result.get("warning", "")).lower().count("gpu"):
+                raise AssertionError(f"no-GPU warning missing: {no_gpu}")
+    finally:
+        for device, use in saved_uses:
+            device.use = use
+    create_primitive_object("EngineEdited4", "cube", (1.0, 1.0, 1.0))
+    snapshot = mesh_snapshot(bpy.data.objects["EngineEdited4"])
+    assert_ok(call("enter_edit_mode", {"name": "EngineEdited4"}), "edit engine")
+    assert_ok(call("set_render_engine", {"engine": "CYCLES", "device": "CPU"}), "engine edit")
+    if mesh_snapshot(bpy.data.objects["EngineEdited4"]) != snapshot:
+        raise AssertionError("set_render_engine changed edited mesh")
+
+
+def case_l9_render_settings_tools() -> None:
+    """Resolution, output compatibility, Cycles samples and EEVEE settings."""
+    fresh_scene()
+    scene = bpy.context.scene
+    res = assert_ok(call("set_render_resolution", {"width": 800, "height": 600, "percentage": 50}),
+                    "render resolution")
+    resolution_state = (
+        scene.render.resolution_x,
+        scene.render.resolution_y,
+        scene.render.resolution_percentage,
+    )
+    if resolution_state != (800, 600, 50):
+        raise AssertionError(f"resolution mismatch: {res}")
+    assert_ok(call("set_render_resolution", {"width": 64, "height": 64}), "resolution defaults")
+    if scene.render.resolution_percentage != 100:
+        raise AssertionError("resolution default percentage mismatch")
+    old_res = (
+        scene.render.resolution_x,
+        scene.render.resolution_y,
+        scene.render.resolution_percentage,
+    )
+    for bad in (
+        {"width": 0, "height": 64},
+        {"width": 64, "height": 0},
+        {"width": 64, "height": 64, "percentage": 0},
+        {"width": "wide", "height": 64},
+    ):
+        assert_error(call("set_render_resolution", bad), "InvalidParams", f"resolution bad {bad}")
+    resolution_after = (
+        scene.render.resolution_x,
+        scene.render.resolution_y,
+        scene.render.resolution_percentage,
+    )
+    if resolution_after != old_res:
+        raise AssertionError("invalid resolution changed settings")
+    out_dir = TEMP_DIR / "l9_output_dir"
+    out_path = str(out_dir / "still_")
+    out_res = assert_ok(call("set_render_output", {
+        "output_path": out_path, "file_format": "PNG", "color_mode": "RGBA",
+        "color_depth": "16", "compression": 60,
+    }), "render output png")
+    if not out_dir.is_dir() or scene.render.filepath != out_path:
+        raise AssertionError(f"render output directory/path mismatch: {out_res}")
+    im = scene.render.image_settings
+    if (im.file_format, im.color_mode, im.color_depth, im.compression) != ("PNG", "RGBA", "16", 60):
+        raise AssertionError("PNG output settings mismatch")
+    if out_res.get("directory_created") is not True:
+        raise AssertionError(f"directory_created not reported: {out_res}")
+    snapshot_out = (scene.render.filepath, im.media_type, im.file_format, im.color_mode,
+                    im.color_depth, im.compression)
+    for bad in (
+        {"output_path": out_path, "file_format": "PNG", "color_mode": "RGBA", "color_depth": "32"},
+        {"output_path": out_path, "file_format": "JPEG", "color_mode": "RGBA", "color_depth": "8"},
+        {"output_path": out_path, "file_format": "JPEG", "color_mode": "RGB", "color_depth": "16"},
+        {
+            "output_path": out_path, "file_format": "OPEN_EXR",
+            "color_mode": "RGBA", "color_depth": "8",
+        },
+        {"output_path": out_path, "file_format": "BMP", "color_mode": "RGB", "color_depth": "16"},
+        {"output_path": out_path, "file_format": "NOTFMT"},
+    ):
+        err = assert_error(call("set_render_output", bad), "InvalidParams", f"output bad {bad}")
+        if not str(err.get("message", "")).strip():
+            raise AssertionError("render output bad error empty")
+        current = (scene.render.filepath, im.media_type, im.file_format, im.color_mode,
+                   im.color_depth, im.compression)
+        if current != snapshot_out:
+            raise AssertionError(f"incompatible output changed settings: {bad} -> {current}")
+    mp4 = assert_ok(call("set_render_output", {
+        "output_path": str(out_dir / "movie.mp4"), "file_format": "MP4",
+        "color_mode": "RGB", "color_depth": "8",
+    }), "render output mp4")
+    if (
+        im.media_type != "VIDEO"
+        or im.file_format != "FFMPEG"
+        or scene.render.ffmpeg.format != "MPEG4"
+    ):
+        raise AssertionError(f"MP4 mapping mismatch: {mp4}")
+    cycles_res = assert_ok(call("set_cycles_samples", {"render_samples": 1, "viewport_samples": 2,
+                                                       "use_denoising": True}), "cycles samples")
+    if (
+        scene.cycles.samples != 1
+        or scene.cycles.preview_samples != 2
+        or not scene.cycles.use_denoising
+    ):
+        raise AssertionError(f"cycles samples mismatch: {cycles_res}")
+    assert_error(call("set_cycles_samples", {"render_samples": 0}), "InvalidParams", "samples zero")
+    assert_error(call("set_cycles_samples", {"render_samples": 1, "viewport_samples": 0}),
+                 "InvalidParams", "samples viewport zero")
+    assert_error(call("set_cycles_samples", {"render_samples": 1, "use_denoising": "yes"}),
+                 "InvalidParams", "samples bool type")
+    assert_ok(call("set_render_engine", {"engine": "EEVEE"}), "eevee for settings")
+    eevee = assert_ok(call("set_eevee_settings", {
+        "ambient_occlusion": True, "bloom": True, "shadows": True,
+        "screen_space_reflections": True, "settings": {"shadow_ray_count": 2},
+    }), "eevee settings")
+    if not isinstance(eevee.get("applied"), dict) or not isinstance(eevee.get("unsupported"), dict):
+        raise AssertionError(f"eevee applied/unsupported missing: {eevee}")
+    if "shadows" not in eevee["applied"] or "bloom" not in eevee["unsupported"]:
+        raise AssertionError(f"eevee settings classification mismatch: {eevee}")
+    if "ambient_occlusion" not in eevee["unsupported"]:
+        raise AssertionError(f"ambient_occlusion should be unsupported in 5.3: {eevee}")
+    if not scene.eevee.use_shadows or scene.eevee.shadow_ray_count != 2:
+        raise AssertionError("eevee settings not applied")
+    if hasattr(scene.eevee, "use_raytracing") and not scene.eevee.use_raytracing:
+        raise AssertionError("screen_space_reflections/raytracing mapping not applied")
+    assert_error(call("set_eevee_settings", {"settings": {"not_a_setting": 1}}),
+                 "InvalidParams", "eevee bad setting")
+    assert_error(
+        call("set_eevee_settings", {"settings": "bad"}), "InvalidParams", "eevee settings type"
+    )
+    # Color management
+    cm = assert_ok(call("set_color_management", {
+        "display_device": "sRGB", "view_transform": "AgX",
+        "look": "AgX - Medium High Contrast", "exposure": 0.5, "gamma": 1.2,
+    }), "color management")
+    vs = scene.view_settings
+    if (
+        vs.view_transform != "AgX"
+        or vs.look != "AgX - Medium High Contrast"
+        or not near((vs.exposure, vs.gamma), (0.5, 1.2), 1e-4)
+    ):
+        raise AssertionError(f"color management mismatch: {cm}")
+    cm_snapshot = (
+        scene.display_settings.display_device,
+        vs.view_transform,
+        vs.look,
+        vs.exposure,
+        vs.gamma,
+    )
+    err = assert_error(call("set_color_management", {"view_transform": "BAD_VIEW"}),
+                       "InvalidParams", "color bad view")
+    if "AgX" not in str(err.get("message", "")) and "Filmic" not in str(err.get("message", "")):
+        raise AssertionError(f"bad view error missing options: {err}")
+    err = assert_error(call("set_color_management", {"look": "BAD_LOOK"}),
+                       "InvalidParams", "color bad look")
+    if "AgX" not in str(err.get("message", "")):
+        raise AssertionError(f"bad look error missing options: {err}")
+    assert_error(call("set_color_management", {"display_device": "BAD_DISPLAY"}),
+                 "InvalidParams", "color bad display")
+    current_cm = (
+        scene.display_settings.display_device,
+        vs.view_transform,
+        vs.look,
+        vs.exposure,
+        vs.gamma,
+    )
+    if current_cm != cm_snapshot:
+        raise AssertionError(f"bad color management changed state: {current_cm}")
+    assert_error(call("set_color_management", {"gamma": 0.0}), "InvalidParams", "color gamma zero")
+    assert_ok(
+        call("set_color_management", {
+            "view_transform": "Filmic", "look": "None", "exposure": 0.0, "gamma": 1.0,
+        }),
+        "color management filmic",
+    )
+    if vs.view_transform != "Filmic" or vs.look != "None":
+        raise AssertionError("Filmic/None color management mismatch")
+    # Renderer effects classification
+    assert_ok(call("set_render_engine", {"engine": "EEVEE"}), "eevee for effects")
+    effects = assert_ok(call("set_renderer_effects", {
+        "bloom": True, "ambient_occlusion": True, "raytracing": False,
+        "screen_space_reflections": False,
+    }), "renderer effects")
+    if not isinstance(effects.get("applied"), dict) or not isinstance(
+        effects.get("unsupported"), dict
+    ):
+        raise AssertionError(f"renderer applied/unsupported missing: {effects}")
+    if hasattr(scene.eevee, "use_raytracing") and scene.eevee.use_raytracing:
+        raise AssertionError("renderer raytracing false not applied")
+    bloom_value = effects.get("bloom")
+    if not (
+        isinstance(bloom_value, str)
+        and ("compositor" in bloom_value.lower() or "unavailable" in bloom_value.lower()
+             or "failed" in bloom_value.lower() or "unsupported" in bloom_value.lower())
+    ):
+        raise AssertionError(f"bloom response not explicit: {bloom_value!r}")
+    applied_keys = set(effects["applied"])
+    unsupported_keys = set(effects["unsupported"])
+    if applied_keys & unsupported_keys:
+        raise AssertionError("renderer effect both applied and unsupported")
+    if not ({"bloom", "ambient_occlusion", "raytracing"} <= applied_keys | unsupported_keys):
+        raise AssertionError(f"renderer effects keys missing: {effects}")
+    assert_ok(call("set_renderer_effects", {"raytracing": True, "ambient_occlusion": False,
+                                             "bloom": False}), "renderer repeat")
+    if hasattr(scene.eevee, "use_raytracing") and not scene.eevee.use_raytracing:
+        raise AssertionError("renderer raytracing true not applied")
+    edited = create_cube("SettingsEdited4")
+    snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "SettingsEdited4"}), "edit settings")
+    assert_ok(call("set_render_resolution", {"width": 64, "height": 64}), "settings during edit")
+    if mesh_snapshot(bpy.data.objects["SettingsEdited4"]) != snapshot:
+        raise AssertionError("render settings changed edited mesh")
+
+
+def case_l9_render_image_and_animation() -> None:
+    """render_image/render_animation write real files, preserve state and report wait."""
+    fresh_scene()
+    scene = setup_l9_render_scene("RenderCam4")
+    old_path = str(TEMP_DIR / "old_render_path_")
+    scene.render.filepath = old_path
+    scene.frame_start = 1
+    scene.frame_end = 10
+    scene.frame_set(3)
+    old_format = scene.render.image_settings.file_format
+    still = TEMP_DIR / "l9_still.png"
+    res = assert_ok(call("render_image", {
+        "output_path": str(still), "write_still": True, "use_viewport": False, "wait": False,
+    }), "render image")
+    if not still.exists() or still.stat().st_size == 0:
+        raise AssertionError(f"render_image file missing: {res}")
+    if png_dimensions(still) != (64, 64):
+        raise AssertionError(f"render_image dimensions mismatch: {png_dimensions(still)}")
+    if scene.render.filepath != old_path or scene.render.image_settings.file_format != old_format:
+        raise AssertionError("render_image changed output path/format permanently")
+    if res.get("waited") is not True or res.get("wait_requested") is not False:
+        raise AssertionError(f"render_image wait metadata missing: {res}")
+    if "synchronous" not in str(res.get("wait_note", "")).lower():
+        raise AssertionError(f"render_image wait note missing: {res}")
+    if res.get("filepath") != str(still):
+        raise AssertionError(f"render_image filepath mismatch: {res}")
+    viewport_raw = call(
+        "render_image", {"output_path": str(TEMP_DIR / "vp.png"), "use_viewport": True}
+    )
+    viewport = assert_error(viewport_raw, "ViewportRenderUnavailable", "render_image viewport")
+    if "background" not in str(viewport.get("message", "")).lower():
+        raise AssertionError(f"render_image viewport error unclear: {viewport_raw}")
+    if (TEMP_DIR / "vp.png").exists():
+        raise AssertionError("render_image use_viewport created file in background")
+    # render_animation: exactly frames 5 and 6, restore state and report wait
+    anim_dir = TEMP_DIR / "l9_anim"
+    anim_dir.mkdir(exist_ok=True)
+    prefix = str(anim_dir / "frame_")
+    before_current = scene.frame_current
+    anim = assert_ok(call("render_animation", {
+        "output_path": prefix, "start_frame": 5, "end_frame": 6, "wait": False,
+    }), "render animation")
+    files = sorted(anim_dir.glob("frame_*.png"))
+    if (
+        len(files) != 2
+        or not any("0005" in f.name for f in files)
+        or not any("0006" in f.name for f in files)
+    ):
+        raise AssertionError(f"render_animation frames mismatch: {[f.name for f in files]}")
+    if scene.frame_start != 1 or scene.frame_end != 10 or scene.frame_current != before_current:
+        raise AssertionError("render_animation did not restore range/current frame")
+    if scene.render.filepath != old_path:
+        raise AssertionError("render_animation did not restore filepath")
+    if anim.get("frames_rendered") != 2 or anim.get("wait_requested") is not False:
+        raise AssertionError(f"render_animation metadata mismatch: {anim}")
+    if "synchronous" not in str(anim.get("wait_note", "")).lower():
+        raise AssertionError(f"render_animation wait note missing: {anim}")
+    # no-camera failure restores state and creates no files
+    scene.camera = None
+    before_state = (scene.frame_start, scene.frame_end, scene.frame_current, scene.render.filepath)
+    assert_error(call("render_image", {"output_path": str(TEMP_DIR / "nocard.png")}),
+                 "NoCamera", "render image no camera")
+    if (TEMP_DIR / "nocard.png").exists():
+        raise AssertionError("no-camera render_image created file")
+    assert_error(call("render_animation", {
+        "output_path": str(anim_dir / "fail_"), "start_frame": 7, "end_frame": 8, "wait": True,
+    }), "NoCamera", "render animation no camera")
+    after_state = (
+        scene.frame_start,
+        scene.frame_end,
+        scene.frame_current,
+        scene.render.filepath,
+    )
+    if after_state != before_state:
+        raise AssertionError("failed render_animation changed state")
+    if list(anim_dir.glob("fail_*")):
+        raise AssertionError("failed render_animation left files")
+    edited = create_cube("RenderEdited4")
+    snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "RenderEdited4"}), "edit render")
+    assert_error(call("render_image", {"use_viewport": True}), "ViewportRenderUnavailable",
+                 "render viewport error edit")
+    if mesh_snapshot(bpy.data.objects["RenderEdited4"]) != snapshot:
+        raise AssertionError("render_image error changed edited mesh")
+
+
+def case_l9_render_passes_and_camera() -> None:
+    """set_render_camera, add_render_pass view_layer and render_viewport background."""
+    fresh_scene()
+    scene = bpy.context.scene
+    assert_ok(call("create_camera", {"name": "RenderCamA4"}), "rcam a")
+    assert_ok(call("create_camera", {"name": "RenderCamB4"}), "rcam b")
+    res = assert_ok(call("set_render_camera", {"camera_name": "RenderCamA4"}), "set render cam a")
+    if scene.camera != bpy.data.objects["RenderCamA4"] or res.get("active_camera") != "RenderCamA4":
+        raise AssertionError(f"set_render_camera mismatch: {res}")
+    res_b = assert_ok(call("set_render_camera", {"camera_name": "RenderCamB4"}), "set render cam b")
+    if (
+        scene.camera != bpy.data.objects["RenderCamB4"]
+        or res_b.get("previous_camera") != "RenderCamA4"
+    ):
+        raise AssertionError(f"set_render_camera previous mismatch: {res_b}")
+    assert_error(
+        call("set_render_camera", {"camera_name": "MissingCam4"}),
+        "ObjectNotFound",
+        "rcam missing",
+    )
+    create_primitive_object("NotCam4", "cube", (1.0, 1.0, 1.0))
+    assert_error(call("set_render_camera", {"camera_name": "NotCam4"}),
+                 "InvalidObjectType", "rcam noncamera")
+    if scene.camera != bpy.data.objects["RenderCamB4"]:
+        raise AssertionError("invalid set_render_camera changed active camera")
+    layer = scene.view_layers.new("PassLayer4")
+    active_layer = bpy.context.view_layer
+    assert_ok(call("add_render_pass", {"pass_name": "Z", "enabled": True,
+                                       "view_layer": "PassLayer4"}), "pass z layer")
+    if not layer.use_pass_z or scene.view_layers[0].use_pass_z:
+        raise AssertionError("add_render_pass view_layer ignored or touched wrong layer")
+    if bpy.context.view_layer != active_layer:
+        raise AssertionError("add_render_pass changed active view layer")
+    normal = assert_ok(call("add_render_pass", {"pass_name": "NORMAL", "enabled": True}),
+                       "pass normal active")
+    if normal.get("view_layer") != active_layer.name or not active_layer.use_pass_normal:
+        raise AssertionError(f"add_render_pass active layer mismatch: {normal}")
+    assert_ok(call("add_render_pass", {"pass_name": "Z", "enabled": False,
+                                       "view_layer": "PassLayer4"}), "pass disable")
+    if layer.use_pass_z:
+        raise AssertionError("add_render_pass enabled false not applied")
+    err = assert_error(call("add_render_pass", {"pass_name": "NO_SUCH_PASS"}),
+                       "InvalidParams", "pass bad name")
+    if not str(err.get("message", "")).strip():
+        raise AssertionError("pass bad name error empty")
+    err = assert_error(call("add_render_pass", {"pass_name": "Z", "view_layer": "NoLayer4"}),
+                       "InvalidParams", "pass bad layer")
+    message = str(err.get("message", ""))
+    if "PassLayer4" not in message and "ViewLayer" not in message:
+        raise AssertionError(f"pass bad layer error unclear: {err}")
+    # render_viewport_to_base64 in background: real result is OpenGL unavailable
+    image_names = set(bpy.data.images.keys())
+    viewport_raw = call("render_viewport_to_base64", {})
+    viewport = assert_error(viewport_raw, "ViewportRenderUnavailable", "render_viewport background")
+    message = str(viewport.get("message", "")).lower()
+    if "background" not in message and "opengl" not in message and "viewport" not in message:
+        raise AssertionError(f"render_viewport background error unclear: {viewport_raw}")
+    if "render_image" not in message:
+        raise AssertionError(f"render_viewport error does not suggest render_image: {viewport_raw}")
+    if set(bpy.data.images.keys()) != image_names:
+        raise AssertionError("render_viewport background left image datablocks")
+    edited = create_cube("PassEdited4")
+    snapshot = mesh_snapshot(edited)
+    assert_ok(call("enter_edit_mode", {"name": "PassEdited4"}), "edit pass")
+    assert_ok(call("add_render_pass", {"pass_name": "Z", "enabled": True,
+                                       "view_layer": "PassLayer4"}), "pass during edit")
+    if mesh_snapshot(bpy.data.objects["PassEdited4"]) != snapshot:
+        raise AssertionError("add_render_pass changed edited mesh")
+
+
+def fix_capture_output(scene: Any) -> dict[str, Any]:
+    """Capture the render output configuration for exact restore checks."""
+    image = scene.render.image_settings
+    ffmpeg = scene.render.ffmpeg
+    return {
+        "media_type": getattr(image, "media_type", None),
+        "file_format": image.file_format,
+        "color_mode": image.color_mode,
+        "color_depth": image.color_depth,
+        "compression": getattr(image, "compression", None),
+        "ffmpeg_format": getattr(ffmpeg, "format", None),
+        "ffmpeg_codec": getattr(ffmpeg, "codec", None),
+        "filepath": scene.render.filepath,
+        "resolution_percentage": scene.render.resolution_percentage,
+        "resolution_x": scene.render.resolution_x,
+        "resolution_y": scene.render.resolution_y,
+    }
+
+
+def fix_configure_output(
+    scene: Any,
+    *,
+    media_type: str,
+    file_format: str,
+    color_mode: str,
+    color_depth: str,
+    filepath: str,
+    ffmpeg_format: str | None = None,
+) -> None:
+    """Configure a valid starting render output state for restore tests."""
+    image = scene.render.image_settings
+    if hasattr(image, "media_type"):
+        image.media_type = media_type
+    image.file_format = file_format
+    image.color_mode = color_mode
+    image.color_depth = color_depth
+    if ffmpeg_format is not None and hasattr(scene.render, "ffmpeg"):
+        scene.render.ffmpeg.format = ffmpeg_format
+    scene.render.filepath = filepath
+
+
+def fix_user_object_state(obj: Any) -> Any:
+    """Snapshot user object identity, transforms, light data and mesh data."""
+    state: dict[str, Any] = {
+        "name": obj.name,
+        "type": obj.type,
+        "location": tuple(round(float(v), 5) for v in obj.location),
+        "rotation": tuple(round(float(v), 5) for v in obj.rotation_euler),
+        "scale": tuple(round(float(v), 5) for v in obj.scale),
+        "props": {key: obj[key] for key in obj.keys()},
+    }
+    if obj.type == "LIGHT" and obj.data is not None:
+        light = obj.data
+        light_state: dict[str, Any] = {
+            "name": light.name,
+            "type": light.type,
+            "energy": round(float(light.energy), 4),
+            "color": tuple(round(float(c), 4) for c in light.color),
+        }
+        for attr in ("size", "size_y", "angle", "shadow_soft_size", "spot_size", "spot_blend"):
+            if hasattr(light, attr):
+                light_state[attr] = round(float(getattr(light, attr)), 5)
+        state["light"] = light_state
+    elif obj.type == "MESH":
+        state["mesh"] = mesh_snapshot(obj)
+    return state
+
+
+def case_l9f1_three_point_user_objects() -> None:
+    """Three-point lighting never reuses or mutates user objects by name."""
+    failures: list[str] = []
+    names = ("Key_Light", "Fill_Light", "Rim_Light")
+    types = ("SUN", "POINT", "SPOT", "AREA", "MESH")
+    for name in names:
+        for user_type in types:
+            fresh_scene()
+            target = create_primitive_object("TPTargetFix1", "cube", (1.0, 1.0, 1.0))
+            target.location = (1.0, 2.0, 3.0)
+            if user_type == "MESH":
+                user = create_primitive_object(name, "cube", (1.0, 1.0, 1.0))
+            else:
+                data = bpy.data.lights.new(f"{name}_UserData", user_type)
+                user = bpy.data.objects.new(name, data)
+                bpy.context.scene.collection.objects.link(user)
+                data.energy = 123.0
+                data.color = (0.2, 0.3, 0.4)
+                if user_type == "AREA":
+                    data.size = 1.7
+                elif user_type == "SUN":
+                    data.angle = 0.15
+                elif user_type == "SPOT":
+                    data.spot_size = 0.8
+                else:
+                    data.shadow_soft_size = 0.25
+            user.location = (4.0, 5.0, 6.0)
+            user.rotation_euler = (0.1, 0.2, 0.3)
+            user.scale = (1.2, 1.3, 1.4)
+            user["user_keep"] = "untouched"
+            bpy.context.view_layer.update()
+            before_user = fix_user_object_state(user)
+            try:
+                first = assert_ok(
+                    call("create_three_point_lighting", {
+                        "target_object": "TPTargetFix1", "distance": 4.0,
+                        "key_energy": 111.0, "fill_energy": 222.0, "rim_energy": 333.0,
+                    }),
+                    f"three point user {name}/{user_type}",
+                )
+                names_first = list(first.get("light_names") or [])
+                if len(names_first) != 3 or name in names_first:
+                    raise AssertionError(f"unexpected light names {names_first}")
+                for light_name in names_first:
+                    light_obj = bpy.data.objects.get(light_name)
+                    if light_obj is None or light_obj.type != "LIGHT":
+                        raise AssertionError(f"missing created light {light_name}")
+                    if light_obj.data.type != "AREA":
+                        raise AssertionError(f"created light not AREA: {light_name}")
+                    assert_light_aims_at(
+                        light_obj,
+                        target.matrix_world.translation.copy(),
+                        f"{name}/{user_type} {light_name}",
+                    )
+                after_user = fix_user_object_state(user)
+                if after_user != before_user:
+                    raise AssertionError(f"user object changed: {before_user} -> {after_user}")
+                light_count = sum(1 for obj in bpy.data.objects if obj.type == "LIGHT")
+                expected_lights = 3 + (1 if user_type != "MESH" else 0)
+                if light_count != expected_lights:
+                    raise AssertionError(f"light count {light_count} != {expected_lights}")
+                second = assert_ok(
+                    call("create_three_point_lighting", {
+                        "target_object": "TPTargetFix1", "distance": 5.0,
+                        "key_energy": 121.0, "fill_energy": 232.0, "rim_energy": 343.0,
+                    }),
+                    f"three point repeat {name}/{user_type}",
+                )
+                if sorted(second.get("light_names") or []) != sorted(names_first):
+                    raise AssertionError("repeat changed actual light names")
+                if sum(1 for obj in bpy.data.objects if obj.type == "LIGHT") != light_count:
+                    raise AssertionError("repeat accumulated lights")
+                if fix_user_object_state(user) != before_user:
+                    raise AssertionError("repeat changed user object")
+            except Exception as exc:
+                failures.append(f"{name}/{user_type}: {exc}")
+    if failures:
+        raise AssertionError(" | ".join(failures))
+
+
+def case_l9f1_studio_user_objects() -> None:
+    """Studio setup never reuses or mutates user objects by name."""
+    failures: list[str] = []
+    names = ("Studio_Key", "Studio_Fill", "Studio_Rim")
+    types = ("SUN", "POINT", "SPOT", "AREA", "MESH")
+    for name in names:
+        for user_type in types:
+            fresh_scene()
+            target = create_primitive_object("StudioTargetFix1", "cube", (1.0, 1.0, 1.0))
+            target.location = (1.0, 2.0, 0.0)
+            if user_type == "MESH":
+                user = create_primitive_object(name, "cube", (1.0, 1.0, 1.0))
+            else:
+                data = bpy.data.lights.new(f"{name}_UserData", user_type)
+                user = bpy.data.objects.new(name, data)
+                bpy.context.scene.collection.objects.link(user)
+                data.energy = 145.0
+                data.color = (0.3, 0.4, 0.5)
+                if user_type == "AREA":
+                    data.size = 1.9
+                elif user_type == "SUN":
+                    data.angle = 0.2
+                elif user_type == "SPOT":
+                    data.spot_size = 0.9
+                else:
+                    data.shadow_soft_size = 0.3
+            user.location = (7.0, 8.0, 9.0)
+            user.rotation_euler = (0.4, 0.5, 0.6)
+            user.scale = (1.1, 1.2, 1.3)
+            user["user_keep"] = "studio_untouched"
+            bpy.context.view_layer.update()
+            before_user = fix_user_object_state(user)
+            params = {
+                "backdrop_name": "FixStudioCyc1", "target_object": "StudioTargetFix1",
+                "light_distance": 5.0, "key_energy": 111.0, "fill_energy": 222.0,
+                "rim_energy": 333.0,
+            }
+            try:
+                first = assert_ok(
+                    call("setup_studio_backdrop_and_lighting", params),
+                    f"studio user {name}/{user_type}",
+                )
+                names_first = [entry["name"] for entry in first.get("lights") or []]
+                if len(names_first) != 3 or name in names_first:
+                    raise AssertionError(f"unexpected studio light names {names_first}")
+                for light_name in names_first:
+                    light_obj = bpy.data.objects.get(light_name)
+                    if light_obj is None or light_obj.type != "LIGHT":
+                        raise AssertionError(f"missing studio light {light_name}")
+                    if light_obj.data.type != "AREA":
+                        raise AssertionError(f"studio light not AREA: {light_name}")
+                    assert_light_aims_at(
+                        light_obj,
+                        target.matrix_world.translation.copy(),
+                        f"studio {name}/{user_type}",
+                    )
+                if fix_user_object_state(user) != before_user:
+                    raise AssertionError("studio changed user object")
+                light_count = sum(1 for obj in bpy.data.objects if obj.type == "LIGHT")
+                expected_lights = 3 + (1 if user_type != "MESH" else 0)
+                if light_count != expected_lights:
+                    raise AssertionError(f"studio light count {light_count} != {expected_lights}")
+                second = assert_ok(
+                    call("setup_studio_backdrop_and_lighting", params),
+                    f"studio repeat {name}/{user_type}",
+                )
+                names_second = [entry["name"] for entry in second.get("lights") or []]
+                if sorted(names_second) != sorted(names_first):
+                    raise AssertionError("studio repeat changed actual light names")
+                if sum(1 for obj in bpy.data.objects if obj.type == "LIGHT") != light_count:
+                    raise AssertionError("studio repeat accumulated lights")
+                if fix_user_object_state(user) != before_user:
+                    raise AssertionError("studio repeat changed user object")
+            except Exception as exc:
+                failures.append(f"{name}/{user_type}: {exc}")
+    if failures:
+        raise AssertionError(" | ".join(failures))
+
+
+def case_l9f1_marked_light_type_change() -> None:
+    """Changing the type of a tool-marked light is repaired on repeat."""
+    fresh_scene()
+    target = create_primitive_object("MarkedTargetFix1", "cube", (1.0, 1.0, 1.0))
+    first = assert_ok(
+        call("create_three_point_lighting", {
+            "target_object": "MarkedTargetFix1", "key_energy": 111.0,
+            "fill_energy": 222.0, "rim_energy": 333.0,
+        }),
+        "marked three point first",
+    )
+    key_name = first.get("key_light") or first["light_names"][0]
+    key_obj = bpy.data.objects[key_name]
+    key_obj.data.type = "SUN"
+    count_before = len(bpy.data.objects)
+    second = assert_ok(
+        call("create_three_point_lighting", {
+            "target_object": "MarkedTargetFix1", "key_energy": 121.0,
+            "fill_energy": 222.0, "rim_energy": 333.0,
+        }),
+        "marked three point repeat",
+    )
+    if second.get("key_light") != key_name or key_obj.data.type != "AREA":
+        raise AssertionError("marked three-point light type not repaired")
+    if abs(key_obj.data.energy - 121.0) > 1e-4 or len(bpy.data.objects) != count_before:
+        raise AssertionError("marked three-point repeat mismatch")
+    assert_light_aims_at(key_obj, target.matrix_world.translation.copy(), "marked key")
+    fresh_scene()
+    studio_target = create_primitive_object("MarkedStudioTarget1", "cube", (1.0, 1.0, 1.0))
+    studio_first = assert_ok(
+        call("setup_studio_backdrop_and_lighting", {
+            "backdrop_name": "MarkedStudioCyc1", "target_object": "MarkedStudioTarget1",
+            "key_energy": 111.0, "fill_energy": 222.0, "rim_energy": 333.0,
+        }),
+        "marked studio first",
+    )
+    studio_key_name = studio_first.get("key_light") or studio_first["lights"][0]["name"]
+    studio_key = bpy.data.objects[studio_key_name]
+    studio_key.data.type = "SPOT"
+    object_count = len(bpy.data.objects)
+    studio_second = assert_ok(
+        call("setup_studio_backdrop_and_lighting", {
+            "backdrop_name": "MarkedStudioCyc1", "target_object": "MarkedStudioTarget1",
+            "key_energy": 131.0, "fill_energy": 222.0, "rim_energy": 333.0,
+        }),
+        "marked studio repeat",
+    )
+    if studio_second.get("key_light") != studio_key_name or studio_key.data.type != "AREA":
+        raise AssertionError("marked studio light type not repaired")
+    if abs(studio_key.data.energy - 131.0) > 1e-4 or len(bpy.data.objects) != object_count:
+        raise AssertionError("marked studio repeat mismatch")
+    assert_light_aims_at(
+        studio_key, studio_target.matrix_world.translation.copy(), "marked studio key"
+    )
+
+
+def case_l9f2_video_mp4_real() -> None:
+    """Blender FFMPEG writes a real 3-frame MP4 with signature and duration."""
+    fresh_scene()
+    scene = setup_l9_render_scene("VideoFixCam")
+    scene.frame_start = 1
+    scene.frame_end = 3
+    scene.frame_step = 1
+    video_dir = TEMP_DIR / "l9fix_video"
+    video_path = video_dir / "clip.mp4"
+    assert_ok(
+        call("set_render_output", {
+            "output_path": str(video_path), "file_format": "MP4",
+            "color_mode": "RGB", "color_depth": "8",
+        }),
+        "video set output",
+    )
+    res = assert_ok(
+        call("render_animation", {
+            "output_path": str(video_path), "start_frame": 1, "end_frame": 3, "wait": False,
+        }),
+        "video render animation",
+    )
+    if not video_path.is_file() or video_path.stat().st_size == 0:
+        raise AssertionError(f"video MP4 missing: {res}")
+    signature = video_path.read_bytes()[4:8]
+    if signature != b"ftyp":
+        raise AssertionError(f"unexpected MP4 signature: {signature!r}")
+    clip = bpy.data.movieclips.load(str(video_path))
+    try:
+        if clip.frame_duration != 3 or tuple(clip.size) != (64, 64):
+            raise AssertionError(
+                f"movie frames/size mismatch: {clip.frame_duration}, {tuple(clip.size)}"
+            )
+    finally:
+        bpy.data.movieclips.remove(clip)
+
+
+def case_l9f3_preview_max_side() -> None:
+    """Viewport preview percentage keeps MAX_PREVIEW_SIDE=1280 and 1267x712."""
+    if getattr(handlers, "MAX_PREVIEW_SIDE", None) != 1280:
+        raise AssertionError("MAX_PREVIEW_SIDE missing or not 1280")
+    pct = handlers._viewport_preview_percentage(1920, 1080, 100)
+    if pct != 66:
+        raise AssertionError(f"preview percentage {pct} != 66")
+    if (1920 * pct) // 100 != 1267 or (1080 * pct) // 100 != 712:
+        raise AssertionError("preview dimensions do not match 1267x712")
+    if handlers._viewport_preview_percentage(800, 600, 100) != 100:
+        raise AssertionError("smaller preview was downscaled")
+
+
+def case_l9f3_restore_output_formats() -> None:
+    """Render tool restores output state from PNG, JPEG, EXR and MP4 backgrounds."""
+    failures: list[str] = []
+    configs = (
+        ("PNG", "IMAGE", "PNG", "RGBA", "8", None),
+        ("JPEG", "IMAGE", "JPEG", "RGB", "8", None),
+        ("EXR", "IMAGE", "OPEN_EXR", "RGBA", "32", None),
+        ("MP4", "VIDEO", "FFMPEG", "RGB", "8", "MPEG4"),
+    )
+    for label, media, fmt, mode, depth, ffmpeg_format in configs:
+        fresh_scene()
+        scene = setup_l9_render_scene(f"RestoreFixCam{label}")
+        old_path = str(TEMP_DIR / f"restore_original_{label}.png")
+        fix_configure_output(
+            scene, media_type=media, file_format=fmt, color_mode=mode,
+            color_depth=depth, filepath=old_path, ffmpeg_format=ffmpeg_format,
+        )
+        before = fix_capture_output(scene)
+        target = TEMP_DIR / f"restore_from_{label}.png"
+        res = call("render_image", {"output_path": str(target), "wait": True})
+        if not res.get("success"):
+            failures.append(f"{label}: render failed {res}")
+            continue
+        after = fix_capture_output(scene)
+        if after != before:
+            failures.append(f"{label}: output state changed {before} -> {after}")
+        if not target.is_file():
+            failures.append(f"{label}: target PNG missing")
+    if failures:
+        raise AssertionError(" | ".join(failures))
+
+
+def fix_assert_png_file(path: Path) -> None:
+    """Assert a non-empty valid PNG file."""
+    data = path.read_bytes()
+    if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 24:
+        raise AssertionError(f"not a PNG file: {path}")
+
+
+def fix_assert_jpeg_file(path: Path) -> None:
+    """Assert a non-empty JPEG file."""
+    data = path.read_bytes()
+    if len(data) < 4 or not data.startswith(b"\xff\xd8\xff"):
+        raise AssertionError(f"not a JPEG file: {path}")
+
+
+def fix_assert_exr_file(path: Path) -> None:
+    """Assert a non-empty OpenEXR file."""
+    data = path.read_bytes()
+    if len(data) < 8 or not data.startswith(b"\x76\x2f\x31\x01"):
+        raise AssertionError(f"not an EXR file: {path}")
+
+
+def case_l9f4_render_image_jpg() -> None:
+    """render_image .jpg writes a real JPEG and no sidecar PNG."""
+    fresh_scene()
+    scene = setup_l9_render_scene("JpgFixCam")
+    before = fix_capture_output(scene)
+    target = TEMP_DIR / "l9fix_photo.jpg"
+    sidecar = TEMP_DIR / "l9fix_photo.png"
+    res = assert_ok(call("render_image", {"output_path": str(target), "wait": True}), "render jpg")
+    if not target.is_file():
+        raise AssertionError(f"JPG missing: {res}")
+    fix_assert_jpeg_file(target)
+    if sidecar.exists():
+        raise AssertionError("render_image .jpg left sidecar PNG")
+    if res.get("filepath") != str(target):
+        raise AssertionError(f"JPG filepath mismatch: {res}")
+    if fix_capture_output(scene) != before:
+        raise AssertionError("render_image .jpg changed scene output state")
+
+
+def case_l9f4_render_image_exr() -> None:
+    """render_image .exr writes a real EXR and no sidecar PNG."""
+    fresh_scene()
+    scene = setup_l9_render_scene("ExrFixCam")
+    before = fix_capture_output(scene)
+    target = TEMP_DIR / "l9fix_image.exr"
+    sidecar = TEMP_DIR / "l9fix_image.png"
+    res = assert_ok(call("render_image", {"output_path": str(target), "wait": True}), "render exr")
+    if not target.is_file():
+        raise AssertionError(f"EXR missing: {res}")
+    fix_assert_exr_file(target)
+    if sidecar.exists():
+        raise AssertionError("render_image .exr left sidecar PNG")
+    if res.get("filepath") != str(target):
+        raise AssertionError(f"EXR filepath mismatch: {res}")
+    if fix_capture_output(scene) != before:
+        raise AssertionError("render_image .exr changed scene output state")
+
+
+def case_l9f4_render_image_no_extension() -> None:
+    """render_image without extension uses scene format and returns real path."""
+    fresh_scene()
+    scene = setup_l9_render_scene("NoExtFixCam")
+    before = fix_capture_output(scene)
+    base = TEMP_DIR / "l9fix_noext"
+    res = assert_ok(call("render_image", {"output_path": str(base), "wait": True}), "render noext")
+    actual = Path(str(res.get("filepath", "")))
+    if not actual.is_file():
+        raise AssertionError(f"no-extension actual file missing: {res}")
+    if actual.suffix.lower() != ".png":
+        raise AssertionError(f"no-extension suffix mismatch: {actual}")
+    fix_assert_png_file(actual)
+    if fix_capture_output(scene) != before:
+        raise AssertionError("render_image no extension changed output state")
+
+
+def case_l9f4_render_image_unknown_extension() -> None:
+    """Unknown render_image extension errors before rendering or writing files."""
+    fresh_scene()
+    scene = setup_l9_render_scene("UnknownFixCam")
+    before = fix_capture_output(scene)
+    target = TEMP_DIR / "l9fix_unknown.xyz"
+    payload = b"KEEP-UNKNOWN"
+    target.write_bytes(payload)
+    sidecar = TEMP_DIR / "l9fix_unknown.png"
+    err = assert_error(
+        call("render_image", {"output_path": str(target), "wait": True}),
+        "InvalidParams",
+        "unknown extension",
+    )
+    if "extension" not in str(err.get("message", "")).lower():
+        raise AssertionError(f"unknown extension error unclear: {err}")
+    if target.read_bytes() != payload:
+        raise AssertionError("unknown extension overwrote existing file")
+    if sidecar.exists():
+        raise AssertionError("unknown extension left sidecar PNG")
+    if fix_capture_output(scene) != before:
+        raise AssertionError("unknown extension changed output state")
+
+
+def case_l9f4_render_image_from_mp4() -> None:
+    """render_image .png works while scene output is MP4 and restores MP4."""
+    fresh_scene()
+    scene = setup_l9_render_scene("Mp4PngFixCam")
+    old_mp4 = str(TEMP_DIR / "l9fix_old.mp4")
+    fix_configure_output(
+        scene, media_type="VIDEO", file_format="FFMPEG", color_mode="RGB",
+        color_depth="8", filepath=old_mp4, ffmpeg_format="MPEG4",
+    )
+    before = fix_capture_output(scene)
+    target = TEMP_DIR / "l9fix_from_mp4.png"
+    res = assert_ok(call("render_image", {"output_path": str(target), "wait": True}),
+                    "render png from mp4")
+    if not target.is_file():
+        raise AssertionError(f"PNG from MP4 missing: {res}")
+    fix_assert_png_file(target)
+    if fix_capture_output(scene) != before:
+        raise AssertionError("MP4 output state not restored after PNG render")
+
+
+def case_l9f5_render_image_creates_folder() -> None:
+    """render_image creates a missing parent directory after validation."""
+    fresh_scene()
+    setup_l9_render_scene("FolderImgFixCam")
+    target = TEMP_DIR / "l9fix_new_img_folder" / "nested" / "shot.png"
+    res = assert_ok(call("render_image", {"output_path": str(target), "wait": True}),
+                    "render image new folder")
+    if not target.is_file() or not target.parent.is_dir():
+        raise AssertionError(f"render_image did not create folder/file: {res}")
+    if res.get("directory_created") is not True:
+        raise AssertionError(f"render_image folder flag missing: {res}")
+
+
+def case_l9f5_render_animation_creates_folder() -> None:
+    """render_animation creates a missing parent directory after validation."""
+    fresh_scene()
+    setup_l9_render_scene("FolderAnimFixCam")
+    folder = TEMP_DIR / "l9fix_new_anim_folder" / "nested"
+    prefix = str(folder / "frame_")
+    res = assert_ok(
+        call("render_animation", {
+            "output_path": prefix, "start_frame": 1, "end_frame": 1, "wait": True,
+        }),
+        "render animation new folder",
+    )
+    files = list(folder.glob("frame_*.png"))
+    if len(files) != 1 or not files[0].is_file():
+        raise AssertionError(f"render_animation did not create folder/frame: {res}")
+    if res.get("directory_created") is not True:
+        raise AssertionError(f"render_animation folder flag missing: {res}")
+
+
+def case_l9f5_no_folder_on_error() -> None:
+    """Invalid render parameters or missing camera do not create folders."""
+    fresh_scene()
+    scene = setup_l9_render_scene("NoFolderErrFixCam")
+    original_camera = scene.camera
+    scene.camera = None
+    image_folder = TEMP_DIR / "l9fix_no_folder_image"
+    anim_folder = TEMP_DIR / "l9fix_no_folder_anim"
+    assert_error(
+        call("render_image", {"output_path": str(image_folder / "shot.png")}),
+        "NoCamera",
+        "no folder no camera image",
+    )
+    assert_error(
+        call("render_animation", {
+            "output_path": str(anim_folder / "frame_"), "start_frame": 1, "end_frame": 1,
+        }),
+        "NoCamera",
+        "no folder no camera animation",
+    )
+    if image_folder.exists() or anim_folder.exists():
+        raise AssertionError("invalid/no-camera render created output folders")
+    scene.camera = original_camera
+    bad_folder = TEMP_DIR / "l9fix_no_folder_bad_ext"
+    assert_error(
+        call("render_image", {"output_path": str(bad_folder / "x.unknown")}),
+        "InvalidParams",
+        "no folder bad extension",
+    )
+    if bad_folder.exists():
+        raise AssertionError("invalid extension created output folder")
+
+
+def case_l9f6_set_output_webp() -> None:
+    """set_render_output accepts WEBP from Blender's valid formats."""
+    fresh_scene()
+    scene = bpy.context.scene
+    target = str(TEMP_DIR / "l9fix_output.webp")
+    res = assert_ok(
+        call("set_render_output", {"output_path": target, "file_format": "WEBP"}),
+        "set output webp",
+    )
+    image = scene.render.image_settings
+    if image.file_format != "WEBP":
+        raise AssertionError(f"WEBP not applied: {res}")
+    if res.get("color_mode") != image.color_mode or res.get("color_depth") != image.color_depth:
+        raise AssertionError(f"WEBP response mismatch: {res}")
+
+
+def case_l9f6_defaults_jpeg() -> None:
+    """JPEG without color_mode/depth chooses compatible RGB/8 defaults."""
+    fresh_scene()
+    scene = bpy.context.scene
+    res = assert_ok(
+        call("set_render_output", {
+            "output_path": str(TEMP_DIR / "l9fix_default.jpg"), "file_format": "JPEG",
+        }),
+        "set output jpeg defaults",
+    )
+    image = scene.render.image_settings
+    if image.file_format != "JPEG" or image.color_mode != "RGB" or image.color_depth != "8":
+        raise AssertionError(f"JPEG defaults mismatch: {res}")
+    if res.get("color_mode") != "RGB" or res.get("color_depth") != "8":
+        raise AssertionError(f"JPEG response defaults mismatch: {res}")
+
+
+def case_l9f6_defaults_mp4() -> None:
+    """MP4 without color_mode/depth chooses compatible video RGB/8 defaults."""
+    fresh_scene()
+    scene = bpy.context.scene
+    res = assert_ok(
+        call("set_render_output", {
+            "output_path": str(TEMP_DIR / "l9fix_default.mp4"), "file_format": "MP4",
+        }),
+        "set output mp4 defaults",
+    )
+    image = scene.render.image_settings
+    if image.file_format != "FFMPEG" or scene.render.ffmpeg.format != "MPEG4":
+        raise AssertionError(f"MP4 container mismatch: {res}")
+    if image.color_mode != "RGB" or image.color_depth != "8":
+        raise AssertionError(f"MP4 defaults mismatch: {res}")
+    if res.get("color_mode") != "RGB" or res.get("color_depth") != "8":
+        raise AssertionError(f"MP4 response defaults mismatch: {res}")
+
+
+def case_l9f6_defaults_exr() -> None:
+    """OPEN_EXR without color_mode/depth chooses a compatible depth."""
+    fresh_scene()
+    scene = bpy.context.scene
+    res = assert_ok(
+        call("set_render_output", {
+            "output_path": str(TEMP_DIR / "l9fix_default.exr"), "file_format": "OPEN_EXR",
+        }),
+        "set output exr defaults",
+    )
+    image = scene.render.image_settings
+    if image.file_format != "OPEN_EXR":
+        raise AssertionError(f"EXR format mismatch: {res}")
+    if image.color_depth not in {"16", "32"}:
+        raise AssertionError(f"EXR depth not compatible: {res}")
+    if res.get("color_mode") != image.color_mode or res.get("color_depth") != image.color_depth:
+        raise AssertionError(f"EXR response mismatch: {res}")
+
+
+def case_l9f7_export_camera_only_geometry() -> None:
+    """OBJ/STL/PLY selected_only with just a camera error before writing."""
+    failures: list[str] = []
+    fresh_scene()
+    assert_ok(call("create_camera", {"name": "ExportOnlyCamFix"}), "export camera create")
+    for obj in bpy.data.objects:
+        obj.select_set(False)
+    camera = bpy.data.objects["ExportOnlyCamFix"]
+    camera.select_set(True)
+    bpy.context.view_layer.objects.active = camera
+    for fmt in ("OBJ", "STL", "PLY"):
+        path = TEMP_DIR / f"l9fix_cam_geom_{fmt}.dat"
+        payload = f"KEEP-{fmt}".encode()
+        path.write_bytes(payload)
+        new_path = TEMP_DIR / f"l9fix_cam_geom_new_{fmt}.dat"
+        try:
+            err = assert_error(
+                call("export_file", {
+                    "file_path": str(path), "file_format": fmt, "selected_only": True,
+                }),
+                "NoExportableGeometry",
+                f"camera only {fmt}",
+            )
+            if "camera" not in str(err.get("message", "")).lower():
+                raise AssertionError(f"unclear camera-only error: {err}")
+            if path.read_bytes() != payload:
+                raise AssertionError(f"{fmt} overwrote existing file")
+            assert_error(
+                call("export_file", {
+                    "file_path": str(new_path), "file_format": fmt, "selected_only": True,
+                }),
+                "NoExportableGeometry",
+                f"camera only new {fmt}",
+            )
+            if new_path.exists():
+                raise AssertionError(f"{fmt} created file for camera-only selection")
+        except Exception as exc:
+            failures.append(f"{fmt}: {exc}")
+    if failures:
+        raise AssertionError(" | ".join(failures))
+
+
+def case_l9f7_export_camera_only_allowed() -> None:
+    """FBX/GLTF/USD/ABC camera-only export is not blocked."""
+    failures: list[str] = []
+    for fmt, ext in (("FBX", "fbx"), ("GLTF", "gltf"), ("USD", "usda"), ("ABC", "abc")):
+        fresh_scene()
+        assert_ok(call("create_camera", {"name": "ExportCamAllowedFix"}), "export camera create")
+        for obj in bpy.data.objects:
+            obj.select_set(False)
+        camera = bpy.data.objects["ExportCamAllowedFix"]
+        camera.select_set(True)
+        bpy.context.view_layer.objects.active = camera
+        path = TEMP_DIR / f"l9fix_cam_allowed.{ext}"
+        try:
+            res = assert_ok(
+                call("export_file", {
+                    "file_path": str(path), "file_format": fmt, "selected_only": True,
+                }),
+                f"camera export {fmt}",
+            )
+            if not path.is_file() or path.stat().st_size == 0:
+                raise AssertionError(f"{fmt} camera export missing/empty: {res}")
+        except Exception as exc:
+            failures.append(f"{fmt}: {exc}")
+    if failures:
+        raise AssertionError(" | ".join(failures))
+
+
 CASES: list[tuple[str, Callable[[], None]]] = [
     ("A_mode_restore_and_keep_edit", case_mode_restore_and_keep_edit),
     ("A_mode_other_object_editing", case_mode_other_object_editing),
@@ -14149,6 +15771,36 @@ CASES: list[tuple[str, Callable[[], None]]] = [
     ("CAM_point_camera_at_parented", case_cam_point_camera_at_parented),
     ("CAM_camera_from_view_background", case_cam_camera_from_view_background),
     ("CAM_add_camera_constraint_types", case_cam_add_camera_constraint_types),
+    ("L9_A1_export_selected_empty", case_l9_a1_export_selected_empty),
+    ("L9_A2_constraint_self_curve", case_l9_a2_constraint_self_and_curve),
+    ("LIGHT_create_light", case_l9_create_light),
+    ("LIGHT_set_light_property", case_l9_set_light_property),
+    ("LIGHT_delete_and_list", case_l9_delete_and_list_lights),
+    ("LIGHT_lighting_rigs", case_l9_lighting_rigs),
+    ("RENDER_set_render_engine", case_l9_set_render_engine),
+    ("RENDER_render_settings_tools", case_l9_render_settings_tools),
+    ("RENDER_render_image_and_animation", case_l9_render_image_and_animation),
+    ("RENDER_passes_and_camera", case_l9_render_passes_and_camera),
+    ("L9F1_three_point_user_objects", case_l9f1_three_point_user_objects),
+    ("L9F1_studio_user_objects", case_l9f1_studio_user_objects),
+    ("L9F1_marked_light_type_change", case_l9f1_marked_light_type_change),
+    ("L9F2_video_mp4_real", case_l9f2_video_mp4_real),
+    ("L9F3_preview_max_side", case_l9f3_preview_max_side),
+    ("L9F3_restore_output_formats", case_l9f3_restore_output_formats),
+    ("L9F4_render_image_jpg", case_l9f4_render_image_jpg),
+    ("L9F4_render_image_exr", case_l9f4_render_image_exr),
+    ("L9F4_render_image_no_extension", case_l9f4_render_image_no_extension),
+    ("L9F4_render_image_unknown_extension", case_l9f4_render_image_unknown_extension),
+    ("L9F4_render_image_from_mp4", case_l9f4_render_image_from_mp4),
+    ("L9F5_render_image_creates_folder", case_l9f5_render_image_creates_folder),
+    ("L9F5_render_animation_creates_folder", case_l9f5_render_animation_creates_folder),
+    ("L9F5_no_folder_on_error", case_l9f5_no_folder_on_error),
+    ("L9F6_set_output_webp", case_l9f6_set_output_webp),
+    ("L9F6_defaults_jpeg", case_l9f6_defaults_jpeg),
+    ("L9F6_defaults_mp4", case_l9f6_defaults_mp4),
+    ("L9F6_defaults_exr", case_l9f6_defaults_exr),
+    ("L9F7_export_camera_only_geometry", case_l9f7_export_camera_only_geometry),
+    ("L9F7_export_camera_only_allowed", case_l9f7_export_camera_only_allowed),
 ]
 
 

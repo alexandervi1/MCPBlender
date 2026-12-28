@@ -3459,13 +3459,23 @@ def _scene_get_info_tool(params: dict[str, Any]) -> dict[str, Any]:
             for col, parent, depth in _scene_collections_flat(scene, True)
         ]
     if include_render:
+        image_settings = scene.render.image_settings
+        ffmpeg_settings = getattr(scene.render, "ffmpeg", None)
         info["render_settings"] = {
             "resolution_x": scene.render.resolution_x,
             "resolution_y": scene.render.resolution_y,
             "resolution_percentage": scene.render.resolution_percentage,
             "fps": scene.render.fps,
+            "fps_base": scene.render.fps_base,
             "filepath": scene.render.filepath,
-            "file_format": scene.render.image_settings.file_format,
+            "file_format": image_settings.file_format,
+            "media_type": getattr(image_settings, "media_type", None),
+            "color_mode": image_settings.color_mode,
+            "color_depth": image_settings.color_depth,
+            "compression": getattr(image_settings, "compression", None),
+            "quality": getattr(image_settings, "quality", None),
+            "ffmpeg_format": getattr(ffmpeg_settings, "format", None),
+            "ffmpeg_codec": getattr(ffmpeg_settings, "codec", None),
             "engine": scene.render.engine,
             "film_transparent": scene.render.film_transparent,
         }
@@ -4062,6 +4072,18 @@ def _camera_add_constraint_tool(params: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(target_name, str) or not target_name.strip():
         raise CommandError("InvalidParams", "target_name must be non-empty.", 400)
     target = _object(target_name)
+    if target == camera:
+        raise CommandError(
+            "InvalidParams",
+            f"Constraint target cannot be the same camera '{camera.name}' (itself).",
+            400,
+        )
+    if ctype == "FOLLOW_PATH" and target.type != "CURVE":
+        raise CommandError(
+            "InvalidParams",
+            f"FOLLOW_PATH target '{target.name}' must be a CURVE object; got {target.type}.",
+            400,
+        )
     influence = _require_number(
         params.get("influence", 1.0), "influence", minimum=0.0, maximum=1.0
     )
@@ -4189,28 +4211,179 @@ def create_camera(params: dict[str, Any]) -> dict[str, Any]:
     return _create_camera_tool(params)
 
 
+
+def _lights_list_tool(params: dict[str, Any]) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for obj in bpy.data.objects:
+        if obj.type != "LIGHT" or obj.data is None:
+            continue
+        data = obj.data
+        light_type = str(data.type)
+        if light_type == "SUN":
+            size_value = float(getattr(data, "angle", 0.0))
+            size_property = "angle"
+        elif light_type == "AREA":
+            size_value = float(getattr(data, "size", 0.0))
+            size_property = "size"
+        else:
+            size_value = float(getattr(data, "shadow_soft_size", 0.0))
+            size_property = "shadow_soft_size"
+        entry = _object_summary(obj)
+        entry.update({
+            "light_type": light_type,
+            "energy": float(data.energy),
+            "color": [float(component) for component in data.color],
+            "size": size_value,
+            "size_property": size_property,
+            "use_shadow": bool(data.use_shadow),
+        })
+        if light_type == "SUN":
+            entry["angle"] = float(data.angle)
+            entry["energy_unit"] = "irradiance (not watts)"
+        else:
+            entry["energy_unit"] = "watts"
+        if light_type == "AREA":
+            entry["size_y"] = float(data.size_y)
+        if light_type == "SPOT":
+            entry["spot_size"] = float(data.spot_size)
+            entry["spot_blend"] = float(data.spot_blend)
+        entries.append(entry)
+    return sorted(entries, key=lambda item: item["name"])
+
+
+def _light_delete_tool(params: dict[str, Any]) -> dict[str, Any]:
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    obj = _object(name)
+    if obj.type != "LIGHT":
+        raise CommandError(
+            "InvalidObjectType",
+            f"delete_light requires a LIGHT object; '{obj.name}' is {obj.type}.",
+            400,
+        )
+    data = obj.data
+    data_name = data.name if data is not None else None
+    object_name = obj.name
+    bpy.data.objects.remove(obj, do_unlink=True)
+    data_removed = False
+    if data is not None and data.users == 0:
+        bpy.data.lights.remove(data)
+        data_removed = True
+    return {
+        "deleted": object_name,
+        "deleted_object": object_name,
+        "light_data": data_name,
+        "data_removed": data_removed,
+    }
+
+
+def _light_set_property_tool(params: dict[str, Any]) -> dict[str, Any]:
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string.", 400)
+    obj = _object(name)
+    if obj.type != "LIGHT" or obj.data is None:
+        raise CommandError(
+            "InvalidObjectType",
+            f"set_light_property requires a LIGHT object; '{obj.name}' is {obj.type}.",
+            400,
+        )
+    property_name = params.get("property_name") or params.get("property")
+    if not isinstance(property_name, str) or not property_name.strip():
+        raise CommandError("InvalidParams", "property_name must be non-empty.", 400)
+    if "value" not in params:
+        raise CommandError("InvalidParams", "value is required.", 400)
+    value = params["value"]
+    if property_name == "color" and isinstance(value, str):
+        rgba, _ = _parse_color(value)
+        value = [rgba[0], rgba[1], rgba[2]]
+    info, _ = _set_nested_struct_property(obj.data, "Light", property_name, value)
+    return {
+        "name": obj.name,
+        "property": property_name,
+        "property_name": property_name,
+        "old_value": info["old_value"],
+        "value": info["value"],
+    }
+
+
+def _create_light_tool(params: dict[str, Any]) -> dict[str, Any]:
+    raw_name = params.get("name")
+    if raw_name is not None and (not isinstance(raw_name, str) or not raw_name.strip()):
+        raise CommandError("InvalidParams", "name must be non-empty when provided.", 400)
+    light_type = params.get("light_type")
+    if (
+        not isinstance(light_type, str)
+        or light_type.upper() not in {"POINT", "SUN", "SPOT", "AREA"}
+    ):
+        raise CommandError(
+            "InvalidParams",
+            "light_type must be one of ['AREA', 'POINT', 'SPOT', 'SUN'].",
+            400,
+        )
+    light_type = light_type.upper()
+    location = _parse_vector3(params.get("location", (0.0, 0.0, 5.0)), "location")
+    rotation = _parse_vector3(params.get("rotation", (0.0, 0.0, 0.0)), "rotation")
+    energy = _require_number(params.get("energy", 500.0), "energy", minimum=0.0)
+    color_value = params.get("color", (1.0, 1.0, 1.0))
+    rgba, _ = _parse_color(color_value)
+    rgb = (rgba[0], rgba[1], rgba[2])
+    size_raw = params.get("size")
+    size_value = None if size_raw is None else _require_number(size_raw, "size", positive=True)
+    target_name = raw_name.strip() if isinstance(raw_name, str) else "Light"
+    existing = bpy.data.objects.get(target_name)
+    if existing is not None and existing.type != "LIGHT":
+        raise CommandError(
+            "InvalidObjectType",
+            f"Object '{target_name}' exists and is {existing.type}, not LIGHT.",
+            400,
+        )
+    reused = existing is not None
+    if existing is None:
+        light_data = bpy.data.lights.new(target_name, light_type)
+        light_obj = bpy.data.objects.new(target_name, light_data)
+        bpy.context.scene.collection.objects.link(light_obj)
+    else:
+        light_obj = existing
+        light_data = light_obj.data
+    light_data.type = light_type
+    if size_value is not None:
+        if light_type == "SUN":
+            light_data.angle = size_value
+        elif light_type == "AREA":
+            light_data.size = size_value
+        else:
+            light_data.shadow_soft_size = size_value
+    light_data.energy = energy
+    light_data.color = rgb
+    light_obj.location = location
+    light_obj.rotation_mode = "XYZ"
+    light_obj.rotation_euler = rotation
+    if light_type == "SUN":
+        size_property = "angle"
+        actual_size = float(light_data.angle)
+    elif light_type == "AREA":
+        size_property = "size"
+        actual_size = float(light_data.size)
+    else:
+        size_property = "shadow_soft_size"
+        actual_size = float(light_data.shadow_soft_size)
+    response = _object_summary(light_obj)
+    response.update({
+        "light_type": light_type,
+        "energy": float(light_data.energy),
+        "color": [float(component) for component in light_data.color],
+        "size": actual_size,
+        "size_property": size_property,
+        "reused": reused,
+        "energy_unit": "irradiance (not watts)" if light_type == "SUN" else "watts",
+    })
+    return response
+
+
 def create_light(params: dict[str, Any]) -> dict[str, Any]:
-    light_type_raw = params.get("light_type") or params.get("type")
-    if not light_type_raw:
-        raise CommandError("InvalidParameters", "Light type is required.", 400)
-    light_type = str(light_type_raw).upper()
-    bpy.ops.object.light_add(
-        type=light_type,
-        location=_vec(params.get("location"), (0, 0, 5)),
-        rotation=_vec(params.get("rotation"), (0, 0, 0)),
-    )
-    light = bpy.context.object
-    light.name = params.get("name") or light.name
-    light.data.energy = params.get("energy", 500.0)
-    if params.get("color"):
-        light.data.color = _color(params["color"])[:3]
-    if params.get("size") is not None:
-        size = float(params["size"])
-        if light_type == "AREA" and hasattr(light.data, "size"):
-            light.data.size = size
-        elif hasattr(light.data, "shadow_soft_size"):
-            light.data.shadow_soft_size = size
-    return _object_summary(light)
+    return _create_light_tool(params)
 
 
 def execute_python(params: dict[str, Any]) -> dict[str, Any]:
@@ -4399,6 +4572,15 @@ def _modifier_property_json(value: Any) -> Any:
     """Convert a Blender property value to a JSON-compatible value."""
     if value is None or isinstance(value, str | int | float | bool):
         return value
+    if (
+        not isinstance(value, str | bytes | bytearray | dict)
+        and hasattr(value, "__len__")
+        and hasattr(value, "__getitem__")
+    ):
+        try:
+            return [_modifier_property_json(item) for item in value]
+        except Exception:
+            pass
     if hasattr(value, "__iter__") and not isinstance(value, bytes | bytearray | dict):
         try:
             return [_modifier_property_json(item) for item in value]
@@ -5019,20 +5201,11 @@ def _generic_object_tool(tool: str, params: dict[str, Any]) -> Any:
     if tool == "add_camera_constraint":
         return _camera_add_constraint_tool(params)
     if tool == "list_lights":
-        return [_object_summary(obj) for obj in bpy.data.objects if obj.type == "LIGHT"]
+        return _lights_list_tool(params)
     if tool == "delete_light":
-        return delete_object(params)
+        return _light_delete_tool(params)
     if tool == "set_light_property":
-        light = _object(params["name"])
-        property_name = params.get("property_name") or params.get("property")
-        if not property_name:
-            raise CommandError("InvalidParameters", "Property name is required.", 400)
-        setattr(light.data, property_name, params["value"])
-        return {
-            "name": light.name,
-            "property": property_name,
-            "value": getattr(light.data, property_name),
-        }
+        return _light_set_property_tool(params)
     if tool == "add_modifier":
         return _add_modifier_tool(params)
     if tool == "set_modifier_property":
@@ -8395,172 +8568,1095 @@ def _eevee_engine_id() -> str:
     return "BLENDER_EEVEE"
 
 
+
+def _cycles_has_compatible_gpu() -> bool:
+    addon = bpy.context.preferences.addons.get("cycles")
+    if addon is None:
+        return False
+    prefs = getattr(addon, "preferences", None)
+    if prefs is None:
+        return False
+    with contextlib.suppress(Exception):
+        prefs.refresh_devices()
+    for device in getattr(prefs, "devices", []):
+        if bool(getattr(device, "use", False)):
+            device_type = str(getattr(device, "type", "")).upper()
+            if device_type not in {"", "CPU", "NONE"}:
+                return True
+    return False
+
+
 def set_render_engine(params: dict[str, Any]) -> dict[str, Any]:
-    scene = bpy.context.scene
-    requested = str(params["engine"]).upper()
-    if requested in {"EEVEE", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"}:
-        candidates = [
-            _eevee_engine_id(),
-            "BLENDER_EEVEE",
-            "BLENDER_EEVEE_NEXT",
-            "EEVEE",
-        ]
-    elif requested in {"WORKBENCH", "BLENDER_WORKBENCH"}:
-        candidates = ["BLENDER_WORKBENCH", "WORKBENCH"]
-    else:
-        candidates = [requested]
-    last_error: Exception | None = None
-    engine = requested
-    for candidate in dict.fromkeys(candidates):
-        try:
-            scene.render.engine = candidate
-            engine = candidate
-            break
-        except Exception as exc:  # noqa: BLE001 - probe valid enum identifiers
-            last_error = exc
-    else:
+    raw = params.get("engine")
+    if not isinstance(raw, str) or not raw.strip():
+        raise CommandError("InvalidParams", "engine must be a non-empty string.", 400)
+    requested = raw.strip().upper()
+    engine_aliases = {
+        "CYCLES": "CYCLES",
+        "EEVEE": "EEVEE",
+        "BLENDER_EEVEE": "EEVEE",
+        "BLENDER_EEVEE_NEXT": "EEVEE",
+        "WORKBENCH": "WORKBENCH",
+        "BLENDER_WORKBENCH": "WORKBENCH",
+    }
+    if requested not in engine_aliases:
         raise CommandError(
-            "InvalidEngine",
-            f"Render engine '{params['engine']}' is not available: {last_error}",
+            "InvalidParams",
+            f"Unknown engine '{raw}'. Valid engines: {sorted(engine_aliases)}.",
             400,
         )
-    if params.get("device") and engine == "CYCLES":
-        scene.cycles.device = params["device"].upper()
+    canonical = engine_aliases[requested]
+    raw_device = params.get("device")
+    device = None
+    if raw_device is not None:
+        if not isinstance(raw_device, str) or raw_device.strip().upper() not in {"CPU", "GPU"}:
+            raise CommandError("InvalidParams", "device must be CPU, GPU or null.", 400)
+        device = raw_device.strip().upper()
+    if device is not None and canonical != "CYCLES":
+        raise CommandError(
+            "InvalidParams",
+            "device is only supported when engine is CYCLES.",
+            400,
+        )
+    scene = bpy.context.scene
+    old_engine = scene.render.engine
+    old_device = str(getattr(scene.cycles, "device", "CPU")) if hasattr(scene, "cycles") else None
+    target_engine = (
+        _eevee_engine_id()
+        if canonical == "EEVEE"
+        else ("BLENDER_WORKBENCH" if canonical == "WORKBENCH" else "CYCLES")
+    )
+    warning = None
+    actual_device = None
+    try:
+        scene.render.engine = target_engine
+        if canonical == "CYCLES" and hasattr(scene, "cycles"):
+            if device == "GPU":
+                if _cycles_has_compatible_gpu():
+                    scene.cycles.device = "GPU"
+                    actual_device = "GPU"
+                else:
+                    scene.cycles.device = "CPU"
+                    actual_device = "CPU"
+                    warning = (
+                        "No compatible Cycles GPU device is available; using CPU instead."
+                    )
+            elif device == "CPU":
+                scene.cycles.device = "CPU"
+                actual_device = "CPU"
+            else:
+                actual_device = str(scene.cycles.device)
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            scene.render.engine = old_engine
+            if old_device is not None:
+                scene.cycles.device = old_device
+        raise CommandError("InvalidParams", f"Could not set render engine: {exc}", 400) from exc
     return {
         "engine": scene.render.engine,
-        "device": getattr(scene.cycles, "device", None) if hasattr(scene, "cycles") else None,
+        "requested_engine": requested,
+        "device": actual_device,
+        "requested_device": device,
+        "warning": warning,
+        "warnings": [warning] if warning else [],
     }
+
+
+
+def _render_int_value(value: Any, name: str, minimum: int, maximum: int) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise CommandError("InvalidParams", f"{name} must be an integer.", 400)
+    if value < minimum or value > maximum:
+        raise CommandError(
+            "InvalidParams",
+            f"{name} must be between {minimum} and {maximum}; got {value}.",
+            400,
+        )
+    return value
 
 
 def set_render_resolution(params: dict[str, Any]) -> dict[str, Any]:
+    width = _render_int_value(params.get("width"), "width", 1, 32768)
+    height = _render_int_value(params.get("height"), "height", 1, 32768)
+    percentage = _render_int_value(params.get("percentage", 100), "percentage", 1, 100)
     scene = bpy.context.scene
-    scene.render.resolution_x = int(params["width"])
-    scene.render.resolution_y = int(params["height"])
-    scene.render.resolution_percentage = int(params.get("percentage", 100))
-    return {"width": scene.render.resolution_x, "height": scene.render.resolution_y, "percentage": scene.render.resolution_percentage}
-
-
-def set_render_output(params: dict[str, Any]) -> dict[str, Any]:
-    scene = bpy.context.scene
-    scene.render.filepath = params["output_path"]
-    scene.render.image_settings.file_format = params.get("file_format", "PNG").upper()
-    scene.render.image_settings.color_mode = params.get("color_mode", "RGBA").upper()
-    scene.render.image_settings.color_depth = str(params.get("color_depth", "8"))
-    if params.get("compression") is not None:
-        scene.render.image_settings.compression = int(params["compression"])
+    old = (
+        scene.render.resolution_x,
+        scene.render.resolution_y,
+        scene.render.resolution_percentage,
+    )
+    scene.render.resolution_x = width
+    scene.render.resolution_y = height
+    scene.render.resolution_percentage = percentage
+    effective_x = max(1, int(round(width * percentage / 100)))
+    effective_y = max(1, int(round(height * percentage / 100)))
     return {
-        "output_path": scene.render.filepath,
-        "file_format": scene.render.image_settings.file_format,
-        "color_mode": scene.render.image_settings.color_mode,
-        "color_depth": scene.render.image_settings.color_depth
+        "width": scene.render.resolution_x,
+        "height": scene.render.resolution_y,
+        "percentage": scene.render.resolution_percentage,
+        "effective_width": effective_x,
+        "effective_height": effective_y,
+        "previous": list(old),
     }
 
 
-def set_cycles_samples(params: dict[str, Any]) -> dict[str, Any]:
-    scene = bpy.context.scene
-    if hasattr(scene, "cycles"):
-        scene.cycles.samples = int(params["render_samples"])
-        if params.get("viewport_samples") is not None:
-            scene.cycles.preview_samples = int(params["viewport_samples"])
-        if params.get("use_denoising") is not None:
-            scene.cycles.use_denoising = bool(params["use_denoising"])
-        return {
-            "render_samples": scene.cycles.samples,
-            "viewport_samples": getattr(scene.cycles, "preview_samples", None),
-            "use_denoising": getattr(scene.cycles, "use_denoising", None)
+
+def _snapshot_render_output(scene: Any) -> dict[str, Any]:
+    """Capture all render output settings so they can be restored exactly."""
+    im = scene.render.image_settings
+    ffmpeg = getattr(scene.render, "ffmpeg", None)
+    return {
+        "filepath": scene.render.filepath,
+        "media_type": getattr(im, "media_type", None),
+        "file_format": im.file_format,
+        "color_mode": im.color_mode,
+        "color_depth": im.color_depth,
+        "compression": getattr(im, "compression", None),
+        "quality": getattr(im, "quality", None),
+        "ffmpeg_format": getattr(ffmpeg, "format", None),
+        "ffmpeg_codec": getattr(ffmpeg, "codec", None),
+        "resolution_x": scene.render.resolution_x,
+        "resolution_y": scene.render.resolution_y,
+        "resolution_percentage": scene.render.resolution_percentage,
+    }
+
+
+def _viewport_preview_percentage(width: int, height: int, percentage: int) -> int:
+    """Limit a viewport preview's longest side to MAX_PREVIEW_SIDE pixels."""
+    longest = max(int(width), int(height), 1)
+    limit = MAX_PREVIEW_SIDE * 100 // longest
+    return max(1, min(int(percentage), limit))
+
+
+def _restore_render_output(scene: Any, snapshot: dict[str, Any]) -> None:
+    """Restore output settings: media_type first, then file_format, then the rest."""
+    im = scene.render.image_settings
+    ffmpeg = getattr(scene.render, "ffmpeg", None)
+    media_type = snapshot.get("media_type")
+    if media_type is not None and hasattr(im, "media_type"):
+        with contextlib.suppress(Exception):
+            im.media_type = media_type
+    if snapshot.get("file_format") is not None:
+        with contextlib.suppress(Exception):
+            im.file_format = snapshot["file_format"]
+    for key in ("color_mode", "color_depth", "compression", "quality"):
+        value = snapshot.get(key)
+        if value is not None and hasattr(im, key):
+            with contextlib.suppress(Exception):
+                setattr(im, key, value)
+    if ffmpeg is not None:
+        if snapshot.get("ffmpeg_format") is not None:
+            with contextlib.suppress(Exception):
+                ffmpeg.format = snapshot["ffmpeg_format"]
+        if snapshot.get("ffmpeg_codec") is not None:
+            with contextlib.suppress(Exception):
+                ffmpeg.codec = snapshot["ffmpeg_codec"]
+    if snapshot.get("filepath") is not None:
+        scene.render.filepath = snapshot["filepath"]
+    for key in ("resolution_x", "resolution_y", "resolution_percentage"):
+        value = snapshot.get(key)
+        if value is not None:
+            with contextlib.suppress(Exception):
+                setattr(scene.render, key, value)
+
+
+@contextlib.contextmanager
+def _render_output_guard(scene: Any) -> Any:
+    """Save render output settings and always restore them on exit."""
+    snapshot = _snapshot_render_output(scene)
+    try:
+        yield snapshot
+    finally:
+        _restore_render_output(scene, snapshot)
+
+
+def _blender_valid_output_formats(scene: Any) -> set[str]:
+    """Return Blender image formats plus supported video container aliases."""
+    image = scene.render.image_settings
+    formats: set[str] = set()
+    try:
+        formats = {
+            str(item.identifier)
+            for item in image.bl_rna.properties["file_format"].enum_items
         }
-    raise CommandError("CyclesNotActive", "Cycles settings are not accessible.")
+    except Exception:
+        formats = set()
+    formats.update({"MP4", "MOV", "MKV", "AVI"})
+    return formats
+
+
+def _output_container_format(fmt: str) -> str | None:
+    return {
+        "MP4": "MPEG4",
+        "MOV": "QUICKTIME",
+        "MKV": "MKV",
+        "AVI": "AVI",
+    }.get(fmt)
+
+
+def _default_output_mode_depth(fmt: str) -> tuple[str, str]:
+    upper = fmt.upper()
+    if upper in {"MP4", "MOV", "MKV", "AVI", "FFMPEG", "JPEG"}:
+        return "RGB", "8"
+    if upper in {"OPEN_EXR", "OPEN_EXR_MULTILAYER"}:
+        return "RGBA", "32"
+    if upper == "HDR":
+        return "RGB", "32"
+    return "RGBA", "8"
+
+
+def _image_extension_to_format(ext: str) -> str | None:
+    return {
+        ".png": "PNG",
+        ".jpg": "JPEG",
+        ".jpeg": "JPEG",
+        ".exr": "OPEN_EXR",
+        ".tif": "TIFF",
+        ".tiff": "TIFF",
+        ".bmp": "BMP",
+        ".tga": "TARGA",
+        ".webp": "WEBP",
+        ".avif": "AVIF",
+        ".hdr": "HDR",
+        ".dpx": "DPX",
+        ".cin": "CINEON",
+        ".jp2": "JPEG2000",
+        ".j2k": "JPEG2000",
+    }.get(ext.lower())
+
+
+def _scene_format_extension(scene: Any, fmt: str) -> str:
+    extension = ""
+    try:
+        extension = str(scene.render.file_extension or "")
+    except Exception:
+        extension = ""
+    if not extension:
+        extension = {
+            "PNG": ".png",
+            "JPEG": ".jpg",
+            "OPEN_EXR": ".exr",
+            "TIFF": ".tif",
+            "BMP": ".bmp",
+            "TARGA": ".tga",
+            "WEBP": ".webp",
+            "AVIF": ".avif",
+            "HDR": ".hdr",
+        }.get(fmt.upper(), "." + fmt.lower())
+    if not extension.startswith("."):
+        extension = "." + extension
+    return extension
+
+
+def _configure_still_output_format(scene: Any, fmt: str) -> tuple[str, str]:
+    """Configure a compatible still-image format for render_image."""
+    image = scene.render.image_settings
+    media_type = "MULTI_LAYER_IMAGE" if fmt == "OPEN_EXR_MULTILAYER" else "IMAGE"
+    if hasattr(image, "media_type"):
+        image.media_type = media_type
+    try:
+        image.file_format = fmt
+    except Exception as exc:
+        raise CommandError(
+            "InvalidParams",
+            f"Output format '{fmt}' is not supported for still images: {exc}",
+            400,
+        ) from exc
+    default_mode, default_depth = _default_output_mode_depth(fmt)
+    candidates = [
+        (image.color_mode, image.color_depth),
+        (default_mode, default_depth),
+        ("RGBA", "8"),
+        ("RGB", "8"),
+        ("RGBA", "16"),
+        ("RGBA", "32"),
+        ("RGB", "32"),
+        ("BW", "8"),
+    ]
+    for mode, depth in candidates:
+        try:
+            image.color_mode = mode
+            image.color_depth = depth
+            if image.color_mode == mode and image.color_depth == depth:
+                return mode, depth
+        except Exception:
+            continue
+    raise CommandError(
+        "InvalidParams",
+        f"Could not choose compatible color_mode/color_depth for format '{fmt}'.",
+        400,
+    )
+
+
+def set_render_output(params: dict[str, Any]) -> dict[str, Any]:
+    output_path = params.get("output_path")
+    if not isinstance(output_path, str) or not output_path.strip():
+        raise CommandError("InvalidParams", "output_path must be a non-empty string.", 400)
+    raw_format = params.get("file_format", "PNG")
+    if not isinstance(raw_format, str):
+        raise CommandError("InvalidParams", "file_format must be a string.", 400)
+    scene = bpy.context.scene
+    fmt = raw_format.upper()
+    valid_formats = _blender_valid_output_formats(scene)
+    if fmt not in valid_formats:
+        raise CommandError(
+            "InvalidParams",
+            f"Invalid file_format '{raw_format}'. Valid formats: {sorted(valid_formats)}.",
+            400,
+        )
+    explicit_mode = None
+    if "color_mode" in params and params.get("color_mode") is not None:
+        raw_mode = params.get("color_mode")
+        if not isinstance(raw_mode, str):
+            raise CommandError("InvalidParams", "color_mode must be a string.", 400)
+        explicit_mode = raw_mode.upper()
+        if explicit_mode not in {"BW", "RGB", "RGBA"}:
+            raise CommandError("InvalidParams", "color_mode must be BW, RGB or RGBA.", 400)
+    explicit_depth = None
+    if "color_depth" in params and params.get("color_depth") is not None:
+        raw_depth = params.get("color_depth")
+        if isinstance(raw_depth, int) and not isinstance(raw_depth, bool):
+            raw_depth = str(raw_depth)
+        if not isinstance(raw_depth, str) or raw_depth not in {"8", "10", "12", "16", "32"}:
+            raise CommandError(
+                "InvalidParams", "color_depth must be one of 8, 10, 12, 16, 32.", 400
+            )
+        explicit_depth = raw_depth
+    compression = params.get("compression")
+    if compression is not None:
+        if not isinstance(compression, int) or isinstance(compression, bool):
+            raise CommandError("InvalidParams", "compression must be an integer 0..100.", 400)
+        if compression < 0 or compression > 100:
+            raise CommandError("InvalidParams", "compression must be between 0 and 100.", 400)
+    media_override = params.get("media_type")
+    if media_override is not None and not isinstance(media_override, str):
+        raise CommandError("InvalidParams", "media_type must be a string when provided.", 400)
+    ffmpeg_format_override = params.get("ffmpeg_format")
+    ffmpeg_codec_override = params.get("ffmpeg_codec")
+    for key, override in (
+        ("ffmpeg_format", ffmpeg_format_override),
+        ("ffmpeg_codec", ffmpeg_codec_override),
+    ):
+        if override is not None and not isinstance(override, str):
+            raise CommandError("InvalidParams", f"{key} must be a string when provided.", 400)
+    image = scene.render.image_settings
+    snapshot = _snapshot_render_output(scene)
+    video = (
+        media_override == "VIDEO"
+        if media_override is not None
+        else fmt in {"MP4", "MOV", "MKV", "AVI", "FFMPEG"}
+    )
+    default_mode, default_depth = _default_output_mode_depth(fmt)
+    if explicit_mode is not None:
+        modes = [explicit_mode]
+    else:
+        modes = []
+        for candidate in (default_mode, "RGBA", "RGB", "BW"):
+            if candidate not in modes:
+                modes.append(candidate)
+    if explicit_depth is not None:
+        depths = [explicit_depth]
+    else:
+        depths = []
+        for candidate in (default_depth, "8", "16", "32", "10", "12"):
+            if candidate not in depths:
+                depths.append(candidate)
+    chosen: tuple[str, str] | None = None
+    last_exc: Exception | None = None
+    for mode in modes:
+        if chosen is not None:
+            break
+        for depth in depths:
+            _restore_render_output(scene, snapshot)
+            try:
+                if video:
+                    if hasattr(image, "media_type"):
+                        image.media_type = media_override or "VIDEO"
+                    image.file_format = "FFMPEG"
+                    container = ffmpeg_format_override or _output_container_format(fmt)
+                    if container is not None:
+                        scene.render.ffmpeg.format = container
+                else:
+                    media_type = media_override or (
+                        "MULTI_LAYER_IMAGE"
+                        if fmt == "OPEN_EXR_MULTILAYER"
+                        else "IMAGE"
+                    )
+                    if hasattr(image, "media_type"):
+                        image.media_type = media_type
+                    image.file_format = fmt
+                if ffmpeg_format_override is not None and hasattr(scene.render, "ffmpeg"):
+                    scene.render.ffmpeg.format = ffmpeg_format_override
+                if ffmpeg_codec_override is not None and hasattr(scene.render, "ffmpeg"):
+                    scene.render.ffmpeg.codec = ffmpeg_codec_override
+                image.color_mode = mode
+                image.color_depth = depth
+                if compression is not None and hasattr(image, "compression"):
+                    image.compression = compression
+                expected_format = "FFMPEG" if video else fmt
+                if image.file_format != expected_format:
+                    raise ValueError(f"format clamped to {image.file_format}")
+                if image.color_mode != mode:
+                    raise ValueError(f"color_mode clamped to {image.color_mode}")
+                if image.color_depth != depth:
+                    raise ValueError(f"color_depth clamped to {image.color_depth}")
+                if (
+                    compression is not None
+                    and hasattr(image, "compression")
+                    and image.compression != compression
+                ):
+                    raise ValueError(f"compression clamped to {image.compression}")
+                chosen = (mode, depth)
+                break
+            except Exception as exc:
+                last_exc = exc
+    if chosen is None:
+        _restore_render_output(scene, snapshot)
+        valid_hint = (
+            "Choose compatible fields explicitly, for example PNG RGBA 8/16, JPEG RGB 8, "
+            "OPEN_EXR RGBA 16/32, WEBP RGBA 8, MP4/MOV/MKV/AVI RGB 8, or omit "
+            "color_mode/color_depth to let the handler choose defaults."
+        )
+        raise CommandError(
+            "InvalidParams",
+            f"Incompatible render output settings for format '{fmt}': {last_exc}. {valid_hint}",
+            400,
+        ) from last_exc
+    parent = os.path.dirname(os.path.abspath(output_path))
+    directory_created = False
+    try:
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+            directory_created = True
+        scene.render.filepath = output_path
+    except Exception as exc:
+        _restore_render_output(scene, snapshot)
+        raise CommandError(
+            "DirectoryCreationError",
+            f"Could not create or use output directory '{parent}': {exc}. "
+            "No render settings were changed.",
+            500,
+        ) from exc
+    response: dict[str, Any] = {
+        "output_path": output_path,
+        "filepath": scene.render.filepath,
+        "file_format": image.file_format,
+        "requested_file_format": fmt,
+        "media_type": getattr(image, "media_type", None),
+        "color_mode": image.color_mode,
+        "color_depth": image.color_depth,
+        "compression": getattr(image, "compression", None),
+        "directory_created": directory_created,
+        "valid_formats": sorted(valid_formats),
+    }
+    if video:
+        response["ffmpeg_format"] = scene.render.ffmpeg.format
+        response["ffmpeg_codec"] = scene.render.ffmpeg.codec
+    return response
+
+
+
+def set_cycles_samples(params: dict[str, Any]) -> dict[str, Any]:
+    render_samples = _render_int_value(params.get("render_samples"), "render_samples", 1, 100000)
+    viewport_samples = None
+    if params.get("viewport_samples") is not None:
+        viewport_samples = _render_int_value(
+            params.get("viewport_samples"), "viewport_samples", 1, 100000
+        )
+    use_denoising = params.get("use_denoising")
+    if use_denoising is not None and not isinstance(use_denoising, bool):
+        raise CommandError("InvalidParams", "use_denoising must be boolean or null.", 400)
+    scene = bpy.context.scene
+    cycles = getattr(scene, "cycles", None)
+    if cycles is None:
+        raise CommandError("CyclesUnavailable", "Scene has no Cycles settings.", 400)
+    cycles.samples = render_samples
+    if viewport_samples is not None:
+        cycles.preview_samples = viewport_samples
+    if use_denoising is not None:
+        cycles.use_denoising = use_denoising
+    return {
+        "render_samples": int(cycles.samples),
+        "viewport_samples": int(cycles.preview_samples),
+        "use_denoising": bool(cycles.use_denoising),
+    }
+
 
 
 def set_eevee_settings(params: dict[str, Any]) -> dict[str, Any]:
     scene = bpy.context.scene
     eevee = scene.eevee
-    if params.get("ambient_occlusion") is not None:
-        if hasattr(eevee, "use_ambient_occlusion"):
-            eevee.use_ambient_occlusion = bool(params["ambient_occlusion"])
-        elif hasattr(eevee, "use_gtao"):
-            eevee.use_gtao = bool(params["ambient_occlusion"])
-    if params.get("bloom") is not None:
+    named: dict[str, bool | None] = {}
+    for key in ("ambient_occlusion", "bloom", "shadows", "screen_space_reflections"):
+        raw = params.get(key)
+        if raw is not None and not isinstance(raw, bool):
+            raise CommandError("InvalidParams", f"{key} must be boolean or null.", 400)
+        named[key] = raw
+    raw_settings = params.get("settings", {})
+    if not isinstance(raw_settings, dict):
+        raise CommandError("InvalidParams", "settings must be an object/dict.", 400)
+    rna_props = eevee.bl_rna.properties
+    converted_settings: dict[str, Any] = {}
+    for key, value in raw_settings.items():
+        if not isinstance(key, str) or not key or not key.isidentifier() or key.startswith("_"):
+            raise CommandError("InvalidParams", f"Invalid EEVEE setting name {key!r}.", 400)
+        prop = rna_props.get(key)
+        if prop is None or prop.is_readonly:
+            valid = sorted(
+                p.identifier
+                for p in rna_props
+                if p.identifier != "rna_type" and not p.is_readonly
+            )
+            raise CommandError(
+                "InvalidParams",
+                f"Unknown or read-only EEVEE setting '{key}'. Valid settings include: "
+                f"{valid[:30]}.",
+                400,
+            )
+        converted_settings[key] = _validate_rna_value(prop, value, "EEVEE", key)
+    applied: dict[str, Any] = {}
+    unsupported: dict[str, str] = {}
+    mapped: dict[str, str] = {}
+    changes: dict[str, Any] = {}
+    if named["ambient_occlusion"] is not None:
+        attr = next(
+            (name for name in ("use_gtao", "use_ambient_occlusion") if hasattr(eevee, name)),
+            None,
+        )
+        if attr is None:
+            unsupported["ambient_occlusion"] = (
+                "Not available in this Blender version (EEVEE Next has no use_gtao/"
+                "use_ambient_occlusion property)."
+            )
+        else:
+            changes[attr] = named["ambient_occlusion"]
+            applied["ambient_occlusion"] = named["ambient_occlusion"]
+    if named["bloom"] is not None:
         if hasattr(eevee, "use_bloom"):
-            eevee.use_bloom = bool(params["bloom"])
-    if params.get("screen_space_reflections") is not None:
+            changes["use_bloom"] = named["bloom"]
+            applied["bloom"] = named["bloom"]
+        else:
+            unsupported["bloom"] = (
+                "Not available in this Blender version (EEVEE Next has no native bloom; "
+                "use set_renderer_effects compositor bloom)."
+            )
+    if named["shadows"] is not None:
+        if hasattr(eevee, "use_shadows"):
+            changes["use_shadows"] = named["shadows"]
+            applied["shadows"] = named["shadows"]
+        else:
+            unsupported["shadows"] = "Not available in this Blender version."
+    if named["screen_space_reflections"] is not None:
         if hasattr(eevee, "use_ssr"):
-            eevee.use_ssr = bool(params["screen_space_reflections"])
+            changes["use_ssr"] = named["screen_space_reflections"]
+            applied["screen_space_reflections"] = named["screen_space_reflections"]
         elif hasattr(eevee, "use_raytracing"):
-            eevee.use_raytracing = bool(params["screen_space_reflections"])
-    if params.get("shadows") is not None and hasattr(eevee, "use_shadows"):
-        eevee.use_shadows = bool(params["shadows"])
-    for k, v in params.get("settings", {}).items():
-        if hasattr(eevee, k):
-            setattr(eevee, k, v)
-    return {
-        "ambient_occlusion": getattr(eevee, "use_ambient_occlusion", getattr(eevee, "use_gtao", None)),
-        "bloom": getattr(eevee, "use_bloom", None),
-        "shadows": getattr(eevee, "use_shadows", None),
-        "ssr": getattr(eevee, "use_ssr", getattr(eevee, "use_raytracing", None))
+            changes["use_raytracing"] = named["screen_space_reflections"]
+            applied["screen_space_reflections"] = named["screen_space_reflections"]
+            mapped["screen_space_reflections"] = "use_raytracing"
+        else:
+            unsupported["screen_space_reflections"] = (
+                "Not available in this Blender version (no use_ssr or use_raytracing)."
+            )
+    for key, value in converted_settings.items():
+        changes[key] = value
+    old_values: dict[str, Any] = {}
+    try:
+        for attr, value in changes.items():
+            if attr not in old_values:
+                old_values[attr] = getattr(eevee, attr)
+            setattr(eevee, attr, value)
+    except Exception as exc:
+        for attr, value in old_values.items():
+            with contextlib.suppress(Exception):
+                setattr(eevee, attr, value)
+        raise CommandError(
+            "InvalidParams", f"Could not apply EEVEE settings atomically: {exc}", 400
+        ) from exc
+    response: dict[str, Any] = {
+        "engine": scene.render.engine,
+        "applied": applied,
+        "unsupported": unsupported,
+        "mapped": mapped,
+        "settings_applied": {
+            key: _modifier_property_json(getattr(eevee, key)) for key in converted_settings
+        },
     }
+    for key, value in named.items():
+        if value is None:
+            continue
+        if key in applied:
+            response[key] = applied[key]
+        else:
+            response[key] = f"Unavailable: {unsupported.get(key, 'unsupported')}"
+    return response
+
+
+
+def _cleanup_new_render_files(
+    parent: str,
+    files_before: set[str],
+    base_stem: str,
+    keep_path: str | None = None,
+) -> None:
+    """Remove newly created render files with the requested stem except keep_path."""
+    if not parent or not os.path.isdir(parent):
+        return
+    keep = os.path.abspath(keep_path) if keep_path else None
+    try:
+        entries = list(os.scandir(parent))
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.is_file() or entry.name in files_before:
+            continue
+        if os.path.splitext(entry.name)[0] != base_stem:
+            continue
+        if keep is not None and os.path.abspath(entry.path) == keep:
+            continue
+        with contextlib.suppress(Exception):
+            os.remove(entry.path)
 
 
 def render_image(params: dict[str, Any]) -> dict[str, Any]:
+    output_path = params.get("output_path")
+    if output_path is not None and (not isinstance(output_path, str) or not output_path.strip()):
+        raise CommandError("InvalidParams", "output_path must be non-empty when provided.", 400)
+    for key, default in (("write_still", True), ("use_viewport", False), ("wait", False)):
+        value = params.get(key, default)
+        if not isinstance(value, bool):
+            raise CommandError("InvalidParams", f"{key} must be boolean.", 400)
+    write_still = params.get("write_still", True)
+    use_viewport = params.get("use_viewport", False)
+    wait = params.get("wait", False)
     scene = bpy.context.scene
-    old_path = scene.render.filepath
-    if params.get("output_path"):
-        scene.render.filepath = params["output_path"]
-    bpy.ops.render.render(write_still=bool(params.get("write_still", True)))
-    res_path = scene.render.filepath
-    if params.get("output_path"):
-        scene.render.filepath = old_path
-    return {"status": "rendered", "filepath": res_path}
+    if use_viewport:
+        if bpy.app.background:
+            raise CommandError(
+                "ViewportRenderUnavailable",
+                "render_image use_viewport=True requires an interactive 3D viewport and is "
+                "not available in --background (no OpenGL context). Use use_viewport=False.",
+                400,
+            )
+    else:
+        camera = scene.camera
+        if camera is None or camera.type != "CAMERA":
+            raise CommandError(
+                "NoCamera",
+                "No active render camera is set. Use set_render_camera or create_camera first.",
+                400,
+            )
+    if use_viewport:
+        if bpy.context.screen is None or not any(
+            area.type == "VIEW_3D" for area in bpy.context.screen.areas
+        ):
+            raise CommandError(
+                "ViewportRenderUnavailable",
+                "No 3D viewport is available for use_viewport=True.",
+                400,
+            )
+    target_input = output_path if output_path is not None else scene.render.filepath
+    if write_still and (not isinstance(target_input, str) or not target_input.strip()):
+        raise CommandError("InvalidParams", "No output path is configured for render_image.", 400)
+    requested_format: str | None = None
+    requested_ext = ""
+    if isinstance(target_input, str) and target_input.strip():
+        requested_ext = os.path.splitext(target_input)[1].lower()
+        if requested_ext:
+            requested_format = _image_extension_to_format(requested_ext)
+            if requested_format is None:
+                supported = sorted({ext for ext in (
+                    ".png", ".jpg", ".jpeg", ".exr", ".tif", ".tiff", ".bmp",
+                    ".tga", ".webp", ".avif", ".hdr", ".dpx", ".cin", ".jp2", ".j2k",
+                )})
+                raise CommandError(
+                    "InvalidParams",
+                    f"Unknown output file extension '{requested_ext}'. Supported image "
+                    f"extensions: {supported}. No render was started.",
+                    400,
+                )
+        else:
+            image_state = scene.render.image_settings
+            media_type = getattr(image_state, "media_type", "IMAGE")
+            current_format = image_state.file_format
+            if media_type == "VIDEO" or current_format in {
+                "FFMPEG", "MP4", "MOV", "MKV", "AVI"
+            }:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Cannot render a still image without an extension while scene output is "
+                    f"video format '{current_format}'; use a .png/.jpg/.exr extension.",
+                    400,
+                )
+    parent = os.path.dirname(os.path.abspath(target_input)) if target_input else ""
+    directory_created = False
+    if write_still and target_input:
+        if parent and not os.path.isdir(parent):
+            try:
+                os.makedirs(parent, exist_ok=True)
+                directory_created = True
+            except Exception as exc:
+                raise CommandError(
+                    "DirectoryCreationError",
+                    f"Could not create output directory '{parent}': {exc}. "
+                    "No render was started.",
+                    500,
+                ) from exc
+    files_before: set[str] = set()
+    if write_still and parent and os.path.isdir(parent):
+        files_before = {item.name for item in os.scandir(parent) if item.is_file()}
+    base_stem = os.path.splitext(os.path.basename(target_input))[0] if target_input else ""
+    old_state = _snapshot_render_output(scene)
+    used_format = requested_format or scene.render.image_settings.file_format
+    actual_path: str | None = target_input
+    try:
+        with _render_output_guard(scene):
+            if output_path is not None:
+                scene.render.filepath = output_path
+            if requested_format is not None:
+                _configure_still_output_format(scene, requested_format)
+            else:
+                used_format = scene.render.image_settings.file_format
+                extension = _scene_format_extension(scene, used_format)
+                if target_input and not os.path.splitext(target_input)[1]:
+                    actual_path = target_input + extension
+                else:
+                    actual_path = target_input
+            if use_viewport:
+                bpy.ops.render.opengl(write_still=bool(write_still), view_context=True)
+            else:
+                bpy.ops.render.render(write_still=bool(write_still))
+    except Exception as exc:
+        if write_still and target_input:
+            _cleanup_new_render_files(parent, files_before, base_stem)
+        raise CommandError("RenderFailed", f"render_image failed: {exc}", 500) from exc
+    if write_still:
+        final_path = actual_path
+        if (
+            final_path
+            and (not os.path.isfile(final_path) or os.path.getsize(final_path) == 0)
+            and parent
+            and os.path.isdir(parent)
+        ):
+            new_files = [
+                os.path.join(parent, item.name)
+                for item in os.scandir(parent)
+                if item.is_file() and item.name not in files_before
+            ]
+            matching = [
+                item for item in new_files
+                if os.path.basename(item).startswith(base_stem)
+            ]
+            candidates = matching or new_files
+            if len(candidates) == 1 and final_path:
+                with contextlib.suppress(Exception):
+                    os.replace(candidates[0], final_path)
+        if not final_path or not os.path.isfile(final_path) or os.path.getsize(final_path) == 0:
+            _cleanup_new_render_files(parent, files_before, base_stem)
+            raise CommandError(
+                "RenderFailed",
+                f"Render finished but output file '{final_path}' was not created or is empty.",
+                500,
+            )
+        _cleanup_new_render_files(parent, files_before, base_stem, keep_path=final_path)
+    else:
+        final_path = None
+    wait_note = (
+        "Rendering is synchronous in this bridge; call waited until completion."
+        if not wait
+        else "Render completed synchronously."
+    )
+    percentage = max(1, scene.render.resolution_percentage) / 100.0
+    return {
+        "status": "rendered",
+        "filepath": final_path,
+        "output_path": output_path,
+        "write_still": bool(write_still),
+        "use_viewport": bool(use_viewport),
+        "width": max(1, int(round(scene.render.resolution_x * percentage))),
+        "height": max(1, int(round(scene.render.resolution_y * percentage))),
+        "format": used_format,
+        "format_preserved": scene.render.image_settings.file_format == old_state["file_format"],
+        "path_restored": scene.render.filepath == old_state["filepath"],
+        "directory_created": directory_created,
+        "waited": True,
+        "wait_requested": wait,
+        "wait_note": wait_note,
+    }
+
 
 
 def render_animation(params: dict[str, Any]) -> dict[str, Any]:
+    output_path = params.get("output_path")
+    if output_path is not None and (not isinstance(output_path, str) or not output_path.strip()):
+        raise CommandError("InvalidParams", "output_path must be non-empty when provided.", 400)
+    wait = params.get("wait", False)
+    if not isinstance(wait, bool):
+        raise CommandError("InvalidParams", "wait must be boolean.", 400)
+    start_param = params.get("start_frame")
+    end_param = params.get("end_frame")
+    for name, value in (("start_frame", start_param), ("end_frame", end_param)):
+        if value is not None:
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise CommandError("InvalidParams", f"{name} must be an integer.", 400)
+            if value < 0:
+                raise CommandError("InvalidParams", f"{name} must be >= 0.", 400)
     scene = bpy.context.scene
-    old_path = scene.render.filepath
-    if params.get("output_path"):
-        scene.render.filepath = params["output_path"]
+    camera = scene.camera
+    if camera is None or camera.type != "CAMERA":
+        raise CommandError(
+            "NoCamera",
+            "No active render camera is set; render_animation requires a camera.",
+            400,
+        )
     old_start = scene.frame_start
     old_end = scene.frame_end
-    if params.get("start_frame") is not None:
-        scene.frame_start = int(params["start_frame"])
-    if params.get("end_frame") is not None:
-        scene.frame_end = int(params["end_frame"])
-    
-    bpy.ops.render.render(animation=True)
-    
-    if params.get("output_path"):
-        scene.render.filepath = old_path
-    if params.get("start_frame") is not None:
-        scene.frame_start = old_start
-    if params.get("end_frame") is not None:
-        scene.frame_end = old_end
-    return {"status": "rendered_animation"}
+    old_current = scene.frame_current
+    old_path = scene.render.filepath
+    old_step = scene.frame_step
+    new_start = old_start if start_param is None else start_param
+    new_end = old_end if end_param is None else end_param
+    if new_end < new_start:
+        raise CommandError(
+            "InvalidParams",
+            f"end_frame ({new_end}) must be >= start_frame ({new_start}).",
+            400,
+        )
+    target_prefix = output_path if output_path is not None else old_path
+    if not isinstance(target_prefix, str) or not target_prefix.strip():
+        raise CommandError("InvalidParams", "No output path configured for render_animation.", 400)
+    parent = os.path.dirname(os.path.abspath(target_prefix))
+    directory_created = False
+    if parent and not os.path.isdir(parent):
+        try:
+            os.makedirs(parent, exist_ok=True)
+            directory_created = True
+        except Exception as exc:
+            raise CommandError(
+                "DirectoryCreationError",
+                f"Could not create output directory '{parent}': {exc}. "
+                "No render was started.",
+                500,
+            ) from exc
+    image_state = scene.render.image_settings
+    media_type = getattr(image_state, "media_type", "IMAGE")
+    current_format = image_state.file_format
+    is_video_output = (
+        media_type == "VIDEO"
+        or current_format in {"FFMPEG", "MP4", "MOV", "MKV", "AVI"}
+    )
+    files_before = {
+        item.name for item in os.scandir(parent) if item.is_file()
+    } if parent else set()
+    error: Exception | None = None
+    result: Any = None
+    try:
+        with _render_output_guard(scene):
+            scene.frame_start = new_start
+            scene.frame_end = new_end
+            scene.frame_step = 1
+            if output_path is not None:
+                scene.render.filepath = output_path
+            scene.frame_set(new_start)
+            result = bpy.ops.render.render(animation=True)
+    except Exception as exc:
+        error = exc
+    finally:
+        with contextlib.suppress(Exception):
+            scene.frame_start = old_start
+            scene.frame_end = old_end
+            scene.frame_step = old_step
+            scene.frame_set(old_current)
+    if error is not None:
+        raise CommandError(
+            "RenderFailed", f"render_animation failed: {error}", 500
+        ) from error
+    if isinstance(result, set) and "FINISHED" not in result:
+        raise CommandError("RenderFailed", f"render_animation returned {result}.", 500)
+    files_after = [
+        os.path.join(parent, item.name)
+        for item in sorted(os.scandir(parent), key=lambda entry: entry.name)
+        if item.is_file() and item.name not in files_before
+    ] if parent else []
+    expected_frames = list(range(new_start, new_end + 1))
+    if is_video_output:
+        if (
+            output_path is not None
+            and os.path.isfile(output_path)
+            and os.path.getsize(output_path) > 0
+        ):
+            files_after = [output_path]
+        elif not files_after:
+            raise CommandError(
+                "RenderFailed",
+                "render_animation produced no video output file.",
+                500,
+            )
+    else:
+        if len(files_after) != len(expected_frames):
+            raise CommandError(
+                "RenderFailed",
+                f"render_animation produced {len(files_after)} file(s) for "
+                f"{len(expected_frames)} requested frame(s).",
+                500,
+            )
+    wait_note = (
+        "Rendering is synchronous in this bridge; call waited until completion."
+        if not wait
+        else "Render completed synchronously."
+    )
+    return {
+        "status": "rendered",
+        "filepath": target_prefix,
+        "output_path": output_path,
+        "frame_start": new_start,
+        "frame_end": new_end,
+        "frames": expected_frames,
+        "frames_rendered": len(expected_frames),
+        "files": files_after,
+        "is_video": is_video_output,
+        "directory_created": directory_created,
+        "restored": {
+            "frame_start": old_start,
+            "frame_end": old_end,
+            "frame_current": old_current,
+            "filepath": old_path,
+        },
+        "waited": True,
+        "wait_requested": wait,
+        "wait_note": wait_note,
+    }
+
 
 
 def add_render_pass(params: dict[str, Any]) -> dict[str, Any]:
-    vl = bpy.context.view_layer
-    pass_name = params["pass_name"].lower()
-    attr = f"use_pass_{pass_name}"
-    if hasattr(vl, attr):
-        setattr(vl, attr, bool(params.get("enabled", True)))
-        return {"pass_name": pass_name, "enabled": getattr(vl, attr)}
-    raise CommandError("PassNotFound", f"Render pass '{params['pass_name']}' is not supported directly on view layer.")
+    pass_name = params.get("pass_name")
+    if not isinstance(pass_name, str) or not pass_name.strip():
+        raise CommandError("InvalidParams", "pass_name must be a non-empty string.", 400)
+    enabled = params.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise CommandError("InvalidParams", "enabled must be boolean.", 400)
+    view_layer_name = params.get("view_layer")
+    if view_layer_name is not None and (
+        not isinstance(view_layer_name, str) or not view_layer_name.strip()
+    ):
+        raise CommandError("InvalidParams", "view_layer must be non-empty when provided.", 400)
+    scene = bpy.context.scene
+    if view_layer_name is not None:
+        layer = scene.view_layers.get(view_layer_name)
+        if layer is None:
+            available = [item.name for item in scene.view_layers]
+            raise CommandError(
+                "InvalidParams",
+                f"View layer '{view_layer_name}' does not exist; available: {available}.",
+                404,
+            )
+    else:
+        layer = bpy.context.view_layer
+    clean = pass_name.strip()
+    attr_name = clean if clean.startswith("use_pass_") else f"use_pass_{clean.lower()}"
+    if not attr_name.isidentifier() or "__" in attr_name:
+        raise CommandError("InvalidParams", f"Invalid pass_name '{pass_name}'.", 400)
+    props = layer.bl_rna.properties
+    prop = props.get(attr_name)
+    if prop is None or prop.type != "BOOLEAN":
+        supported = sorted(
+            p.identifier[len("use_pass_"):].upper()
+            for p in props
+            if p.identifier.startswith("use_pass_") and p.type == "BOOLEAN"
+        )
+        raise CommandError(
+            "InvalidParams",
+            f"Unknown render pass '{pass_name}'. Supported passes include: {supported}.",
+            400,
+        )
+    old_value = bool(getattr(layer, attr_name))
+    setattr(layer, attr_name, enabled)
+    return {
+        "view_layer": layer.name,
+        "pass_name": clean.upper(),
+        "property": attr_name,
+        "enabled": bool(getattr(layer, attr_name)),
+        "previous": old_value,
+    }
+
 
 
 def set_color_management(params: dict[str, Any]) -> dict[str, Any]:
     scene = bpy.context.scene
+    display = scene.display_settings
     vs = scene.view_settings
-    ds = scene.display_settings
-    if params.get("display_device"):
-        ds.display_device = params["display_device"]
-    if params.get("view_transform"):
-        vs.view_transform = params["view_transform"]
-    if params.get("look"):
-        vs.look = params["look"]
-    if params.get("exposure") is not None:
-        vs.exposure = float(params["exposure"])
-    if params.get("gamma") is not None:
-        vs.gamma = float(params["gamma"])
-    return {"view_transform": vs.view_transform, "exposure": vs.exposure, "gamma": vs.gamma}
+    raw_display = params.get("display_device")
+    raw_transform = params.get("view_transform")
+    raw_look = params.get("look")
+    for name, raw in (
+        ("display_device", raw_display),
+        ("view_transform", raw_transform),
+        ("look", raw_look),
+    ):
+        if raw is not None and (not isinstance(raw, str) or not raw.strip()):
+            raise CommandError("InvalidParams", f"{name} must be a non-empty string.", 400)
+    exposure = params.get("exposure")
+    if exposure is not None:
+        exposure = _require_number(exposure, "exposure")
+    gamma = params.get("gamma")
+    if gamma is not None:
+        gamma = _require_number(gamma, "gamma", positive=True)
+    snapshot = (
+        display.display_device,
+        vs.view_transform,
+        vs.look,
+        vs.exposure,
+        vs.gamma,
+    )
+    try:
+        if raw_display is not None:
+            try:
+                display.display_device = raw_display
+            except Exception as exc:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Invalid display_device '{raw_display}'. Valid options: {exc}",
+                    400,
+                ) from exc
+        if raw_transform is not None:
+            try:
+                vs.view_transform = raw_transform
+            except Exception as exc:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Invalid view_transform '{raw_transform}'. Valid options: {exc}",
+                    400,
+                ) from exc
+        if raw_look is not None:
+            try:
+                vs.look = raw_look
+            except Exception as exc:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Invalid look '{raw_look}'. Valid options: {exc}",
+                    400,
+                ) from exc
+        if exposure is not None:
+            vs.exposure = float(exposure)
+        if gamma is not None:
+            vs.gamma = float(gamma)
+    except Exception:
+        with contextlib.suppress(Exception):
+            display.display_device = snapshot[0]
+            vs.view_transform = snapshot[1]
+            vs.look = snapshot[2]
+            vs.exposure = snapshot[3]
+            vs.gamma = snapshot[4]
+        raise
+    return {
+        "display_device": display.display_device,
+        "view_transform": vs.view_transform,
+        "look": vs.look,
+        "exposure": float(vs.exposure),
+        "gamma": float(vs.gamma),
+        "previous": list(snapshot),
+    }
 
 
 
@@ -9485,6 +10581,16 @@ def import_file(params: dict[str, Any]) -> dict[str, Any]:
 
 def export_file(params: dict[str, Any]) -> dict[str, Any]:
     filepath = params["file_path"]
+    selected_only_value = params.get("selected_only", False)
+    if not isinstance(selected_only_value, bool):
+        raise CommandError("InvalidParams", "selected_only must be a boolean.", 400)
+    if selected_only_value and not bpy.context.selected_objects:
+        raise CommandError(
+            "NoSelection",
+            "selected_only=True requires at least one selected object; select objects "
+            "before exporting. No file was created or modified.",
+            400,
+        )
     fmt = params.get("file_format", "AUTO").upper()
     if fmt == "AUTO":
         ext = os.path.splitext(filepath)[1].lower()
@@ -9496,6 +10602,19 @@ def export_file(params: dict[str, Any]) -> dict[str, Any]:
         fmt = ext_map.get(ext, "AUTO")
     if fmt == "AUTO":
         raise CommandError("UnknownFormat", "Could not automatically determine the file format.")
+    if selected_only_value and fmt in {"OBJ", "STL", "PLY"}:
+        selected_objects = list(bpy.context.selected_objects)
+        geometry_types = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
+        if not any(obj.type in geometry_types for obj in selected_objects):
+            selected_types = sorted({obj.type for obj in selected_objects}) or ["NONE"]
+            raise CommandError(
+                "NoExportableGeometry",
+                f"selected_only=True for {fmt} requires at least one selected geometry "
+                f"object (MESH/CURVE/SURFACE/FONT/META); selected objects are "
+                f"{selected_types}. Cameras are not exported by {fmt}. No file was created "
+                "or modified.",
+                400,
+            )
     opts = dict(params.get("options", {}))
     selected_only = params.get("selected_only", False)
     warnings_list: list[str] = []
@@ -9787,84 +10906,181 @@ def install_addon(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+
+_LIGHT_ROLE_PROPERTY = "mcp:light_role"
+
+
+def _tool_light_by_role(role: str) -> Any:
+    """Return the LIGHT object created by this tool for role, if still present."""
+    for obj in bpy.data.objects:
+        if obj.type == "LIGHT" and obj.get(_LIGHT_ROLE_PROPERTY) == role:
+            return obj
+    return None
+
+
+def _alternate_tool_light_name(preferred: str) -> str:
+    """Pick a non-colliding object name, preserving the user's object."""
+    if bpy.data.objects.get(preferred) is None:
+        return preferred
+    candidate = f"{preferred}_MCP"
+    if bpy.data.objects.get(candidate) is None:
+        return candidate
+    index = 2
+    while bpy.data.objects.get(f"{candidate}_{index}") is not None:
+        index += 1
+    return f"{candidate}_{index}"
+
+
+def _apply_tool_area_light(
+    preferred_name: str,
+    role: str,
+    position: Vector,
+    target_world: Vector,
+    energy: float,
+    size_x: float,
+    size_y: float | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Create or reuse a marked AREA light and aim it at target_world."""
+    light_obj = _tool_light_by_role(role)
+    if light_obj is None:
+        name = _alternate_tool_light_name(preferred_name)
+        light_data = bpy.data.lights.new(name, "AREA")
+        light_obj = bpy.data.objects.new(name, light_data)
+        bpy.context.scene.collection.objects.link(light_obj)
+    light_obj[_LIGHT_ROLE_PROPERTY] = role
+    light_obj.data.type = "AREA"
+    light_data = light_obj.data
+    light_data.energy = energy
+    light_data.size = size_x
+    if size_y is not None and hasattr(light_data, "size_y"):
+        light_data.size_y = size_y
+    direction = target_world - position
+    if direction.length <= 1e-8:
+        direction = Vector((0.0, 0.0, -1.0))
+    quat = direction.to_track_quat("-Z", "Y")
+    from mathutils import Matrix
+
+    light_obj.matrix_world = Matrix.Translation(position) @ quat.to_matrix().to_4x4()
+    entry: dict[str, Any] = {
+        "name": light_obj.name,
+        "light_type": "AREA",
+        "energy": float(light_data.energy),
+        "size": float(light_data.size),
+        "location": [float(v) for v in light_obj.matrix_world.translation],
+    }
+    if size_y is not None and hasattr(light_data, "size_y"):
+        entry["size_y"] = float(light_data.size_y)
+    return light_obj, entry
+
+
 def create_three_point_lighting(params: dict[str, Any]) -> dict[str, Any]:
     target_name = params.get("target_object")
-    if target_name:
+    target_obj = None
+    if target_name is not None:
+        if not isinstance(target_name, str) or not target_name.strip():
+            raise CommandError("InvalidParams", "target_object must be non-empty.", 400)
         target_obj = _object(target_name)
-        target_loc = target_obj.location
+        bpy.context.view_layer.update()
+        target_world = target_obj.matrix_world.translation.copy()
     else:
-        target_loc = Vector((0.0, 0.0, 0.0))
-        if bpy.context.active_object:
-            target_loc = bpy.context.active_object.location
-            
-    distance = params.get("distance", 5.0)
-    
-    key_pos = target_loc + Vector((-0.7 * distance, -0.7 * distance, 0.6 * distance))
-    key_data = bpy.data.lights.new(name="Key_Light", type="AREA")
-    key_data.energy = params.get("key_energy", 800.0)
-    key_obj = bpy.data.objects.new(name="Key_Light", object_data=key_data)
-    bpy.context.collection.objects.link(key_obj)
-    key_obj.location = key_pos
-    dir_key = target_loc - key_obj.location
-    key_obj.rotation_euler = dir_key.to_track_quat("-Z", "Y").to_euler()
-    
-    fill_pos = target_loc + Vector((0.8 * distance, -0.6 * distance, 0.3 * distance))
-    fill_data = bpy.data.lights.new(name="Fill_Light", type="AREA")
-    fill_data.energy = params.get("fill_energy", 250.0)
-    fill_obj = bpy.data.objects.new(name="Fill_Light", object_data=fill_data)
-    bpy.context.collection.objects.link(fill_obj)
-    fill_obj.location = fill_pos
-    dir_fill = target_loc - fill_obj.location
-    fill_obj.rotation_euler = dir_fill.to_track_quat("-Z", "Y").to_euler()
-    
-    rim_pos = target_loc + Vector((0.0, 0.9 * distance, 0.8 * distance))
-    rim_data = bpy.data.lights.new(name="Rim_Light", type="SPOT" if distance < 8 else "SUN")
-    rim_data.energy = params.get("rim_energy", 450.0)
-    rim_obj = bpy.data.objects.new(name="Rim_Light", object_data=rim_data)
-    bpy.context.collection.objects.link(rim_obj)
-    rim_obj.location = rim_pos
-    dir_rim = target_loc - rim_obj.location
-    rim_obj.rotation_euler = dir_rim.to_track_quat("-Z", "Y").to_euler()
-    
+        bpy.context.view_layer.update()
+        active = bpy.context.view_layer.objects.active
+        target_world = (
+            active.matrix_world.translation.copy()
+            if active is not None
+            else Vector((0.0, 0.0, 0.0))
+        )
+    distance = _require_number(params.get("distance", 5.0), "distance", positive=True)
+    key_energy = _require_number(params.get("key_energy", 800.0), "key_energy", minimum=0.0)
+    fill_energy = _require_number(params.get("fill_energy", 250.0), "fill_energy", minimum=0.0)
+    rim_energy = _require_number(params.get("rim_energy", 450.0), "rim_energy", minimum=0.0)
+    desired = [
+        ("Key_Light", "three_point_key", Vector((-0.7, -0.7, 0.6)) * distance, key_energy, 1.5),
+        ("Fill_Light", "three_point_fill", Vector((0.9, -0.5, 0.3)) * distance, fill_energy, 2.0),
+        ("Rim_Light", "three_point_rim", Vector((0.2, 0.9, 0.7)) * distance, rim_energy, 1.2),
+    ]
+    updated: list[dict[str, Any]] = []
+    for name, role, offset, energy, size in desired:
+        position = target_world + offset
+        _, entry = _apply_tool_area_light(
+            name, role, position, target_world, energy, size
+        )
+        updated.append(entry)
     return {
-        "key_light": key_obj.name,
-        "fill_light": fill_obj.name,
-        "rim_light": rim_obj.name
+        "target": target_obj.name if target_obj is not None else None,
+        "target_world": [float(v) for v in target_world],
+        "distance": distance,
+        "lights": updated,
+        "light_names": [item["name"] for item in updated],
+        "key_light": updated[0]["name"],
+        "fill_light": updated[1]["name"],
+        "rim_light": updated[2]["name"],
     }
 
 
+
 def create_hdri_lighting(params: dict[str, Any]) -> dict[str, Any]:
+    hdri_path = params.get("hdri_path")
+    if not isinstance(hdri_path, str) or not hdri_path.strip():
+        raise CommandError("InvalidParams", "hdri_path must be a non-empty string.", 400)
+    strength = _require_number(params.get("strength", 1.0), "strength", minimum=0.0)
+    rotation = _require_number(params.get("rotation", 0.0), "rotation")
+    absolute = bpy.path.abspath(hdri_path)
+    if not os.path.isfile(absolute):
+        raise CommandError(
+            "HDRILoadFailed",
+            f"HDRI file '{hdri_path}' does not exist; world was not changed.",
+            404,
+        )
+    try:
+        image = bpy.data.images.load(absolute, check_existing=True)
+    except Exception as exc:
+        raise CommandError(
+            "HDRILoadFailed",
+            f"Could not load HDRI '{hdri_path}': {exc}; world was not changed.",
+            400,
+        ) from exc
     scene = bpy.context.scene
-    scene.use_nodes = True
-    world = scene.world or bpy.data.worlds.new("World")
-    scene.world = world
+    world = scene.world
+    if world is None:
+        world = bpy.data.worlds.new("World")
+        scene.world = world
+    tool_key = "mcp_tool_nodes_create_hdri_lighting"
+    user_nodes = _material_user_nodes(world, tool_key)
+    warnings = _user_node_warning_messages(user_nodes)
     world.use_nodes = True
-    
     nodes = world.node_tree.nodes
     links = world.node_tree.links
     nodes.clear()
-    
     output = nodes.new("ShaderNodeOutputWorld")
-    bg = nodes.new("ShaderNodeBackground")
-    bg.inputs["Strength"].default_value = params.get("strength", 1.0)
-    
-    env = nodes.new("ShaderNodeTexEnvironment")
-    try:
-        env.image = bpy.data.images.load(params["hdri_path"])
-    except Exception as e:
-        raise CommandError("HDRILoadFailed", f"Failed to load HDRI file: {str(e)}")
-        
+    output.name = "HDRI Output"
+    background = nodes.new("ShaderNodeBackground")
+    background.name = "HDRI Background"
+    env_texture = nodes.new("ShaderNodeTexEnvironment")
+    env_texture.name = "HDRI Environment"
+    tex_coord = nodes.new("ShaderNodeTexCoord")
+    tex_coord.name = "HDRI Coord"
     mapping = nodes.new("ShaderNodeMapping")
-    rot = params.get("rotation", 0.0)
-    mapping.inputs["Rotation"].default_value = (0.0, 0.0, rot)
-    coord = nodes.new("ShaderNodeTexCoord")
-    
-    links.new(coord.outputs["Generated"], mapping.inputs["Vector"])
-    links.new(mapping.outputs["Vector"], env.inputs["Vector"])
-    links.new(env.outputs["Color"], bg.inputs["Color"])
-    links.new(bg.outputs["Background"], output.inputs["Surface"])
-    
-    return {"hdri_path": params["hdri_path"], "strength": bg.inputs["Strength"].default_value}
+    mapping.name = "HDRI Mapping"
+    env_texture.image = image
+    background.inputs["Strength"].default_value = strength
+    mapping.inputs["Rotation"].default_value = (0.0, 0.0, rotation)
+    links.new(tex_coord.outputs["Generated"], mapping.inputs["Vector"])
+    links.new(mapping.outputs["Vector"], env_texture.inputs["Vector"])
+    links.new(env_texture.outputs["Color"], background.inputs["Color"])
+    links.new(background.outputs["Background"], output.inputs["Surface"])
+    _store_tool_nodes(world, tool_key)
+    return {
+        "world": world.name,
+        "hdri_path": hdri_path,
+        "image": image.name,
+        "strength": float(background.inputs["Strength"].default_value),
+        "rotation": float(rotation),
+        "nodes": [node.name for node in nodes],
+        "mapping_rotation": [float(v) for v in mapping.inputs["Rotation"].default_value],
+        "warnings": warnings,
+        "removed_user_nodes": user_nodes,
+    }
 
 
 def create_rotation_animation(params: dict[str, Any]) -> dict[str, Any]:
@@ -10083,135 +11299,235 @@ def setup_advanced_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
     return response
 
 
+
+def _resolve_studio_look(view_transform: str, look: str) -> str:
+    scene = bpy.context.scene
+    virtual_settings = scene.view_settings
+    old_transform = virtual_settings.view_transform
+    old_look = virtual_settings.look
+    try:
+        try:
+            virtual_settings.view_transform = view_transform
+        except Exception as exc:
+            raise CommandError(
+                "InvalidParams",
+                f"Invalid view_transform '{view_transform}'. Valid options: {exc}",
+                400,
+            ) from exc
+        candidates = [look]
+        if look == "Medium High Contrast" and view_transform == "AgX":
+            candidates.append("AgX - Medium High Contrast")
+        last_error: Exception | None = None
+        for candidate in candidates:
+            try:
+                virtual_settings.look = candidate
+                return str(virtual_settings.look)
+            except Exception as exc:
+                last_error = exc
+        raise CommandError(
+            "InvalidParams",
+            f"Invalid look '{look}' for view_transform '{view_transform}'. "
+            f"Valid options: {last_error}",
+            400,
+        )
+    finally:
+        try:
+            virtual_settings.view_transform = old_transform
+            virtual_settings.look = old_look
+        except Exception:
+            pass
+
+
 def setup_studio_backdrop_and_lighting(params: dict[str, Any]) -> dict[str, Any]:
     backdrop_name = params.get("backdrop_name", "Studio_Backdrop")
-    backdrop_size = params.get("backdrop_size", 20.0)
-    
-    if backdrop_name in bpy.data.objects:
-        bpy.data.objects.remove(bpy.data.objects[backdrop_name], do_unlink=True)
-        
+    if not isinstance(backdrop_name, str) or not backdrop_name.strip():
+        raise CommandError("InvalidParams", "backdrop_name must be non-empty.", 400)
+    backdrop_size = _require_number(
+        params.get("backdrop_size", 20.0), "backdrop_size", positive=True
+    )
+    curve_radius = _require_number(
+        params.get("backdrop_curve_radius", 4.0), "backdrop_curve_radius", minimum=0.0
+    )
+    rgba, _ = _parse_color(params.get("backdrop_color", "#e2e2e2"))
+    target_name = params.get("target_object")
+    target_obj = None
+    if target_name is not None:
+        if not isinstance(target_name, str) or not target_name.strip():
+            raise CommandError("InvalidParams", "target_object must be non-empty.", 400)
+        target_obj = _object(target_name)
+    camera_name = params.get("camera_name")
+    camera_obj = None
+    if camera_name is not None:
+        if not isinstance(camera_name, str) or not camera_name.strip():
+            raise CommandError("InvalidParams", "camera_name must be non-empty.", 400)
+        camera_obj = _object(camera_name)
+        if camera_obj.type != "CAMERA":
+            raise CommandError(
+                "InvalidObjectType",
+                f"camera_name '{camera_name}' is {camera_obj.type}, not CAMERA.",
+                400,
+            )
+    light_distance = _require_number(
+        params.get("light_distance", 8.0), "light_distance", positive=True
+    )
+    key_size = _require_number(params.get("key_size", 4.0), "key_size", positive=True)
+    key_size_y = _require_number(params.get("key_size_y", 3.0), "key_size_y", positive=True)
+    key_energy = _require_number(params.get("key_energy", 1200.0), "key_energy", minimum=0.0)
+    fill_size = _require_number(params.get("fill_size", 5.0), "fill_size", positive=True)
+    fill_energy = _require_number(params.get("fill_energy", 400.0), "fill_energy", minimum=0.0)
+    rim_size = _require_number(params.get("rim_size", 3.0), "rim_size", positive=True)
+    rim_energy = _require_number(params.get("rim_energy", 800.0), "rim_energy", minimum=0.0)
+    aperture = _require_number(params.get("aperture_fstop", 2.8), "aperture_fstop", positive=True)
+    view_transform = params.get("view_transform", "AgX")
+    look = params.get("look", "Medium High Contrast")
+    if not isinstance(view_transform, str) or not view_transform.strip():
+        raise CommandError("InvalidParams", "view_transform must be non-empty.", 400)
+    if not isinstance(look, str) or not look.strip():
+        raise CommandError("InvalidParams", "look must be non-empty.", 400)
+    resolved_look = _resolve_studio_look(view_transform, look)
+    existing_backdrop = bpy.data.objects.get(backdrop_name)
+    if existing_backdrop is not None and existing_backdrop.get("mcp:role") != "studio_backdrop":
+        raise CommandError(
+            "InvalidObjectType",
+            f"Object '{backdrop_name}' exists and was not created by studio setup.",
+            400,
+        )
+    studio_lights = [
+        ("Studio_Key", "studio_key", key_energy, key_size, key_size_y,
+         Vector((-0.8, -1.0, 0.8))),
+        ("Studio_Fill", "studio_fill", fill_energy, fill_size, fill_size,
+         Vector((1.0, -0.6, 0.4))),
+        ("Studio_Rim", "studio_rim", rim_energy, rim_size, rim_size,
+         Vector((0.2, 1.0, 0.9))),
+    ]
+    if camera_obj is None:
+        scene_camera = bpy.context.scene.camera
+        if scene_camera is not None:
+            camera_obj = scene_camera
+        else:
+            existing_studio_camera = bpy.data.objects.get("Studio_Camera")
+            if existing_studio_camera is not None:
+                if existing_studio_camera.type != "CAMERA":
+                    raise CommandError(
+                        "InvalidObjectType",
+                        "Object 'Studio_Camera' exists and is not CAMERA.",
+                        400,
+                    )
+                camera_obj = existing_studio_camera
+    from mathutils import Matrix
+
+    scene = bpy.context.scene
+    bpy.context.view_layer.update()
+    target_world = (
+        target_obj.matrix_world.translation.copy()
+        if target_obj is not None
+        else Vector((0.0, 0.0, 0.0))
+    )
+    old_mesh = None
+    if existing_backdrop is not None:
+        old_mesh = existing_backdrop.data
+        bpy.data.objects.remove(existing_backdrop, do_unlink=True)
     mesh = bpy.data.meshes.new(backdrop_name)
     s = backdrop_size
     verts = [
         (-s, -s, 0.0), (s, -s, 0.0), (s, s, 0.0), (-s, s, 0.0),
-        (-s, s, s), (s, s, s)
+        (-s, s, s), (s, s, s),
     ]
-    faces = [
-        (0, 1, 2, 3),
-        (3, 2, 5, 4)
-    ]
+    faces = [(0, 1, 2, 3), (3, 2, 5, 4)]
     mesh.from_pydata(verts, [], faces)
     mesh.update()
-    
+    if old_mesh is not None and old_mesh != mesh and old_mesh.users == 0:
+        bpy.data.meshes.remove(old_mesh)
     backdrop_obj = bpy.data.objects.new(backdrop_name, mesh)
-    bpy.context.collection.objects.link(backdrop_obj)
-    
-    bev_mod = backdrop_obj.modifiers.new("Curve_Bevel", "BEVEL")
-    bev_mod.width = params.get("backdrop_curve_radius", 4.0)
-    bev_mod.segments = 16
-    bev_mod.limit_method = "ANGLE"
-    bev_mod.angle_limit = math.radians(45.0)
-    
-    sub_mod = backdrop_obj.modifiers.new("Curve_Subdiv", "SUBSURF")
-    sub_mod.levels = 2
-    
-    for poly in mesh.polygons:
-        poly.use_smooth = True
-        
-    mat_name = f"Mat_{backdrop_name}"
-    backdrop_mat = bpy.data.materials.get(mat_name) or bpy.data.materials.new(mat_name)
-    backdrop_mat.use_nodes = True
-    bsdf = backdrop_mat.node_tree.nodes.get("Principled BSDF")
-    if bsdf:
-        color = params.get("backdrop_color", "#e2e2e2")
-        bsdf.inputs["Base Color"].default_value = _color(color)
-        bsdf.inputs["Roughness"].default_value = 0.9
-        if "Specular IOR Level" in bsdf.inputs:
-            bsdf.inputs["Specular IOR Level"].default_value = 0.1
-        elif "Specular" in bsdf.inputs:
-            bsdf.inputs["Specular"].default_value = 0.1
-            
-    backdrop_obj.data.materials.append(backdrop_mat)
-    
-    for name in ["Studio_Key", "Studio_Fill", "Studio_Rim"]:
-        if name in bpy.data.objects:
-            bpy.data.objects.remove(bpy.data.objects[name], do_unlink=True)
-            
-    target_name = params.get("target_object")
-    target_loc = Vector((0.0, 0.0, 0.0))
-    if target_name:
-        try:
-            target_loc = Vector(_object(target_name).location)
-        except Exception:
-            pass
-            
-    light_dist = params.get("light_distance", 8.0)
-    
-    key_data = bpy.data.lights.new(name="Studio_Key", type="AREA")
-    key_data.shape = "RECTANGLE"
-    key_data.size = params.get("key_size", 4.0)
-    key_data.size_y = params.get("key_size_y", 3.0)
-    key_data.energy = params.get("key_energy", 1200.0)
-    key_obj = bpy.data.objects.new(name="Studio_Key", object_data=key_data)
-    bpy.context.collection.objects.link(key_obj)
-    key_obj.location = target_loc + Vector((-0.8 * light_dist, -0.6 * light_dist, 0.7 * light_dist))
-    key_obj.rotation_euler = (target_loc - key_obj.location).to_track_quat("-Z", "Y").to_euler()
-    
-    fill_data = bpy.data.lights.new(name="Studio_Fill", type="AREA")
-    fill_data.shape = "SQUARE"
-    fill_data.size = params.get("fill_size", 5.0)
-    fill_data.energy = params.get("fill_energy", 400.0)
-    fill_obj = bpy.data.objects.new(name="Studio_Fill", object_data=fill_data)
-    bpy.context.collection.objects.link(fill_obj)
-    fill_obj.location = target_loc + Vector((0.8 * light_dist, -0.5 * light_dist, 0.4 * light_dist))
-    fill_obj.rotation_euler = (target_loc - fill_obj.location).to_track_quat("-Z", "Y").to_euler()
-    
-    rim_data = bpy.data.lights.new(name="Studio_Rim", type="AREA")
-    rim_data.shape = "SQUARE"
-    rim_data.size = params.get("rim_size", 3.0)
-    rim_data.energy = params.get("rim_energy", 800.0)
-    rim_obj = bpy.data.objects.new(name="Studio_Rim", object_data=rim_data)
-    bpy.context.collection.objects.link(rim_obj)
-    rim_obj.location = target_loc + Vector((0.0, 0.9 * light_dist, 0.8 * light_dist))
-    rim_obj.rotation_euler = (target_loc - rim_obj.location).to_track_quat("-Z", "Y").to_euler()
-    
-    scene = bpy.context.scene
-    cam_obj = None
-    camera_name = params.get("camera_name")
-    if camera_name:
-        cam_obj = _object(camera_name)
-    else:
-        cam_obj = scene.camera
-        
-    if not cam_obj:
+    bpy.context.scene.collection.objects.link(backdrop_obj)
+    backdrop_obj["mcp:role"] = "studio_backdrop"
+    bev = backdrop_obj.modifiers.new("Curve_Bevel", "BEVEL")
+    bev.width = curve_radius
+    bev.segments = 16
+    bev.limit_method = "ANGLE"
+    bev.angle_limit = math.radians(45.0)
+    sub = backdrop_obj.modifiers.new("Subsurf", "SUBSURF")
+    sub.levels = 2
+    sub.render_levels = 2
+    material_name = f"Mat_{backdrop_name}"
+    material = bpy.data.materials.get(material_name)
+    if material is None:
+        material = bpy.data.materials.new(material_name)
+    material.use_nodes = True
+    material.diffuse_color = rgba
+    bsdf = _principled_node(material)
+    if bsdf is None:
+        nodes = material.node_tree.nodes
+        links = material.node_tree.links
+        output = next((n for n in nodes if n.bl_idname == "ShaderNodeOutputMaterial"), None)
+        if output is None:
+            output = nodes.new("ShaderNodeOutputMaterial")
+        bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+        links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    _write_principled_value(bsdf, "Base Color", rgba)
+    _write_principled_value(bsdf, "Roughness", 0.8)
+    if material.name not in [m.name for m in mesh.materials]:
+        mesh.materials.append(material)
+    backdrop_obj.matrix_world = Matrix.Translation((0.0, 0.0, 0.0))
+    light_results: list[dict[str, Any]] = []
+    for light_name, role, energy, size_x, size_y, offset in studio_lights:
+        position = target_world + offset * light_distance
+        _, entry = _apply_tool_area_light(
+            light_name, role, position, target_world, energy, size_x, size_y
+        )
+        light_results.append(entry)
+    if camera_obj is None:
         cam_data = bpy.data.cameras.new("Studio_Camera")
-        cam_obj = bpy.data.objects.new("Studio_Camera", cam_data)
-        bpy.context.collection.objects.link(cam_obj)
-        scene.camera = cam_obj
-        cam_obj.location = target_loc + Vector((0.0, -1.2 * light_dist, 0.4 * light_dist))
-        track_mod = cam_obj.constraints.new("TRACK_TO")
-        if target_name:
-            track_mod.target = _object(target_name)
-        track_mod.track_axis = "TRACK_NEGATIVE_Z"
-        track_mod.up_axis = "UP_Y"
-        
-    if cam_obj and cam_obj.type == 'CAMERA':
-        cam_obj.data.dof.use_dof = True
-        if target_name:
-            cam_obj.data.dof.focus_object = _object(target_name)
-        else:
-            cam_obj.data.dof.focus_distance = (cam_obj.location - target_loc).length
-        cam_obj.data.dof.aperture_fstop = params.get("aperture_fstop", 2.8)
-        
-    scene.view_settings.view_transform = params.get("view_transform", "AgX" if hasattr(scene.view_settings, "view_transform") and "AgX" in bpy.types.ColorManagedViewSettings.bl_rna.properties["view_transform"].enum_items else "Filmic")
-    scene.view_settings.look = params.get("look", "Medium High Contrast")
-    
+        camera_obj = bpy.data.objects.new("Studio_Camera", cam_data)
+        bpy.context.scene.collection.objects.link(camera_obj)
+    scene.camera = camera_obj
+    camera_pos = target_world + Vector((0.0, -1.2 * light_distance, 0.4 * light_distance))
+    cam_dir = target_world - camera_pos
+    if cam_dir.length <= 1e-8:
+        cam_dir = Vector((0.0, 0.0, -1.0))
+    cam_quat = cam_dir.to_track_quat("-Z", "Y")
+    camera_obj.matrix_world = Matrix.Translation(camera_pos) @ cam_quat.to_matrix().to_4x4()
+    track = next(
+        (
+            c
+            for c in camera_obj.constraints
+            if c.type == "TRACK_TO" and getattr(c, "target", None) == target_obj
+        ),
+        None,
+    )
+    if track is None:
+        track = camera_obj.constraints.new("TRACK_TO")
+    if target_obj is not None:
+        track.target = target_obj
+    track.track_axis = "TRACK_NEGATIVE_Z"
+    track.up_axis = "UP_Y"
+    camera_obj.data.dof.use_dof = True
+    if target_obj is not None:
+        camera_obj.data.dof.focus_object = target_obj
+    else:
+        camera_obj.data.dof.focus_distance = (
+            camera_obj.matrix_world.translation - target_world
+        ).length
+    camera_obj.data.dof.aperture_fstop = aperture
+    scene.view_settings.view_transform = view_transform
+    scene.view_settings.look = resolved_look
     return {
         "backdrop": backdrop_obj.name,
-        "key_light": key_obj.name,
-        "fill_light": fill_obj.name,
-        "rim_light": rim_obj.name,
-        "dof_enabled": True
+        "backdrop_size": backdrop_size,
+        "backdrop_curve_radius": curve_radius,
+        "backdrop_color": [float(v) for v in rgba],
+        "backdrop_material": material.name,
+        "backdrop_modifiers": [mod.name for mod in backdrop_obj.modifiers],
+        "lights": light_results,
+        "key_light": light_results[0]["name"],
+        "fill_light": light_results[1]["name"],
+        "rim_light": light_results[2]["name"],
+        "camera": camera_obj.name,
+        "camera_constraint": track.name,
+        "aperture_fstop": aperture,
+        "view_transform": view_transform,
+        "look": resolved_look,
+        "warnings": [],
     }
 
 
@@ -10627,88 +11943,163 @@ def _enable_compositor_bloom(scene: Any) -> str:
     return "Enabled via Compositor"
 
 
+
 def set_renderer_effects(params: dict[str, Any]) -> dict[str, Any]:
-    scene = bpy.context.scene
+    for key in ("bloom", "ambient_occlusion", "raytracing", "screen_space_reflections"):
+        if key in params and params[key] is not None and not isinstance(params[key], bool):
+            raise CommandError("InvalidParams", f"{key} must be boolean.", 400)
     bloom = bool(params.get("bloom", True))
     ao = bool(params.get("ambient_occlusion", True))
-    ssr = bool(params.get("screen_space_reflections", params.get("raytracing", True)))
-    raytracing = bool(params.get("raytracing", ssr))
-    results: dict[str, Any] = {}
+    if "raytracing" in params:
+        raytracing = bool(params["raytracing"])
+    elif "screen_space_reflections" in params and params["screen_space_reflections"] is not None:
+        raytracing = bool(params["screen_space_reflections"])
+    else:
+        raytracing = True
+    ssr_requested = params.get("screen_space_reflections")
+    scene = bpy.context.scene
+    applied: dict[str, Any] = {}
+    unsupported: dict[str, str] = {}
+    response: dict[str, Any] = {}
     if scene.render.engine not in {"EEVEE", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"}:
         try:
             set_render_engine({"engine": "EEVEE"})
         except CommandError as exc:
-            return {"engine": scene.render.engine, "bloom": f"Bloom unavailable: {exc}"}
-    results["engine"] = scene.render.engine
-    if hasattr(scene, "eevee"):
-        if hasattr(scene.eevee, "use_gtao"):
-            scene.eevee.use_gtao = ao
-            results["ambient_occlusion"] = scene.eevee.use_gtao
-        else:
-            results["ambient_occlusion"] = (
-                "Unavailable: Scene.eevee.use_gtao is not supported in this Blender version."
-            )
-        if hasattr(scene.eevee, "use_raytracing"):
-            scene.eevee.use_raytracing = raytracing
-            results["raytracing"] = scene.eevee.use_raytracing
-        else:
-            results["raytracing"] = (
-                "Unavailable: Scene.eevee.use_raytracing is not supported in this Blender version."
-            )
-        if hasattr(scene.eevee, "use_bloom"):
-            scene.eevee.use_bloom = bloom
-            results["bloom"] = scene.eevee.use_bloom
-        if hasattr(scene.eevee, "use_ssr"):
-            scene.eevee.use_ssr = ssr
-            results["screen_space_reflections"] = scene.eevee.use_ssr
-    if "bloom" not in results:
+            message = f"Bloom unavailable: {exc}"
+            return {
+                "engine": scene.render.engine,
+                "bloom": message,
+                "applied": {},
+                "unsupported": {"bloom": message},
+                "raytracing": False,
+            }
+    response["engine"] = scene.render.engine
+    eevee = scene.eevee
+    if hasattr(eevee, "use_gtao"):
+        eevee.use_gtao = ao
+        applied["ambient_occlusion"] = ao
+        response["ambient_occlusion"] = ao
+    elif hasattr(eevee, "use_ambient_occlusion"):
+        eevee.use_ambient_occlusion = ao
+        applied["ambient_occlusion"] = ao
+        response["ambient_occlusion"] = ao
+    else:
+        message = "Ambient occlusion is not available in this Blender EEVEE version."
+        unsupported["ambient_occlusion"] = message
+        response["ambient_occlusion"] = f"Unavailable: {message}"
+    if hasattr(eevee, "use_raytracing"):
+        eevee.use_raytracing = raytracing
+        applied["raytracing"] = bool(eevee.use_raytracing)
+        response["raytracing"] = bool(eevee.use_raytracing)
+        if ssr_requested is not None:
+            applied["screen_space_reflections"] = bool(ssr_requested)
+            response["screen_space_reflections"] = bool(ssr_requested)
+    elif hasattr(eevee, "use_ssr"):
+        eevee.use_ssr = raytracing
+        applied["raytracing"] = raytracing
+        applied["screen_space_reflections"] = raytracing
+        response["raytracing"] = raytracing
+        response["screen_space_reflections"] = raytracing
+    else:
+        message = "Raytracing/screen-space reflections are not available in this EEVEE."
+        unsupported["raytracing"] = message
+        response["raytracing"] = f"Unavailable: {message}"
+    if hasattr(eevee, "use_bloom"):
+        eevee.use_bloom = bloom
+        applied["bloom"] = bloom
+        response["bloom"] = bool(eevee.use_bloom)
+    else:
         if bloom:
-            results["bloom"] = _enable_compositor_bloom(scene)
+            try:
+                result = _enable_compositor_bloom(scene)
+            except Exception as exc:
+                result = f"Bloom unavailable: {exc}"
+            if isinstance(result, str) and result == "Enabled via Compositor":
+                applied["bloom"] = result
+                response["bloom"] = result
+            else:
+                message = result if isinstance(result, str) else "Bloom unavailable."
+                if not any(
+                    word in message.lower() for word in ("unavailable", "failed", "unsupported")
+                ):
+                    message = f"Bloom unavailable: {message}"
+                unsupported["bloom"] = message
+                response["bloom"] = message
         else:
-            results["bloom"] = "Disabled"
-    return results
+            message = "Native bloom is unavailable in this Blender EEVEE version."
+            unsupported["bloom"] = message
+            response["bloom"] = "Disabled (native bloom unavailable)"
+    response["applied"] = applied
+    response["unsupported"] = unsupported
+    return response
+
 
 
 def render_viewport_to_base64(params: dict[str, Any]) -> dict[str, Any]:
+    if bpy.app.background:
+        raise CommandError(
+            "ViewportRenderUnavailable",
+            "render_viewport_to_base64 requires an OpenGL/3D viewport and cannot run in "
+            "--background (no OpenGL context). Use render_image with a camera instead.",
+            400,
+        )
+    screen = bpy.context.screen
+    area = next((a for a in screen.areas if a.type == "VIEW_3D"), None) if screen else None
+    if area is None:
+        raise CommandError(
+            "ViewportRenderUnavailable",
+            "No 3D viewport is available to capture. Use render_image with a camera instead.",
+            400,
+        )
+    scene = bpy.context.scene
+    images_before = set(bpy.data.images.keys())
     import base64
     import tempfile
-    
-    temp_fd, temp_path = tempfile.mkstemp(suffix=".png")
-    os.close(temp_fd)
-    
-    scene = bpy.context.scene
-    orig_path = scene.render.filepath
-    orig_format = scene.render.image_settings.file_format
-    orig_percentage = scene.render.resolution_percentage
-    longest_side = max(scene.render.resolution_x, scene.render.resolution_y)
-    
-    try:
-        scene.render.filepath = temp_path
-        scene.render.image_settings.file_format = 'PNG'
-        scene.render.resolution_percentage = max(
-            1, min(orig_percentage, MAX_PREVIEW_SIDE * 100 // longest_side)
+
+    raw = b""
+    with tempfile.TemporaryDirectory(prefix="mcp_viewport_") as temp_dir:
+        temp_file = os.path.join(temp_dir, "viewport.png")
+        try:
+            with _render_output_guard(scene):
+                image = scene.render.image_settings
+                if hasattr(image, "media_type"):
+                    image.media_type = "IMAGE"
+                image.file_format = "PNG"
+                scene.render.filepath = temp_file
+                scene.render.resolution_percentage = _viewport_preview_percentage(
+                    scene.render.resolution_x,
+                    scene.render.resolution_y,
+                    scene.render.resolution_percentage,
+                )
+                bpy.ops.render.opengl(write_still=True, view_context=True)
+                if not os.path.isfile(temp_file) or os.path.getsize(temp_file) == 0:
+                    raise CommandError(
+                        "ViewportRenderFailed",
+                        "Viewport render produced no file.",
+                        500,
+                    )
+                with open(temp_file, "rb") as handle:
+                    raw = handle.read()
+        finally:
+            for image_name in list(bpy.data.images.keys()):
+                if image_name not in images_before:
+                    image_datablock = bpy.data.images.get(image_name)
+                    if image_datablock is not None and image_datablock.users == 0:
+                        with contextlib.suppress(Exception):
+                            bpy.data.images.remove(image_datablock)
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise CommandError(
+            "ViewportRenderFailed", "Viewport render is not a valid PNG.", 500
         )
-        
-        # Render OpenGL viewport (very fast)
-        bpy.ops.render.opengl(write_still=True, view_context=True)
-        
-        with open(temp_path, "rb") as image_file:
-            encoded_string = base64.b64encode(image_file.read()).decode('utf-8')
-            
-        return {
-            "success": True,
-            "image_base64": f"data:image/png;base64,{encoded_string}",
-            "format": "PNG"
-        }
-    finally:
-        scene.render.filepath = orig_path
-        scene.render.image_settings.file_format = orig_format
-        scene.render.resolution_percentage = orig_percentage
-        if os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except Exception:
-                pass
+    encoded = base64.b64encode(raw).decode("ascii")
+    return {
+        "success": True,
+        "format": "PNG",
+        "mime_type": "image/png",
+        "image_base64": f"data:image/png;base64,{encoded}",
+        "bytes": len(raw),
+        "background": False,
+    }
 
 
 @_restore_mode_after_call
