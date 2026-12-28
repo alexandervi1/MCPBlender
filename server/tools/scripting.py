@@ -53,13 +53,36 @@ def _validate_python_source(source: str, *, expression: bool) -> str:
 class ExecutePythonParams(StrictModel):
     """Input model for ``execute_python``."""
 
-    code: str = Field(..., min_length=1, max_length=20000, description="Python code executed in Blender.")
-    timeout_seconds: float = Field(10.0, gt=0.0, le=120.0, description="Execution timeout.")
+    code: str = Field(
+        ...,
+        min_length=1,
+        max_length=20000,
+        description=(
+            "Python code executed in Blender. Use for short, trusted local workflows; "
+            "prefer dedicated tools when one covers the operation."
+        ),
+    )
+    timeout_seconds: float = Field(
+        10.0,
+        gt=0.0,
+        le=110.0,
+        description=(
+            "Execution timeout in seconds (maximum 110, below the bridge timeout). Uses a "
+            "watchdog thread that injects an async exception; it cannot interrupt a blocking "
+            "C call such as a render, and a loop using finally: continue may not stop."
+        ),
+    )
     allowed_imports: list[str] = Field(
         default_factory=lambda: sorted(ALLOWED_IMPORTS),
-        description="Import whitelist requested for the Blender-side sandbox.",
+        description=(
+            "Import whitelist requested for the Blender-side sandbox. Use it to catch "
+            "mistakes; it is not a security boundary."
+        ),
     )
-    return_last_expression: bool = Field(True, description="Return the last expression value when possible.")
+    return_last_expression: bool = Field(
+        True,
+        description="Return the last expression value when possible; false returns result null.",
+    )
 
     @field_validator("code")
     @classmethod
@@ -78,8 +101,21 @@ class ExecutePythonParams(StrictModel):
 class EvaluateExpressionParams(StrictModel):
     """Input model for ``evaluate_expression``."""
 
-    expression: str = Field(..., min_length=1, max_length=5000, description="Python expression to evaluate.")
-    timeout_seconds: float = Field(5.0, gt=0.0, le=60.0, description="Evaluation timeout.")
+    expression: str = Field(
+        ...,
+        min_length=1,
+        max_length=5000,
+        description="Python expression evaluated in Blender for trusted local workflows.",
+    )
+    timeout_seconds: float = Field(
+        5.0,
+        gt=0.0,
+        le=60.0,
+        description=(
+            "Evaluation timeout in seconds. Uses a watchdog thread that injects an async "
+            "exception; it cannot interrupt a blocking C call such as a render."
+        ),
+    )
 
     @field_validator("expression")
     @classmethod
@@ -90,11 +126,39 @@ class EvaluateExpressionParams(StrictModel):
 class InstallAddonParams(StrictModel):
     """Input model for ``install_addon``."""
 
-    path: str = Field(..., min_length=1, description="Addon .zip or .py path.")
-    enable: bool = Field(True, description="Enable addon after installation.")
-    overwrite: bool = Field(True, description="Overwrite existing addon files when supported.")
-    module_name: str | None = Field(None, description="Addon module name for enabling.")
-    source_type: Literal["zip", "py", "auto"] = Field("auto", description="Addon source type.")
+    path: str = Field(
+        ...,
+        min_length=1,
+        description=(
+            "Path to a local addon .py file or .zip archive to install into the current "
+            "Blender user addons directory."
+        ),
+    )
+    enable: bool = Field(
+        True,
+        description="Enable addon after installation; false installs only and enables later.",
+    )
+    overwrite: bool = Field(
+        True,
+        description=(
+            "Overwrite existing addon files when supported; false returns AddonAlreadyInstalled "
+            "if the addon already exists."
+        ),
+    )
+    module_name: str | None = Field(
+        None,
+        description=(
+            "Optional addon module name used for enabling. For .py addons it must match the "
+            "file stem; omit it to derive the module from path."
+        ),
+    )
+    source_type: Literal["zip", "py", "auto"] = Field(
+        "auto",
+        description=(
+            "Addon source type: auto detects .py or .zip; py or zip enforce the matching "
+            "file extension before installing."
+        ),
+    )
 
 
 async def execute_python(bridge: Any, params: Mapping[str, Any] | None = None) -> Any:
@@ -116,9 +180,42 @@ async def install_addon(bridge: Any, params: Mapping[str, Any] | None = None) ->
 
 
 TOOLS: dict[str, ToolDefinition] = {
-    "execute_python": ToolDefinition("execute_python", "Execute sandboxed Blender Python code.", ExecutePythonParams, execute_python),
-    "evaluate_expression": ToolDefinition("evaluate_expression", "Evaluate a sandboxed Blender Python expression.", EvaluateExpressionParams, evaluate_expression),
-    "install_addon": ToolDefinition("install_addon", "Install and enable a Blender addon.", InstallAddonParams, install_addon),
+    "execute_python": ToolDefinition(
+        "execute_python",
+        (
+            "Execute short Python scripts in Blender for trusted local workflows when no "
+            "dedicated tool covers the task. Starts in OBJECT mode, so switch modes explicitly "
+            "inside the script if needed. timeout_seconds is in seconds and uses a watchdog "
+            "thread that injects an async exception; it cannot interrupt a blocking C call such "
+            "as a render, and a loop using finally: continue may not stop. allowed_imports is "
+            "a mistake aid, not a security boundary. return_last_expression returns the final "
+            "expression value."
+        ),
+        ExecutePythonParams,
+        execute_python,
+    ),
+    "evaluate_expression": ToolDefinition(
+        "evaluate_expression",
+        (
+            "Evaluate one Python expression in Blender for trusted local workflows; use it "
+            "for quick read-only checks. timeout_seconds is in seconds and uses a watchdog "
+            "thread that injects an async exception; it cannot interrupt a blocking C call "
+            "such as a render."
+        ),
+        EvaluateExpressionParams,
+        evaluate_expression,
+    ),
+    "install_addon": ToolDefinition(
+        "install_addon",
+        (
+            "Install a local Blender addon from path (.py file or .zip archive) for trusted "
+            "local workflows, and optionally enable it after installation. overwrite controls "
+            "replacing existing files; module_name selects the enabling module; source_type "
+            "(auto, py, zip) validates the addon format."
+        ),
+        InstallAddonParams,
+        install_addon,
+    ),
 }
 
 

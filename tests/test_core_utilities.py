@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -173,27 +173,27 @@ async def test_common_toolset_helpers() -> None:
         register_toolset(object(), tools)
 
 
-class FakeMCP:
-    """Capture FastMCP add_tool calls."""
-
-    def __init__(self) -> None:
-        self.calls: list[dict[str, Any]] = []
-
-    def add_tool(self, fn: Any, name: str, description: str) -> None:
-        self.calls.append({"fn": fn, "name": name, "description": description})
-
-
 @pytest.mark.asyncio
-async def test_main_registers_fastmcp_tool_and_logging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """MCP registration wraps tool calls and configures logging."""
+async def test_main_executes_registered_tool_and_logging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tool execution wraps bridge calls and configures logging."""
     monkeypatch.setattr(main, "LOG_DIR", tmp_path)
     logger = main.configure_logging()
     assert isinstance(logger, logging.Logger)
 
-    registry = build_registry(bridge=FakeBlenderBridge(), categories=["objects"], strict=True)
-    fake_mcp = FakeMCP()
-    main._register_fastmcp_tool(fake_mcp, registry["list_objects"], FakeBlenderBridge(), logger)
+    bridge = FakeBlenderBridge()
+    registry = build_registry(bridge=bridge, categories=["objects"], strict=True)
 
-    assert fake_mcp.calls[0]["name"] == "list_objects"
-    payload = await fake_mcp.calls[0]["fn"]()
-    assert '"success": true' in payload.lower()
+    response = await main._execute_tool(registry, bridge, logger, "list_objects", {})
+    assert response["success"] is True
+    assert len(bridge.calls) == 1
+    assert bridge.calls[0].tool == "list_objects"
+    assert bridge.calls[0].params == {}
+
+    async def failing_handler(bridge: Any, params: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("handler exploded")
+
+    broken_spec = replace(registry["list_objects"], name="explode", handler=failing_handler)
+    broken_registry = {**registry, "explode": broken_spec}
+    failed = await main._execute_tool(broken_registry, bridge, logger, "explode", {})
+    assert failed["success"] is False
+    assert failed["error"] == "InternalError"

@@ -9,6 +9,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from server.utils.validators import format_validation_error
+
 
 class ToolModel(BaseModel):
     """Base class for Pydantic tool inputs."""
@@ -72,7 +74,7 @@ async def dispatch_tool(
     try:
         model.model_validate(raw)
     except ValidationError as exc:
-        return structured_error("InvalidParams", exc.errors()[0]["msg"], 400)
+        return structured_error("InvalidParams", format_validation_error(exc), 400)
     return await call_bridge(bridge, tool_name, raw)
 
 

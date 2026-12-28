@@ -9,6 +9,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from server.utils.validators import format_validation_error
+
 Vector3 = tuple[float, float, float]
 
 
@@ -21,7 +23,7 @@ class ToolModel(BaseModel):
 class NameModel(ToolModel):
     """Parameters for a single object target."""
 
-    name: str = Field(..., min_length=1)
+    name: str = Field(..., min_length=1, description="Object name in the current Blender file.")
 
 
 class CreateObjectParams(ToolModel):
@@ -37,11 +39,24 @@ class CreateObjectParams(ToolModel):
         "monkey",
         "icosphere",
         "uv_sphere",
-    ]
-    name: str | None = Field(None, min_length=1)
-    location: Vector3 = (0.0, 0.0, 0.0)
-    rotation: Vector3 = (0.0, 0.0, 0.0)
-    scale: Vector3 = (1.0, 1.0, 1.0)
+    ] = Field(..., description="Mesh primitive shape to create.")
+    name: str | None = Field(
+        None,
+        min_length=1,
+        description="Optional object name; Blender chooses a default when omitted.",
+    )
+    location: Vector3 = Field(
+        (0.0, 0.0, 0.0),
+        description="World-space XYZ location in meters (Blender units, Z up).",
+    )
+    rotation: Vector3 = Field(
+        (0.0, 0.0, 0.0),
+        description="Euler XYZ rotation in radians; uses right-handed X/Y/Z axes with Z up.",
+    )
+    scale: Vector3 = Field(
+        (1.0, 1.0, 1.0),
+        description="Local XYZ scale multipliers; no component may be zero.",
+    )
 
     @field_validator("scale")
     @classmethod
@@ -55,45 +70,91 @@ class CreateObjectParams(ToolModel):
 class DeleteObjectParams(ToolModel):
     """Delete one object, many objects, or selected objects."""
 
-    name: str | None = None
-    names: list[str] | None = None
-    selected: bool = False
+    name: str | None = Field(
+        None, description="Single object name to delete; use only one target mode."
+    )
+    names: list[str] | None = Field(
+        None, description="Object names to delete; use only one target mode."
+    )
+    selected: bool = Field(
+        False, description="Delete currently selected objects when true; at least one must be selected."
+    )
 
 
 class DuplicateObjectParams(NameModel):
     """Duplicate an object with an offset."""
 
-    new_name: str | None = None
-    offset: Vector3 = (0.0, 0.0, 0.0)
+    new_name: str | None = Field(
+        None, description="Optional name for the copy; defaults to <name>_Copy."
+    )
+    offset: Vector3 = Field(
+        (0.0, 0.0, 0.0),
+        description="World-space XYZ offset in meters added to the copy; axes X/Y/Z, Z up.",
+    )
 
 
 class MoveObjectParams(NameModel):
     """Set or offset object location."""
 
-    location: Vector3 | None = None
-    offset: Vector3 | None = None
-    relative: bool = False
+    location: Vector3 | None = Field(
+        None,
+        description="Absolute world-space XYZ location in meters (X/Y/Z, Z up); exclusive with offset.",
+    )
+    offset: Vector3 | None = Field(
+        None,
+        description="World-space XYZ delta in meters added to the current position; exclusive with location.",
+    )
+    relative: bool = Field(
+        False,
+        description="Add location to current world position instead of replacing it; ignored with offset.",
+    )
 
 
 class RotateObjectParams(NameModel):
     """Set or offset object rotation."""
 
-    rotation: Vector3 | tuple[float, float, float, float]
-    mode: Literal["euler", "quaternion", "EULER", "QUATERNION"] = "euler"
-    relative: bool = False
+    rotation: Vector3 | tuple[float, float, float, float] = Field(
+        ...,
+        description=(
+            "3 Euler XYZ values or 4 quaternion (w, x, y, z) values, in radians for Euler; "
+            "axes are X/Y/Z with Z up."
+        ),
+    )
+    mode: Literal["euler", "quaternion", "EULER", "QUATERNION"] = Field(
+        "euler",
+        description="Rotation representation: euler (XYZ radians) or quaternion (w, x, y, z).",
+    )
+    relative: bool = Field(
+        False, description="Compose with the current rotation instead of replacing it."
+    )
+
+    @model_validator(mode="after")
+    def validate_rotation_mode(self) -> "RotateObjectParams":
+        """Match rotation length to the selected representation."""
+        mode = self.mode.lower()
+        expected = 4 if mode == "quaternion" else 3
+        if len(self.rotation) != expected:
+            raise ValueError(
+                f"mode '{self.mode}' requires {expected} rotation values, got {len(self.rotation)}."
+            )
+        if mode == "quaternion" and all(float(value) == 0.0 for value in self.rotation):
+            raise ValueError("Quaternion rotation cannot be all zeros.")
+        return self
 
 
 class ScaleObjectParams(NameModel):
     """Set or offset object scale."""
 
-    scale: Vector3
-    relative: bool = False
+    scale: Vector3 = Field(..., description="Local XYZ scale multipliers; axes X/Y/Z with Z up.")
+    relative: bool = Field(
+        False, description="Multiply the current local scale instead of replacing it."
+    )
 
 
 class RenameObjectParams(NameModel):
     """Rename an object."""
 
-    new_name: str = Field(..., min_length=1)
+    new_name: str = Field(..., min_length=1, description="New non-empty object name.")
 
 
 class EmptyParams(ToolModel):
@@ -107,45 +168,58 @@ class GetObjectInfoParams(NameModel):
 class SelectObjectParams(ToolModel):
     """Select or deselect an object."""
 
-    name: str
-    selected: bool = True
-    active: bool = False
+    name: str = Field(..., min_length=1, description="Object name to select or deselect.")
+    selected: bool = Field(True, description="Select (true) or deselect (false) the object.")
+    active: bool = Field(False, description="Also make the object active when true.")
 
 
 class JoinObjectsParams(ToolModel):
     """Join multiple mesh objects."""
 
-    names: list[str] = Field(..., min_length=2)
-    new_name: str | None = None
+    names: list[str] = Field(
+        ..., min_length=2, description="Two or more mesh object names; the first becomes the join target."
+    )
+    new_name: str | None = Field(None, description="Optional name for the joined mesh object.")
 
 
 class SeparateObjectParams(NameModel):
     """Separate a mesh object."""
 
-    method: Literal["loose_parts", "material", "selection", "LOOSE", "MATERIAL", "SELECTED"]
+    method: Literal[
+        "loose_parts", "material", "selection", "LOOSE", "MATERIAL", "SELECTED"
+    ] = Field(..., description="Separation mode: loose_parts, material, or selection.")
 
 
 class SetObjectVisibilityParams(NameModel):
     """Set viewport and render visibility."""
 
-    viewport: bool | None = None
-    render: bool | None = None
+    viewport: bool | None = Field(
+        None, description="Viewport visibility: true shows, false hides; omit to leave unchanged."
+    )
+    render: bool | None = Field(
+        None, description="Render visibility: true shows, false hides; omit to leave unchanged."
+    )
 
 
 class ParentObjectParams(ToolModel):
     """Set parent-child relationship."""
 
-    child: str
-    parent: str | None = None
-    keep_transform: bool = True
+    child: str = Field(..., min_length=1, description="Object name to parent or unparent.")
+    parent: str | None = Field(
+        None, description="Parent object name; omit or null to unparent."
+    )
+    keep_transform: bool = Field(
+        True,
+        description="Preserve world transform when true, or keep local transform when false.",
+    )
 
 
 class ApplyTransformParams(NameModel):
     """Apply transform components to object data."""
 
-    location: bool = False
-    rotation: bool = False
-    scale: bool = True
+    location: bool = Field(False, description="Bake location into object data when true.")
+    rotation: bool = Field(False, description="Bake rotation into object data when true.")
+    scale: bool = Field(True, description="Bake local scale into object data when true (default).")
 
 
 class EditModeParams(ToolModel):
@@ -303,7 +377,7 @@ async def _dispatch(
     try:
         model.model_validate(raw)
     except ValidationError as exc:
-        return _structured_error("InvalidParams", exc.errors()[0]["msg"], 400)
+        return _structured_error("InvalidParams", format_validation_error(exc), 400)
     return await _send(bridge, tool_name, raw)
 
 
@@ -326,21 +400,96 @@ def _make_tool(tool_name: str, model: type[BaseModel]) -> Any:
 
 
 _SPECS: list[tuple[str, str, type[BaseModel]]] = [
-    ("create_object", "Create mesh primitives.", CreateObjectParams),
-    ("delete_object", "Delete object(s).", DeleteObjectParams),
-    ("duplicate_object", "Duplicate an object.", DuplicateObjectParams),
-    ("move_object", "Move an object.", MoveObjectParams),
-    ("rotate_object", "Rotate an object.", RotateObjectParams),
-    ("scale_object", "Scale an object.", ScaleObjectParams),
-    ("rename_object", "Rename an object.", RenameObjectParams),
-    ("list_objects", "List scene objects.", EmptyParams),
-    ("get_object_info", "Get detailed object info.", GetObjectInfoParams),
-    ("select_object", "Select or deselect an object.", SelectObjectParams),
-    ("join_objects", "Join mesh objects.", JoinObjectsParams),
-    ("separate_object", "Separate a mesh.", SeparateObjectParams),
-    ("set_object_visibility", "Set object visibility.", SetObjectVisibilityParams),
-    ("parent_object", "Set object parent.", ParentObjectParams),
-    ("apply_transform", "Apply object transform.", ApplyTransformParams),
+    (
+        "create_object",
+        "Create a mesh primitive for new geometry when no specialized generator fits. "
+        "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        CreateObjectParams,
+    ),
+    (
+        "delete_object",
+        "Delete objects by name, names, or current selection; use exactly one target mode. "
+        "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        DeleteObjectParams,
+    ),
+    (
+        "duplicate_object",
+        "Duplicate an object and its data with a world-space offset. "
+        "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        DuplicateObjectParams,
+    ),
+    (
+        "move_object",
+        "Move an object to an absolute or relative world-space location. "
+        "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        MoveObjectParams,
+    ),
+    (
+        "rotate_object",
+        "Rotate an object using Euler radians or quaternion (w, x, y, z) mode, absolute or relative. "
+        "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        RotateObjectParams,
+    ),
+    (
+        "scale_object",
+        "Scale an object on local axes, absolute or relative. "
+        "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        ScaleObjectParams,
+    ),
+    (
+        "rename_object",
+        "Rename one object in the current file. "
+        "Object transforms use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        RenameObjectParams,
+    ),
+    (
+        "list_objects",
+        "List all objects with transforms, visibility, and bounds; read-only query. "
+        "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        EmptyParams,
+    ),
+    (
+        "get_object_info",
+        "Inspect one object's mesh counts, modifiers, materials, and transforms; read-only query. "
+        "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        GetObjectInfoParams,
+    ),
+    (
+        "select_object",
+        "Select or deselect one object and optionally make it active. "
+        "Object transforms use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        SelectObjectParams,
+    ),
+    (
+        "join_objects",
+        "Join two or more mesh objects into the first named object for combined geometry. "
+        "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        JoinObjectsParams,
+    ),
+    (
+        "separate_object",
+        "Separate one mesh by loose parts, material, or selected elements. "
+        "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        SeparateObjectParams,
+    ),
+    (
+        "set_object_visibility",
+        "Set viewport and/or render visibility for one object without deleting geometry. "
+        "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        SetObjectVisibilityParams,
+    ),
+    (
+        "parent_object",
+        "Parent or unparent an object while preserving world or local transform; avoid cycles. "
+        "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        ParentObjectParams,
+    ),
+    (
+        "apply_transform",
+        "Bake location, rotation, and/or scale into one object's data; default applies scale only. "
+        "Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians.",
+        ApplyTransformParams,
+    ),
     ("enter_edit_mode", "Enter edit mode.", EditModeParams),
     ("exit_edit_mode", "Exit edit mode.", EmptyParams),
     ("select_mesh_elements", "Select vertices, edges, or faces.", SelectMeshElementsParams),

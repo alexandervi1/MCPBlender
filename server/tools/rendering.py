@@ -315,7 +315,7 @@ TOOLS: dict[str, ToolDefinition] = {
     "add_render_pass": ToolDefinition("add_render_pass", "Enable a render pass.", AddRenderPassParams, add_render_pass),
     "set_color_management": ToolDefinition("set_color_management", "Set color management.", SetColorManagementParams, set_color_management),
     "set_renderer_effects": ToolDefinition("set_renderer_effects", "Set renderer effects dynamically.", SetRendererEffectsParams, set_renderer_effects),
-    "render_viewport_to_base64": ToolDefinition("render_viewport_to_base64", "Render viewport to base64.", RenderViewportToBase64Params, render_viewport_to_base64),
+    "render_viewport_to_base64": ToolDefinition("render_viewport_to_base64", "Capture the 3D viewport and return it as an image. Use it to check your work visually.", RenderViewportToBase64Params, render_viewport_to_base64),
 }
 
 

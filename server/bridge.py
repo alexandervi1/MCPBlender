@@ -16,6 +16,8 @@ DEFAULT_PORT = 9876
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_RETRIES = 3
 DEFAULT_BACKOFF = 0.25
+MAX_REQUEST_BYTES = 8 * 1024 * 1024  # Must match MAX_LINE_BYTES in the addon.
+MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 
 Connector = Callable[[str, int], Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]]]
 SleepFunc = Callable[[float], Awaitable[None]]
@@ -57,6 +59,14 @@ class BridgeTimeoutError(BridgeError):
     """Raised when Blender does not respond before timeout."""
 
 
+async def _open_connection(
+    host: str, port: int
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Open a socket whose reader accepts large JSON lines."""
+
+    return await asyncio.open_connection(host, port, limit=MAX_RESPONSE_BYTES)
+
+
 class BlenderBridge:
     """Newline-delimited JSON client for the Blender addon socket server."""
 
@@ -84,7 +94,7 @@ class BlenderBridge:
         )
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
-        self._connector = connector or asyncio.open_connection
+        self._connector = connector or _open_connection
         self._sleep = sleep or asyncio.sleep
         self._logger = logger or logging.getLogger(__name__)
         self._lock = asyncio.Lock()
@@ -158,24 +168,43 @@ class BlenderBridge:
 
         if not tool_name:
             raise BridgeProtocolError("Tool name must be a non-empty string")
-        await self.connect()
-        assert self._reader is not None
-        assert self._writer is not None
 
         request_id = str(uuid.uuid4())
         request = {"id": request_id, "tool": tool_name, "params": dict(params or {})}
-        self._writer.write(json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n")
+        payload = json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n"
+        if len(payload) > MAX_REQUEST_BYTES:
+            raise BridgeProtocolError(
+                f"Request is {len(payload)} bytes; the limit is {MAX_REQUEST_BYTES}."
+            )
+
+        await self.connect()
+        try:
+            return await self._exchange(tool_name, request_id, payload)
+        except BaseException:
+            # A failed or cancelled exchange can leave unread bytes behind, and the
+            # next call would read them as its own response. Start clean instead.
+            await self.disconnect()
+            raise
+
+    async def _exchange(self, tool_name: str, request_id: str, payload: bytes) -> dict[str, Any]:
+        """Write one request and read its matching response."""
+
+        assert self._reader is not None
+        assert self._writer is not None
+        self._writer.write(payload)
         await self._writer.drain()
 
         try:
             line = await asyncio.wait_for(self._reader.readline(), timeout=self.config.timeout)
         except asyncio.TimeoutError as exc:
-            await self.disconnect()
             raise BridgeTimeoutError(
                 f"Tool '{tool_name}' did not respond within {self.config.timeout:.0f}s."
             ) from exc
+        except ValueError as exc:
+            raise BridgeProtocolError(
+                f"Blender response exceeds the {MAX_RESPONSE_BYTES} byte limit."
+            ) from exc
         if not line:
-            await self.disconnect()
             raise ConnectionError("Blender closed the socket connection.")
 
         try:

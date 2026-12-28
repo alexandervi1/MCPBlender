@@ -80,6 +80,14 @@ def error_response(error: StructuredError | Mapping[str, Any] | str, message: st
     return payload
 
 
+def format_validation_error(exc: ValidationError) -> str:
+    """Describe the first validation problem, naming the field when there is one."""
+
+    first = exc.errors()[0]
+    location = ".".join(str(part) for part in first["loc"])
+    return f"{location}: {first['msg']}" if location else first["msg"]
+
+
 def validate_model(model: type[BaseModel], data: dict[str, Any]) -> tuple[BaseModel | None, dict[str, Any] | None]:
     """Validate data and return either the model instance or a structured error."""
 
@@ -89,7 +97,7 @@ def validate_model(model: type[BaseModel], data: dict[str, Any]) -> tuple[BaseMo
         return None, {
             "success": False,
             "error": "InvalidParams",
-            "message": exc.errors()[0]["msg"] if hasattr(exc, "errors") else str(exc),
+            "message": format_validation_error(exc) if hasattr(exc, "errors") else str(exc),
             "code": 400,
         }
 

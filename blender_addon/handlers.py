@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import contextlib
+import ctypes
+import functools
 import importlib
 import io
 import json
 import math
 import os
+import threading
+import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import bpy
 import bmesh
+import mathutils
 from mathutils import Vector
 
 
@@ -30,6 +36,113 @@ class CommandError(Exception):
 
 
 Handler = Callable[[dict[str, Any]], Any]
+
+MAX_PREVIEW_SIDE = 1280
+
+
+def _restore_mode_after_call(function: Any) -> Any:
+    """Restore the active object's mode even if a handler raises."""
+
+    @functools.wraps(function)
+    def wrapper(params: dict[str, Any]) -> Any:
+        context = getattr(bpy, "context", None)
+        active = getattr(context, "object", None) if context is not None else None
+        initial_mode = getattr(active, "mode", "OBJECT") if active is not None else "OBJECT"
+        try:
+            return function(params)
+        finally:
+            latest = getattr(getattr(bpy, "context", None), "object", None)
+            if latest is not None and getattr(latest, "mode", "OBJECT") != initial_mode:
+                bpy.ops.object.mode_set(mode=initial_mode)
+
+    return wrapper
+
+
+class _ExecutionTimeout(BaseException):
+    """Raised asynchronously when Python execution exceeds its deadline."""
+
+
+_SET_ASYNC_EXC = ctypes.pythonapi.PyThreadState_SetAsyncExc
+_SET_ASYNC_EXC.argtypes = [ctypes.c_ulong, ctypes.py_object]
+_SET_ASYNC_EXC.restype = ctypes.c_int
+
+
+@contextlib.contextmanager
+def _time_limit(timeout_seconds: float, label: str) -> Iterator[None]:
+    """Stop Python execution with a watchdog thread and async exception."""
+    deadline = time.monotonic() + timeout_seconds
+    thread_id = int(threading.get_ident())
+    state_lock = threading.Lock()
+    stop_event = threading.Event()
+    finished = False
+
+    def watchdog() -> None:
+        nonlocal finished
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and stop_event.wait(remaining):
+            return
+        while not stop_event.is_set():
+            with state_lock:
+                if finished:
+                    return
+                _SET_ASYNC_EXC(thread_id, _ExecutionTimeout)
+            stop_event.wait(0.05)
+
+    worker = threading.Thread(target=watchdog, name="mcp-time-limit", daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        while True:
+            try:
+                with state_lock:
+                    finished = True
+                    result = _SET_ASYNC_EXC(thread_id, ctypes.py_object())
+                    if result > 1:
+                        _SET_ASYNC_EXC(thread_id, ctypes.py_object())
+                    stop_event.set()
+                break
+            except _ExecutionTimeout:
+                continue
+        worker.join()
+
+
+def _allowed_script_imports(value: Any) -> list[str]:
+    supported = ["bmesh", "bpy", "json", "math", "mathutils", "os"]
+    if value is None:
+        return supported
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise CommandError(
+            "InvalidParams",
+            f"allowed_imports must be a list of strings from {supported}.",
+            400,
+        )
+    roots = {item.split(".", 1)[0] for item in value if item}
+    unknown = sorted(roots - set(supported))
+    if unknown:
+        raise CommandError(
+            "InvalidParams",
+            f"Unsupported imports requested: {unknown}. Use a subset of {supported}.",
+            400,
+        )
+    return sorted(roots)
+
+
+def _script_timeout(params: dict[str, Any], default: float, maximum: float) -> float:
+    raw_value = params.get("timeout_seconds", default)
+    try:
+        timeout = float(raw_value)
+    except (TypeError, ValueError) as exc:
+        raise CommandError(
+            "InvalidParams", "timeout_seconds must be a number of seconds.", 400
+        ) from exc
+    if timeout <= 0 or timeout > maximum:
+        raise CommandError(
+            "InvalidParams",
+            f"timeout_seconds must be greater than 0 and at most {maximum:g} seconds.",
+            400,
+        )
+    return timeout
 
 
 def dispatch(tool: str, params: dict[str, Any]) -> Any:
@@ -117,11 +230,15 @@ def _object_summary(obj: bpy.types.Object) -> dict[str, Any]:
         center = list(obj.location)
         matches = True
 
+    if obj.rotation_mode == "QUATERNION":
+        rotation = list(obj.rotation_quaternion.to_euler())
+    else:
+        rotation = list(obj.rotation_euler)
     return {
         "name": obj.name,
         "type": obj.type,
         "location": list(obj.location),
-        "rotation": list(obj.rotation_euler),
+        "rotation": rotation,
         "scale": list(obj.scale),
         "visible": obj.visible_get(),
         "hide_viewport": obj.hide_viewport,
@@ -188,6 +305,27 @@ def _link_to_collection(obj: bpy.types.Object, collection_name: str) -> None:
 def _assign_material_if_available(obj: bpy.types.Object, material_name: str | None) -> None:
     if material_name:
         obj.data.materials.append(_material(material_name))
+
+
+def _operator_has_property(operator: Any, property_name: str) -> bool:
+    """Return whether a bpy operator exposes a given RNA property."""
+    try:
+        return property_name in operator.get_rna_type().properties.keys()
+    except Exception:
+        return False
+
+
+def _parent_keep_world_transform(obj: Any, parent: Any) -> None:
+    """Parent an object while preserving its current world transform."""
+    bpy.context.view_layer.update()
+    world_matrix = obj.matrix_world.copy()
+    obj.parent = parent
+    if parent is not None:
+        obj.matrix_parent_inverse = parent.matrix_world.inverted()
+    else:
+        obj.matrix_parent_inverse.identity()
+    obj.matrix_world = world_matrix
+    bpy.context.view_layer.update()
 
 
 def _link_object(obj: bpy.types.Object, collection_name: str | None = None) -> bpy.types.Object:
@@ -318,6 +456,69 @@ def _lowpoly_cylinder_object(
     return _link_object(obj, collection_name)
 
 
+def _cyl(
+    name: str,
+    location: Any,
+    radius: float,
+    depth: float,
+    material: bpy.types.Material | None = None,
+    segments: int = 48,
+    rotation: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> bpy.types.Object:
+    obj = _lowpoly_cylinder_object(name, radius, depth, segments, location, material)
+    obj.rotation_euler = rotation
+    return obj
+
+
+def _sphere(
+    name: str,
+    location: Any,
+    radius: float,
+    material: bpy.types.Material | None = None,
+) -> bpy.types.Object:
+    bpy.ops.mesh.primitive_uv_sphere_add(
+        segments=32, ring_count=16, radius=radius, location=location
+    )
+    obj = bpy.context.object
+    obj.name = name
+    if material:
+        obj.data.materials.append(material)
+    _shade_flat(obj)
+    return obj
+
+
+def _cube(
+    name: str,
+    location: Any,
+    size: Any,
+    material: bpy.types.Material | None = None,
+    orientation: Any = (0.0, 0.0, 0.0),
+) -> bpy.types.Object:
+    return _box_object(name, size, location, orientation, material)
+
+
+def _torus(
+    name: str,
+    location: Any,
+    major_radius: float,
+    minor_radius: float,
+    material: bpy.types.Material | None = None,
+    orientation: Any = (0.0, 0.0, 0.0),
+) -> bpy.types.Object:
+    bpy.ops.mesh.primitive_torus_add(
+        major_radius=major_radius,
+        minor_radius=minor_radius,
+        location=location,
+        rotation=orientation,
+    )
+    obj = bpy.context.object
+    obj.name = name
+    if material:
+        obj.data.materials.append(material)
+    _shade_flat(obj)
+    return obj
+
+
 def _axis_index(axis: str) -> int:
     return {"X": 0, "Y": 1, "Z": 2}[axis]
 
@@ -404,20 +605,20 @@ def create_object(params: dict[str, Any]) -> dict[str, Any]:
         "plane": bpy.ops.mesh.primitive_plane_add,
     }
     if object_type == "monkey":
-        op = getattr(bpy.ops.mesh, "primitive_monkey_add", None)
-        if op is None:
-            raise CommandError("UnsupportedPrimitive", "Monkey primitive requires Blender's add mesh extra objects operator.", 400)
+        if "primitive_monkey_add" not in dir(bpy.ops.mesh):
+            raise CommandError(
+                "UnsupportedPrimitive",
+                "Monkey primitive requires Blender's add mesh extra objects operator.",
+                400,
+            )
+        op = bpy.ops.mesh.primitive_monkey_add
     else:
         op = operations.get(object_type)
     if op is None:
         raise CommandError("UnsupportedPrimitive", f"Primitive '{object_type}' is not supported.", 400)
-    if object_type == "torus":
-        op(location=location, rotation=rotation)
-        obj = bpy.context.object
-        obj.scale = scale
-    else:
-        op(location=location, rotation=rotation, scale=scale)
-        obj = bpy.context.object
+    op(location=location, rotation=rotation)
+    obj = bpy.context.object
+    obj.scale = scale
     if params.get("name"):
         obj.name = params["name"]
     bpy.context.view_layer.objects.active = obj
@@ -430,8 +631,33 @@ def delete_object(params: dict[str, Any]) -> dict[str, Any]:
     """Delete objects by name(s) or selection."""
     if params.get("selected"):
         targets = list(bpy.context.selected_objects)
+        if not targets:
+            raise CommandError(
+                "NoObjectsSelected",
+                "selected=True but no objects are selected; select objects or pass name/names.",
+                400,
+            )
     else:
-        names = params.get("names") or ([params["name"]] if params.get("name") else [])
+        names_value = params.get("names")
+        name_value = params.get("name")
+        if names_value is not None:
+            if not isinstance(names_value, list) or not names_value:
+                raise CommandError(
+                    "InvalidParams", "names must be a non-empty list of object names.", 400
+                )
+            names = names_value
+        elif name_value is not None:
+            names = [name_value]
+        else:
+            raise CommandError(
+                "InvalidParams",
+                "Provide name, names, or selected=True to delete objects.",
+                400,
+            )
+        if any(not isinstance(name, str) or not name for name in names):
+            raise CommandError("InvalidParams", "Object names must be non-empty strings.", 400)
+        if len(set(names)) != len(names):
+            raise CommandError("InvalidParams", "names must not contain duplicates.", 400)
         targets = [_object(name) for name in names]
     deleted_names = [obj.name for obj in targets]
     for obj in targets:
@@ -440,52 +666,128 @@ def delete_object(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def duplicate_object(params: dict[str, Any]) -> dict[str, Any]:
-    """Duplicate one object."""
+    """Duplicate one object with a world-space offset."""
     obj = _object(params["name"])
+    offset = Vector(_vec(params.get("offset"), (0.0, 0.0, 0.0)))
+    bpy.context.view_layer.update()
+    world_matrix = obj.matrix_world.copy()
     copy = obj.copy()
-    copy.data = obj.data.copy()
-    copy.location = obj.location + Vector(_vec(params.get("offset"), (0.0, 0.0, 0.0)))
+    if obj.data is not None:
+        copy.data = obj.data.copy()
     copy.name = params.get("new_name") or f"{obj.name}_Copy"
-    bpy.context.collection.objects.link(copy)
+    collections = list(obj.users_collection)
+    if collections:
+        for collection in collections:
+            collection.objects.link(copy)
+    else:
+        target_collection = bpy.context.collection or bpy.context.scene.collection
+        target_collection.objects.link(copy)
+    new_world = world_matrix.copy()
+    new_world.translation = new_world.translation + offset
+    copy.matrix_world = new_world
+    bpy.context.view_layer.update()
     return _object_summary(copy)
 
 
 def move_object(params: dict[str, Any]) -> dict[str, Any]:
-    """Move an object."""
+    """Move an object to an absolute or relative world location."""
     obj = _object(params["name"])
     location = params.get("location")
     offset = params.get("offset")
-    relative = params.get("relative", False)
-
+    relative = bool(params.get("relative", False))
     if location is None and offset is None:
-        raise CommandError("InvalidParams", "move_object requires either 'location' or 'offset'.", 400)
-
+        raise CommandError(
+            "InvalidParams",
+            "move_object requires either 'location' or 'offset'. "
+            "Provide one world-space XYZ vector in meters.",
+            400,
+        )
+    if location is not None and offset is not None:
+        raise CommandError(
+            "InvalidParams",
+            "Provide either 'location' or 'offset', not both. "
+            "Use offset for a delta or location for an absolute target.",
+            400,
+        )
+    bpy.context.view_layer.update()
+    world_matrix = obj.matrix_world.copy()
     if offset is not None:
-        target = Vector(_vec(offset, (0.0, 0.0, 0.0)))
-        obj.location = obj.location + target
+        world_matrix.translation = world_matrix.translation + Vector(
+            _vec(offset, (0.0, 0.0, 0.0))
+        )
     elif relative:
-        target = Vector(_vec(location, (0.0, 0.0, 0.0)))
-        obj.location = obj.location + target
+        world_matrix.translation = world_matrix.translation + Vector(
+            _vec(location, (0.0, 0.0, 0.0))
+        )
     else:
-        global_loc = Vector(_vec(location, (0.0, 0.0, 0.0)))
-        if obj.parent:
-            obj.location = obj.matrix_parent_inverse.inverted() @ obj.parent.matrix_world.inverted() @ global_loc
-        else:
-            obj.location = global_loc
-
+        world_matrix.translation = Vector(_vec(location, (0.0, 0.0, 0.0)))
+    obj.matrix_world = world_matrix
+    bpy.context.view_layer.update()
     return _object_summary(obj)
 
 
 def rotate_object(params: dict[str, Any]) -> dict[str, Any]:
-    """Rotate an object."""
+    """Rotate an object in euler radians or quaternion (w, x, y, z) mode."""
     obj = _object(params["name"])
-    rotation = _vec(params.get("rotation"), (0.0, 0.0, 0.0))
-    if params.get("relative"):
-        obj.rotation_euler.rotate_axis("X", rotation[0])
-        obj.rotation_euler.rotate_axis("Y", rotation[1])
-        obj.rotation_euler.rotate_axis("Z", rotation[2])
+    raw_rotation = params.get("rotation")
+    if not isinstance(raw_rotation, list | tuple):
+        raise CommandError(
+            "InvalidParams",
+            "rotation must be 3 euler values (radians) or 4 quaternion values (w, x, y, z).",
+            400,
+        )
+    try:
+        values = [float(value) for value in raw_rotation]
+    except (TypeError, ValueError) as exc:
+        raise CommandError("InvalidParams", "rotation values must be numbers.", 400) from exc
+    mode = str(params.get("mode", "euler")).lower()
+    relative = bool(params.get("relative", False))
+    if mode == "quaternion":
+        if len(values) != 4:
+            raise CommandError(
+                "InvalidParams",
+                f"mode='quaternion' requires 4 values (w, x, y, z); got {len(values)}.",
+                400,
+            )
+        quaternion = mathutils.Quaternion(values)
+        if quaternion.magnitude <= 0.0:
+            raise CommandError(
+                "InvalidParams", "Quaternion rotation cannot be all zeros.", 400
+            )
+        quaternion.normalize()
+        if relative:
+            if obj.rotation_mode == "QUATERNION":
+                current = obj.rotation_quaternion.copy()
+            else:
+                current = obj.rotation_euler.to_quaternion()
+            quaternion = current @ quaternion
+            quaternion.normalize()
+        obj.rotation_mode = "QUATERNION"
+        obj.rotation_quaternion = quaternion
+    elif mode == "euler":
+        if len(values) != 3:
+            raise CommandError(
+                "InvalidParams",
+                f"mode='euler' requires 3 radians (X, Y, Z); got {len(values)}.",
+                400,
+            )
+        if obj.rotation_mode == "QUATERNION":
+            converted = obj.rotation_quaternion.to_euler()
+            obj.rotation_mode = "XYZ"
+            obj.rotation_euler = converted
+        if relative:
+            obj.rotation_euler.rotate_axis("X", values[0])
+            obj.rotation_euler.rotate_axis("Y", values[1])
+            obj.rotation_euler.rotate_axis("Z", values[2])
+        else:
+            obj.rotation_euler = values
     else:
-        obj.rotation_euler = rotation
+        raise CommandError(
+            "InvalidParams",
+            f"mode must be 'euler' or 'quaternion'; got '{params.get('mode')}'.",
+            400,
+        )
+    bpy.context.view_layer.update()
     return _object_summary(obj)
 
 
@@ -500,8 +802,14 @@ def scale_object(params: dict[str, Any]) -> dict[str, Any]:
 def rename_object(params: dict[str, Any]) -> dict[str, Any]:
     """Rename an object."""
     obj = _object(params["name"])
+    new_name = params.get("new_name")
+    if not isinstance(new_name, str) or not new_name.strip():
+        raise CommandError(
+            "InvalidParams", "new_name must be a non-empty object name.", 400
+        )
     old_name = obj.name
-    obj.name = params["new_name"]
+    if new_name != old_name:
+        obj.name = new_name
     return {"old_name": old_name, "name": obj.name}
 
 
@@ -534,62 +842,218 @@ def select_object(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def join_objects(params: dict[str, Any]) -> dict[str, Any]:
-    """Join named mesh objects."""
-    bpy.ops.object.select_all(action="DESELECT")
-    objects = [_object(name) for name in params["names"]]
+    """Join named mesh objects into the first named object."""
+    names = params.get("names")
+    if not isinstance(names, list) or len(names) < 2:
+        raise CommandError(
+            "InvalidParams", "join_objects requires at least two object names.", 400
+        )
+    if any(not isinstance(name, str) or not name for name in names):
+        raise CommandError("InvalidParams", "names must contain non-empty strings.", 400)
+    if len(set(names)) != len(names):
+        raise CommandError("InvalidParams", "names must not contain duplicates.", 400)
+    new_name = params.get("new_name")
+    if new_name is not None and (not isinstance(new_name, str) or not new_name.strip()):
+        raise CommandError("InvalidParams", "new_name must be non-empty when provided.", 400)
+    objects = [_object(name) for name in names]
     for obj in objects:
-        obj.select_set(True)
-    bpy.context.view_layer.objects.active = objects[0]
-    bpy.ops.object.join()
+        if obj.type != "MESH":
+            raise CommandError(
+                "InvalidObjectType",
+                f"join_objects requires mesh objects; '{obj.name}' is {obj.type}. "
+                "Convert or choose mesh targets.",
+                400,
+            )
+    previous_selection = list(bpy.context.selected_objects)
+    previous_active = bpy.context.view_layer.objects.active
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        for obj in objects:
+            obj.select_set(True)
+        bpy.context.view_layer.objects.active = objects[0]
+        join_result = bpy.ops.object.join()
+        if "FINISHED" not in join_result:
+            raise CommandError(
+                "JoinFailed",
+                f"Blender did not join the selected meshes (result: {sorted(join_result)}).",
+                500,
+            )
+    except Exception as exc:
+        bpy.ops.object.select_all(action="DESELECT")
+        for obj in previous_selection:
+            if obj.name in bpy.data.objects:
+                obj.select_set(True)
+        bpy.context.view_layer.objects.active = previous_active
+        if isinstance(exc, CommandError):
+            raise
+        raise CommandError("JoinFailed", f"Blender join failed: {exc}", 500) from exc
     joined = bpy.context.object
-    if params.get("new_name"):
-        joined.name = params["new_name"]
+    if new_name:
+        joined.name = new_name
     return _object_summary(joined)
 
 
 def separate_object(params: dict[str, Any]) -> dict[str, Any]:
-    """Separate mesh geometry."""
+    """Separate mesh geometry by loose parts, material, or selection."""
+    method_map = {
+        "loose_parts": "LOOSE",
+        "LOOSE": "LOOSE",
+        "material": "MATERIAL",
+        "MATERIAL": "MATERIAL",
+        "selection": "SELECTED",
+        "SELECTED": "SELECTED",
+    }
+    method = params.get("method")
+    if method not in method_map:
+        raise CommandError(
+            "InvalidParams",
+            f"method must be loose_parts, material, or selection; got '{method}'.",
+            400,
+        )
     obj = _object(params["name"])
-    bpy.context.view_layer.objects.active = obj
-    obj.select_set(True)
-    bpy.ops.object.mode_set(mode="EDIT")
-    method = {"loose_parts": "LOOSE", "material": "MATERIAL", "selection": "SELECTED"}.get(params["method"], params["method"])
-    bpy.ops.mesh.separate(type=method)
-    bpy.ops.object.mode_set(mode="OBJECT")
-    return {"objects": [obj.name for obj in bpy.context.selected_objects]}
+    if obj.type != "MESH":
+        raise CommandError(
+            "InvalidObjectType",
+            f"separate_object requires a mesh object; '{obj.name}' is {obj.type}.",
+            400,
+        )
+    previous_selection = list(bpy.context.selected_objects)
+    previous_active = bpy.context.view_layer.objects.active
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.ops.object.mode_set(mode="EDIT")
+        separate_result = bpy.ops.mesh.separate(type=method_map[method])
+        if "FINISHED" not in separate_result:
+            raise CommandError(
+                "SeparateFailed",
+                f"Blender did not separate '{obj.name}' (result: {sorted(separate_result)}).",
+                500,
+            )
+    except Exception as exc:
+        current = bpy.context.object
+        if current is not None and current.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        bpy.ops.object.select_all(action="DESELECT")
+        for item in previous_selection:
+            if item.name in bpy.data.objects:
+                item.select_set(True)
+        bpy.context.view_layer.objects.active = (
+            previous_active
+            if previous_active and previous_active.name in bpy.data.objects
+            else None
+        )
+        if isinstance(exc, CommandError):
+            raise
+        raise CommandError(
+            "SeparateFailed", f"Blender could not separate '{obj.name}': {exc}", 500
+        ) from exc
+    finally:
+        current = bpy.context.object
+        if current is not None and current.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+    return {"objects": [item.name for item in bpy.context.selected_objects]}
 
 
 def set_object_visibility(params: dict[str, Any]) -> dict[str, Any]:
-    """Set object visibility flags."""
+    """Set object viewport and/or render visibility flags."""
     obj = _object(params["name"])
-    if params.get("viewport") is not None:
-        obj.hide_viewport = not bool(params["viewport"])
-    if params.get("render") is not None:
-        obj.hide_render = not bool(params["render"])
+    viewport = params.get("viewport")
+    render = params.get("render")
+    if viewport is None and render is None:
+        raise CommandError(
+            "InvalidParams",
+            "Provide viewport and/or render booleans to set object visibility.",
+            400,
+        )
+    if viewport is not None and not isinstance(viewport, bool):
+        raise CommandError("InvalidParams", "viewport must be a boolean.", 400)
+    if render is not None and not isinstance(render, bool):
+        raise CommandError("InvalidParams", "render must be a boolean.", 400)
+    if viewport is not None:
+        obj.hide_viewport = not viewport
+    if render is not None:
+        obj.hide_render = not render
     return _object_summary(obj)
 
 
 def parent_object(params: dict[str, Any]) -> dict[str, Any]:
-    """Parent an object."""
+    """Parent or unparent an object, preserving world or local transform as requested."""
     child = _object(params["child"])
-    parent = _object(params["parent"]) if params.get("parent") else None
-    matrix_world = child.matrix_world.copy()
-    child.parent = parent
-    if params.get("keep_transform", True):
-        child.matrix_world = matrix_world
+    parent_name = params.get("parent")
+    parent = _object(parent_name) if parent_name else None
+    if parent is child:
+        raise CommandError(
+            "InvalidParams",
+            "An object cannot be parented to itself; choose another parent or omit parent.",
+            400,
+        )
+    ancestor = parent
+    while ancestor is not None:
+        if ancestor == child:
+            raise CommandError(
+                "InvalidParams",
+                f"Cannot parent '{child.name}' to its descendant '{parent.name}'; "
+                "choose a non-descendant parent.",
+                400,
+            )
+        ancestor = ancestor.parent
+    keep_transform = bool(params.get("keep_transform", True))
+    if keep_transform:
+        _parent_keep_world_transform(child, parent)
+    else:
+        bpy.context.view_layer.update()
+        child.parent = parent
+        child.matrix_parent_inverse.identity()
+        bpy.context.view_layer.update()
     return {"child": child.name, "parent": parent.name if parent else None}
 
 
 def apply_transform(params: dict[str, Any]) -> dict[str, Any]:
-    """Apply object transform."""
+    """Apply requested transform components to one object's data."""
     obj = _object(params["name"])
-    bpy.context.view_layer.objects.active = obj
-    obj.select_set(True)
-    bpy.ops.object.transform_apply(
-        location=bool(params.get("location")),
-        rotation=bool(params.get("rotation")),
-        scale=bool(params.get("scale", True)),
-    )
+    flags = {
+        "location": params.get("location", False),
+        "rotation": params.get("rotation", False),
+        "scale": params.get("scale", True),
+    }
+    for flag_name, flag_value in flags.items():
+        if not isinstance(flag_value, bool):
+            raise CommandError("InvalidParams", f"{flag_name} must be a boolean.", 400)
+    previous_selection = list(bpy.context.selected_objects)
+    previous_active = bpy.context.view_layer.objects.active
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        result = bpy.ops.object.transform_apply(
+            location=flags["location"],
+            rotation=flags["rotation"],
+            scale=flags["scale"],
+        )
+        if "FINISHED" not in result:
+            raise CommandError(
+                "ApplyTransformFailed",
+                f"Blender did not apply transform for '{obj.name}' (result: {sorted(result)}).",
+                500,
+            )
+    except Exception as exc:
+        if isinstance(exc, CommandError):
+            raise
+        raise CommandError(
+            "ApplyTransformFailed", f"Blender could not apply transform: {exc}", 500
+        ) from exc
+    finally:
+        bpy.ops.object.select_all(action="DESELECT")
+        for item in previous_selection:
+            if item.name in bpy.data.objects:
+                item.select_set(True)
+        bpy.context.view_layer.objects.active = (
+            previous_active
+            if previous_active and previous_active.name in bpy.data.objects
+            else None
+        )
     return _object_summary(obj)
 
 
@@ -609,45 +1073,257 @@ def exit_edit_mode(params: dict[str, Any]) -> dict[str, Any]:
 
 def _mesh_op(name: str, params: dict[str, Any]) -> dict[str, Any]:
     """Run a named mesh operator in edit mode."""
-    if params.get("name"):
-        bpy.context.view_layer.objects.active = _object(params["name"])
-    if bpy.context.object and bpy.context.object.mode != "EDIT":
+    if name == "knife_cut":
+        raise CommandError(
+            "UnsupportedOperation",
+            "knife_cut is not supported by this addon; interactive knife cuts require viewport input.",
+            400,
+        )
+    active = bpy.context.object
+    target = _object(params["name"]) if params.get("name") else active
+    if target is None:
+        raise CommandError("InvalidObjectType", "No active object is available for mesh editing.", 400)
+    initial_target_edit = (
+        active is not None
+        and active == target
+        and getattr(active, "mode", "OBJECT") == "EDIT"
+    )
+    if active is not None and active.mode != "OBJECT" and not initial_target_edit:
+        bpy.ops.object.mode_set(mode="OBJECT")
+    if bpy.context.object != target:
+        for obj in list(bpy.context.selected_objects):
+            if obj != target:
+                obj.select_set(False)
+        bpy.context.view_layer.objects.active = target
+    if hasattr(target, "select_set"):
+        target.select_set(True)
+    if target.mode != "EDIT":
         bpy.ops.object.mode_set(mode="EDIT")
-    if name == "select_mesh_elements":
-        action = {"all": "SELECT", "none": "DESELECT", "invert": "INVERT"}.get(params.get("mode", "indices"))
-        if action:
-            bpy.ops.mesh.select_all(action=action)
-        return {"selected": params.get("indices", [])}
-    if name == "extrude":
-        bpy.ops.mesh.extrude_region_move(TRANSFORM_OT_translate={"value": _vec(params.get("axis"), (0, 0, params.get("distance", 1)))})
-    elif name == "loop_cut":
-        bpy.ops.mesh.loopcut_slide(number_cuts=params.get("cuts", 1), edge_index=params["edge_index"], TRANSFORM_OT_edge_slide={"value": params.get("slide", 0.0)})
-    elif name == "bevel":
-        bpy.ops.mesh.bevel(offset=params["width"], segments=params.get("segments", 1), affect=params.get("affect", "edges").upper())
-    elif name == "subdivide":
-        bpy.ops.mesh.subdivide(number_cuts=params.get("cuts", 1))
-    elif name == "merge_vertices":
-        if params.get("method") in {"by_distance", "BY_DISTANCE"}:
-            bpy.ops.mesh.remove_doubles(threshold=params.get("distance", 0.0001))
-        else:
-            bpy.ops.mesh.merge(type="CENTER")
-    elif name == "inset_faces":
-        bpy.ops.mesh.inset(thickness=params["thickness"], depth=params.get("depth", 0.0))
-    elif name == "bridge_edge_loops":
-        bpy.ops.mesh.bridge_edge_loops()
-    elif name == "flip_normals":
-        bpy.ops.mesh.flip_normals()
-    elif name == "recalculate_normals":
-        bpy.ops.mesh.normals_make_consistent(inside=not params.get("outside", True))
-    elif name == "knife_cut":
-        return {"queued": True, "message": "Knife cuts are validated by MCP; interactive cut execution requires viewport context."}
-    elif name == "set_vertex_position":
-        obj = _object(params["name"])
-        bm = bmesh.from_edit_mesh(obj.data)
-        bm.verts.ensure_lookup_table()
-        bm.verts[params["index"]].co = Vector(params["position"])
-        bmesh.update_edit_mesh(obj.data)
-    return {"mode": "EDIT", "operation": name}
+    try:
+        if name == "select_mesh_elements":
+            mode = params.get("mode", "indices")
+            if mode in {"all", "none", "invert"}:
+                action = {"all": "SELECT", "none": "DESELECT", "invert": "INVERT"}[mode]
+                bpy.ops.mesh.select_all(action=action)
+                return {"mode": "EDIT", "operation": name, "selection": mode}
+            bm = bmesh.from_edit_mesh(target.data)
+            element_type = str(params.get("element_type") or "VERT").upper()
+            element_map = {
+                "VERTEX": ("verts", "Vertex"),
+                "VERT": ("verts", "Vertex"),
+                "EDGE": ("edges", "Edge"),
+                "FACE": ("faces", "Face"),
+            }
+            if element_type not in element_map:
+                raise CommandError(
+                    "InvalidParams", f"Unsupported element_type '{element_type}'.", 400
+                )
+            attribute, label = element_map[element_type]
+            collection = getattr(bm, attribute)
+            collection.ensure_lookup_table()
+            indices = params.get("indices")
+            if indices is None:
+                raise CommandError(
+                    "InvalidParams", "indices are required when mode is 'indices'.", 400
+                )
+            count = len(collection)
+            for index in indices:
+                if not 0 <= index < count:
+                    raise CommandError(
+                        "InvalidParams",
+                        f"{label} index {index} is out of range (0-{count - 1}).",
+                        400,
+                    )
+            for vert in bm.verts:
+                vert.select = False
+            for edge in bm.edges:
+                edge.select = False
+            for face in bm.faces:
+                face.select = False
+            if element_type in {"VERTEX", "VERT"}:
+                for index in indices:
+                    bm.verts[index].select = True
+            elif element_type == "EDGE":
+                for index in indices:
+                    edge = bm.edges[index]
+                    edge.select = True
+                    for vertex in edge.verts:
+                        vertex.select = True
+            else:
+                for index in indices:
+                    face = bm.faces[index]
+                    face.select = True
+                    for vertex in face.verts:
+                        vertex.select = True
+                    for edge in face.edges:
+                        edge.select = True
+            bmesh.update_edit_mesh(target.data)
+            return {"mode": "EDIT", "operation": name, "selected": list(indices)}
+        if name == "extrude":
+            axis = _vec(params.get("axis"), (0.0, 0.0, 1.0))
+            magnitude = math.sqrt(sum(component * component for component in axis))
+            if magnitude == 0:
+                raise CommandError("InvalidParams", "axis must be a non-zero vector.", 400)
+            distance = float(params.get("distance", 1.0))
+            value = tuple(component / magnitude * distance for component in axis)
+            bpy.ops.mesh.extrude_region_move(TRANSFORM_OT_translate={"value": value})
+        elif name == "loop_cut":
+            bm = bmesh.from_edit_mesh(target.data)
+            bm.edges.ensure_lookup_table()
+            edge_index = int(params["edge_index"])
+            if not 0 <= edge_index < len(bm.edges):
+                raise CommandError(
+                    "InvalidParams",
+                    f"Edge index {edge_index} is out of range (0-{len(bm.edges) - 1}).",
+                    400,
+                )
+            cuts = int(params.get("cuts", 1))
+            slide = max(-1.0, min(1.0, float(params.get("slide", 0.0))))
+            ring: set[Any] = set()
+            start = bm.edges[edge_index]
+            ring.add(start)
+            queue = [start]
+            while queue:
+                edge = queue.pop()
+                edge_verts = set(edge.verts)
+                for face in edge.link_faces:
+                    if len(face.edges) != 4:
+                        continue
+                    opposite = next(
+                        (
+                            other
+                            for other in face.edges
+                            if other is not edge and not (set(other.verts) & edge_verts)
+                        ),
+                        None,
+                    )
+                    if opposite is not None and opposite not in ring:
+                        ring.add(opposite)
+                        queue.append(opposite)
+            ring_edges = list(ring)
+            reference_direction = Vector((1.0, 0.0, 0.0))
+            if ring_edges:
+                reference_edge = ring_edges[0]
+                direction = reference_edge.verts[1].co - reference_edge.verts[0].co
+                if direction.length > 1e-12:
+                    reference_direction = direction
+            original_edges: list[tuple[Vector, Vector]] = []
+            for edge in ring_edges:
+                start_point = edge.verts[0].co.copy()
+                end_point = edge.verts[1].co.copy()
+                if (end_point - start_point).dot(reference_direction) < 0:
+                    start_point, end_point = end_point, start_point
+                original_edges.append((start_point, end_point))
+            subdivide_result = bmesh.ops.subdivide_edges(
+                bm, edges=ring_edges, cuts=cuts, use_grid_fill=True
+            )
+            if slide != 0.0:
+                new_vertices = [
+                    geom for geom in subdivide_result.get("geom_split", []) if hasattr(geom, "co")
+                ]
+                per_edge: dict[int, list[tuple[float, Any]]] = {
+                    index: [] for index in range(len(original_edges))
+                }
+                for vertex in new_vertices:
+                    best_index = 0
+                    best_distance: float | None = None
+                    best_t = 0.0
+                    for index, (edge_start, edge_end) in enumerate(original_edges):
+                        edge_direction = edge_end - edge_start
+                        length_sq = edge_direction.length_squared
+                        if length_sq <= 1e-12:
+                            continue
+                        t_value = max(
+                            0.0,
+                            min(
+                                1.0,
+                                (vertex.co - edge_start).dot(edge_direction) / length_sq,
+                            ),
+                        )
+                        closest = edge_start + edge_direction * t_value
+                        distance = (vertex.co - closest).length
+                        if best_distance is None or distance < best_distance:
+                            best_index = index
+                            best_distance = distance
+                            best_t = t_value
+                    per_edge[best_index].append((best_t, vertex))
+                for index, items in per_edge.items():
+                    if not items:
+                        continue
+                    edge_start, edge_end = original_edges[index]
+                    items.sort(key=lambda pair: pair[0])
+                    for cut_index, (_, vertex) in enumerate(items):
+                        base_t = (cut_index + 1) / (cuts + 1)
+                        new_t = base_t + slide * (1.0 / (cuts + 1))
+                        new_t = max(0.001, min(0.999, new_t))
+                        vertex.co = edge_start + (edge_end - edge_start) * new_t
+            bmesh.update_edit_mesh(target.data)
+        elif name == "bevel":
+            bpy.ops.mesh.bevel(
+                offset=params["width"],
+                segments=params.get("segments", 1),
+                affect=params.get("affect", "edges").upper(),
+            )
+        elif name == "subdivide":
+            bpy.ops.mesh.subdivide(number_cuts=params.get("cuts", 1))
+        elif name == "merge_vertices":
+            if params.get("method") in {"by_distance", "BY_DISTANCE"}:
+                bpy.ops.mesh.remove_doubles(threshold=params.get("distance", 0.0001))
+            else:
+                bpy.ops.mesh.merge(type="CENTER")
+        elif name == "inset_faces":
+            bpy.ops.mesh.inset(thickness=params["thickness"], depth=params.get("depth", 0.0))
+        elif name == "bridge_edge_loops":
+            loop_a = [int(index) for index in params.get("loop_a") or []]
+            loop_b = [int(index) for index in params.get("loop_b") or []]
+            if not loop_a or not loop_b:
+                raise CommandError(
+                    "InvalidParams", "loop_a and loop_b must be non-empty edge index lists.", 400
+                )
+            bm = bmesh.from_edit_mesh(target.data)
+            bm.edges.ensure_lookup_table()
+            all_indices = loop_a + loop_b
+            if len(set(all_indices)) != len(all_indices):
+                raise CommandError(
+                    "InvalidParams", "loop_a and loop_b must not contain duplicate edges.", 400
+                )
+            edge_count = len(bm.edges)
+            for index in all_indices:
+                if not 0 <= index < edge_count:
+                    raise CommandError(
+                        "InvalidParams",
+                        f"Edge index {index} is out of range (0-{edge_count - 1}).",
+                        400,
+                    )
+            bridge_edges = [bm.edges[index] for index in all_indices]
+            bmesh.ops.bridge_loops(bm, edges=bridge_edges)
+            bmesh.update_edit_mesh(target.data)
+        elif name == "flip_normals":
+            bpy.ops.mesh.flip_normals()
+        elif name == "recalculate_normals":
+            bpy.ops.mesh.normals_make_consistent(inside=not params.get("outside", True))
+        elif name == "set_vertex_position":
+            bm = bmesh.from_edit_mesh(target.data)
+            bm.verts.ensure_lookup_table()
+            index = int(params["index"])
+            if not 0 <= index < len(bm.verts):
+                raise CommandError(
+                    "InvalidParams",
+                    f"Vertex index {index} is out of range (0-{len(bm.verts) - 1}).",
+                    400,
+                )
+            bm.verts[index].co = Vector(params["position"])
+            bmesh.update_edit_mesh(target.data)
+        return {"mode": "EDIT", "operation": name}
+    finally:
+        restore_mode = "EDIT" if initial_target_edit else "OBJECT"
+        current = bpy.context.object
+        if current is not None and current.mode != restore_mode:
+            if current != target:
+                bpy.context.view_layer.objects.active = target
+                current = bpy.context.object
+            if current is not None and current.mode != restore_mode:
+                bpy.ops.object.mode_set(mode=restore_mode)
 
 
 def create_material(params: dict[str, Any]) -> dict[str, Any]:
@@ -657,13 +1333,16 @@ def create_material(params: dict[str, Any]) -> dict[str, Any]:
         raise CommandError("InvalidParameters", "Material name is required.")
     material = bpy.data.materials.new(name)
     material.use_nodes = True
-    material.diffuse_color = _color(params.get("base_color") or params.get("color") or "#ffffff")
+    base_color = _color(params.get("base_color") or params.get("color") or "#ffffff")
+    alpha = float(params.get("alpha", 1.0))
+    material.diffuse_color = (base_color[0], base_color[1], base_color[2], alpha)
     bsdf = material.node_tree.nodes.get("Principled BSDF")
     if bsdf:
         for socket, value in {
             "Base Color": material.diffuse_color,
             "Metallic": params.get("metallic", 0.0),
             "Roughness": params.get("roughness", 0.5),
+            "Alpha": alpha,
             "Specular IOR Level": params.get("specular", 0.5),
             "Specular": params.get("specular", 0.5),
         }.items():
@@ -673,11 +1352,42 @@ def create_material(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def assign_material(params: dict[str, Any]) -> dict[str, Any]:
-    """Assign material to object."""
+    """Assign material to object, optionally only to selected face indices."""
     obj = _object(params["object_name"])
     material = _material(params["material_name"])
+    face_indices = params.get("face_indices")
+    if face_indices is not None:
+        if obj.type != "MESH":
+            raise CommandError(
+                "InvalidObjectType", f"Object '{obj.name}' is not a mesh.", 400
+            )
+        face_count = len(obj.data.polygons)
+        for index in face_indices:
+            if not 0 <= index < face_count:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Face index {index} is out of range (0-{face_count - 1}).",
+                    400,
+                )
     if material.name not in [slot.material.name for slot in obj.material_slots if slot.material]:
         obj.data.materials.append(material)
+    if face_indices is not None:
+        slot_index = next(
+            (
+                index
+                for index, slot in enumerate(obj.material_slots)
+                if slot.material == material
+            ),
+            len(obj.material_slots) - 1,
+        )
+        for index in face_indices:
+            obj.data.polygons[index].material_index = slot_index
+        return {
+            "object_name": obj.name,
+            "material_name": material.name,
+            "face_indices": list(face_indices),
+            "material_index": slot_index,
+        }
     return {"object_name": obj.name, "material_name": material.name}
 
 
@@ -741,19 +1451,60 @@ def set_material_color(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def set_material_property(params: dict[str, Any]) -> dict[str, Any]:
-    """Set a Principled BSDF input by name."""
-    material = _material(params["name"])
+    """Set a node input or property by name, with case-insensitive socket matching."""
+    material_name = params.get("material_name") or params.get("name")
+    if not material_name:
+        raise CommandError("InvalidParameters", "Material name is required.", 400)
+    material = _material(material_name)
     material.use_nodes = True
-    bsdf = material.node_tree.nodes.get("Principled BSDF")
-    if not bsdf or params["property"] not in bsdf.inputs:
-        raise CommandError("PropertyNotFound", f"Material property '{params['property']}' does not exist.", 404)
-    bsdf.inputs[params["property"]].default_value = params["value"]
-    return {"name": material.name, "property": params["property"], "value": params["value"]}
+    nodes = material.node_tree.nodes
+    node_name = params.get("node_name")
+    node = nodes.get(node_name) if node_name else nodes.get("Principled BSDF")
+    if node is None:
+        raise CommandError("NodeNotFound", f"Node '{node_name}' does not exist.", 404)
+    property_name = params.get("property_name") or params.get("property")
+    if not property_name:
+        raise CommandError("InvalidParameters", "Property name is required.", 400)
+    value = params["value"]
+    socket = None
+    if hasattr(node, "inputs"):
+        if property_name in node.inputs:
+            socket = node.inputs[property_name]
+        else:
+            lowered = str(property_name).lower()
+            for candidate in node.inputs:
+                if candidate.name.lower() == lowered:
+                    socket = candidate
+                    break
+    if socket is not None:
+        socket.default_value = value
+        return {
+            "name": material.name,
+            "node_name": node.name,
+            "property": socket.name,
+            "value": socket.default_value,
+        }
+    if hasattr(node, property_name):
+        setattr(node, property_name, value)
+        return {
+            "name": material.name,
+            "node_name": node.name,
+            "property": property_name,
+            "value": getattr(node, property_name),
+        }
+    raise CommandError(
+        "PropertyNotFound",
+        f"Material property '{property_name}' does not exist on node '{node.name}'.",
+        404,
+    )
 
 
 def create_emission_material(params: dict[str, Any]) -> dict[str, Any]:
     """Create emission material."""
-    material = bpy.data.materials.new(params["name"])
+    name = params.get("material_name") or params.get("name")
+    if not name:
+        raise CommandError("InvalidParameters", "Material name is required.", 400)
+    material = bpy.data.materials.new(name)
     material.use_nodes = True
     nodes = material.node_tree.nodes
     nodes.clear()
@@ -766,10 +1517,31 @@ def create_emission_material(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def create_glass_material(params: dict[str, Any]) -> dict[str, Any]:
-    """Create glass material."""
-    result = create_material({"name": params["name"], "base_color": params.get("color", "#ffffff"), "roughness": params.get("roughness", 0.0), "metallic": 0.0})
-    material = _material(params["name"])
-    material.use_screen_refraction = True
+    """Create glass material with IOR and transmission."""
+    name = params.get("material_name") or params.get("name")
+    if not name:
+        raise CommandError("InvalidParameters", "Material name is required.", 400)
+    result = create_material(
+        {
+            "name": name,
+            "base_color": params.get("color", "#ffffff"),
+            "roughness": params.get("roughness", 0.0),
+            "metallic": 0.0,
+        }
+    )
+    material = _material(name)
+    if hasattr(material, "use_screen_refraction"):
+        material.use_screen_refraction = True
+    bsdf = material.node_tree.nodes.get("Principled BSDF")
+    if bsdf:
+        ior = float(params.get("ior", 1.45))
+        if "IOR" in bsdf.inputs:
+            bsdf.inputs["IOR"].default_value = ior
+        transmission = float(params.get("transmission", 1.0))
+        for socket_name in ("Transmission Weight", "Transmission"):
+            if socket_name in bsdf.inputs:
+                bsdf.inputs[socket_name].default_value = transmission
+                break
     return result
 
 
@@ -778,21 +1550,98 @@ def add_texture(params: dict[str, Any]) -> dict[str, Any]:
     material = _material(params["material_name"])
     material.use_nodes = True
     image = bpy.data.images.load(params["image_path"])
+    colorspace = params.get("colorspace")
+    if colorspace:
+        try:
+            image.colorspace_settings.name = str(colorspace)
+        except Exception as exc:
+            raise CommandError(
+                "InvalidParams", f"Unsupported colorspace '{colorspace}'.", 400
+            ) from exc
     tex = material.node_tree.nodes.new("ShaderNodeTexImage")
+    if params.get("node_name"):
+        tex.name = str(params["node_name"])
     tex.image = image
+    uv_map_name = params.get("uv_map")
+    if uv_map_name:
+        if hasattr(tex, "uv_map"):
+            tex.uv_map = str(uv_map_name)
+        else:
+            uv_node = material.node_tree.nodes.new("ShaderNodeUVMap")
+            uv_node.uv_map = str(uv_map_name)
+            material.node_tree.links.new(uv_node.outputs["UV"], tex.inputs["Vector"])
     bsdf = material.node_tree.nodes.get("Principled BSDF")
-    if bsdf and params.get("socket", "Base Color") in bsdf.inputs:
-        material.node_tree.links.new(tex.outputs["Color"], bsdf.inputs[params.get("socket", "Base Color")])
-    return {"material_name": material.name, "image": image.name}
+    socket_name = params.get("socket", "Base Color")
+    if bsdf and socket_name in bsdf.inputs:
+        material.node_tree.links.new(tex.outputs["Color"], bsdf.inputs[socket_name])
+    return {
+        "material_name": material.name,
+        "image": image.name,
+        "node_name": tex.name,
+        "colorspace": image.colorspace_settings.name,
+        "uv_map": str(uv_map_name) if uv_map_name else None,
+    }
 
 
 def setup_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a PBR material and attach texture maps."""
-    create_material({"name": params["name"], "base_color": "#ffffff"})
-    for key in ("diffuse_map", "normal_map", "roughness_map", "metallic_map"):
-        if params.get(key):
-            add_texture({"material_name": params["name"], "image_path": params[key], "socket": "Base Color"})
-    return get_material_info({"name": params["name"]})
+    """Create a PBR material and connect each texture map to its shader input."""
+    material_name = params.get("material_name") or params.get("name")
+    if not material_name:
+        raise CommandError("InvalidParameters", "Material name is required.", 400)
+    create_material({"name": material_name, "base_color": "#ffffff"})
+    material = _material(material_name)
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    bsdf = nodes.get("Principled BSDF")
+    if bsdf is None:
+        raise CommandError("ShaderNodeError", "Principled BSDF node not found in material.")
+    output = nodes.get("Material Output") or next(
+        (node for node in nodes if node.bl_idname == "ShaderNodeOutputMaterial"), None
+    )
+
+    def add_map(path: str, node_name: str) -> Any:
+        image = bpy.data.images.load(path, check_existing=True)
+        texture = nodes.new("ShaderNodeTexImage")
+        texture.name = node_name
+        texture.image = image
+        return texture
+
+    diffuse_map = params.get("diffuse_map")
+    if diffuse_map:
+        texture = add_map(str(diffuse_map), "Diffuse Map")
+        texture.image.colorspace_settings.name = "sRGB"
+        links.new(texture.outputs["Color"], bsdf.inputs["Base Color"])
+    roughness_map = params.get("roughness_map")
+    if roughness_map:
+        texture = add_map(str(roughness_map), "Roughness Map")
+        texture.image.colorspace_settings.name = "Non-Color"
+        links.new(texture.outputs["Color"], bsdf.inputs["Roughness"])
+    metallic_map = params.get("metallic_map")
+    if metallic_map:
+        texture = add_map(str(metallic_map), "Metallic Map")
+        texture.image.colorspace_settings.name = "Non-Color"
+        links.new(texture.outputs["Color"], bsdf.inputs["Metallic"])
+    normal_map = params.get("normal_map")
+    if normal_map:
+        texture = add_map(str(normal_map), "Normal Map Texture")
+        texture.image.colorspace_settings.name = "Non-Color"
+        normal_node = nodes.new("ShaderNodeNormalMap")
+        normal_node.name = "Normal Map"
+        normal_node.inputs["Strength"].default_value = float(params.get("normal_strength", 1.0))
+        links.new(texture.outputs["Color"], normal_node.inputs["Color"])
+        links.new(normal_node.outputs["Normal"], bsdf.inputs["Normal"])
+    displacement_map = params.get("displacement_map")
+    if displacement_map:
+        texture = add_map(str(displacement_map), "Displacement Map")
+        texture.image.colorspace_settings.name = "Non-Color"
+        displacement_node = nodes.new("ShaderNodeDisplacement")
+        displacement_node.inputs["Scale"].default_value = float(
+            params.get("displacement_scale", 0.1)
+        )
+        links.new(texture.outputs["Color"], displacement_node.inputs["Height"])
+        if output is not None and "Displacement" in output.inputs:
+            links.new(displacement_node.outputs["Displacement"], output.inputs["Displacement"])
+    return get_material_info({"material_name": material_name})
 
 
 def enable_nodes(params: dict[str, Any]) -> dict[str, Any]:
@@ -965,39 +1814,150 @@ def passthrough_scene(tool: str, params: dict[str, Any]) -> Any:
 
 
 def create_camera(params: dict[str, Any]) -> dict[str, Any]:
-    bpy.ops.object.camera_add(location=_vec(params.get("location"), (0, -5, 3)), rotation=_vec(params.get("rotation"), (math.radians(60), 0, 0)))
+    camera_type = str(params.get("camera_type") or params.get("type") or "PERSP").upper()
+    bpy.ops.object.camera_add(
+        location=_vec(params.get("location"), (0, -5, 3)),
+        rotation=_vec(params.get("rotation"), (math.radians(60), 0, 0)),
+    )
     camera = bpy.context.object
     camera.name = params.get("name") or camera.name
-    camera.data.type = params.get("type", "PERSP").upper()
+    camera.data.type = camera_type
+    if params.get("focal_length") is not None:
+        camera.data.lens = float(params["focal_length"])
+    if params.get("ortho_scale") is not None:
+        camera.data.ortho_scale = float(params["ortho_scale"])
     return _object_summary(camera)
 
 
 def create_light(params: dict[str, Any]) -> dict[str, Any]:
-    bpy.ops.object.light_add(type=params["type"].upper(), location=_vec(params.get("location"), (0, 0, 5)))
+    light_type_raw = params.get("light_type") or params.get("type")
+    if not light_type_raw:
+        raise CommandError("InvalidParameters", "Light type is required.", 400)
+    light_type = str(light_type_raw).upper()
+    bpy.ops.object.light_add(
+        type=light_type,
+        location=_vec(params.get("location"), (0, 0, 5)),
+        rotation=_vec(params.get("rotation"), (0, 0, 0)),
+    )
     light = bpy.context.object
     light.name = params.get("name") or light.name
     light.data.energy = params.get("energy", 500.0)
     if params.get("color"):
         light.data.color = _color(params["color"])[:3]
+    if params.get("size") is not None:
+        size = float(params["size"])
+        if light_type == "AREA" and hasattr(light.data, "size"):
+            light.data.size = size
+        elif hasattr(light.data, "shadow_soft_size"):
+            light.data.shadow_soft_size = size
     return _object_summary(light)
 
 
 def execute_python(params: dict[str, Any]) -> dict[str, Any]:
-    """Execute whitelisted Python in Blender."""
-    stdout = io.StringIO()
-    globals_dict = {"bpy": bpy, "bmesh": bmesh, "math": math, "os": os, "json": json}
+    """Execute validated Python in Blender with timeout and import controls."""
+    code = params.get("code")
+    if not isinstance(code, str) or not code:
+        raise CommandError("InvalidParams", "code must be a non-empty string.", 400)
+    timeout = _script_timeout(params, 10.0, 110.0)
+    allowed_imports = _allowed_script_imports(params.get("allowed_imports"))
+    return_last_expression = bool(params.get("return_last_expression", True))
     try:
-        with contextlib.redirect_stdout(stdout):
-            exec(params["code"], globals_dict)
-        return {"stdout": stdout.getvalue(), "result": None, "errors": None}
-    except Exception as exc:  # noqa: BLE001
-        return {"stdout": stdout.getvalue(), "result": None, "errors": str(exc), "traceback": traceback.format_exc(limit=8)}
+        tree = ast.parse(code, mode="exec")
+    except SyntaxError as exc:
+        raise CommandError("InvalidParams", f"Invalid Python syntax: {exc}", 400) from exc
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root not in allowed_imports:
+                    raise CommandError(
+                        "InvalidParams",
+                        f"Import '{alias.name}' is not allowed; allowed_imports={allowed_imports}. "
+                        "Add it to allowed_imports if it is supported.",
+                        400,
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            root = (node.module or "").split(".", 1)[0]
+            if root not in allowed_imports:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Import from '{node.module}' is not allowed; "
+                    f"allowed_imports={allowed_imports}. Add it to allowed_imports if supported.",
+                    400,
+                )
+    last_expression: ast.Expression | None = None
+    if return_last_expression and tree.body and isinstance(tree.body[-1], ast.Expr):
+        last_expression = ast.Expression(tree.body[-1].value)
+        ast.fix_missing_locations(last_expression)
+        tree.body = tree.body[:-1]
+    allowed_set = set(allowed_imports)
+    real_import = builtins.__import__
+
+    def guarded_import(
+        name: str,
+        globals_value: Any = None,
+        locals_value: Any = None,
+        fromlist: Any = (),
+        level: int = 0,
+    ) -> Any:
+        root = name.split(".", 1)[0]
+        if level == 0 and root not in allowed_set:
+            raise ImportError(
+                f"Import '{name}' is not allowed; allowed_imports={allowed_imports}"
+            )
+        return real_import(name, globals_value, locals_value, fromlist, level)
+
+    stdout = io.StringIO()
+    globals_dict = {
+        "__builtins__": {**vars(builtins), "__import__": guarded_import},
+        "bpy": bpy,
+        "bmesh": bmesh,
+        "math": math,
+        "mathutils": mathutils,
+        "os": os,
+        "json": json,
+    }
+    code_object = compile(tree, "<mcp_execute_python>", "exec")
+    result: Any = None
+    try:
+        with contextlib.redirect_stdout(stdout), _time_limit(timeout, "Python execution"):
+            exec(code_object, globals_dict)
+            if last_expression is not None:
+                result = eval(
+                    compile(last_expression, "<mcp_execute_python>", "eval"), globals_dict
+                )
+        return {"stdout": stdout.getvalue(), "result": result, "errors": None}
+    except _ExecutionTimeout as exc:
+        raise CommandError(
+            "Timeout",
+            f"Python execution exceeded timeout_seconds={timeout:g}s. The watchdog "
+            "thread cannot interrupt a blocking C call such as a render.",
+            504,
+        ) from exc
+    except (Exception, SystemExit) as exc:  # noqa: BLE001
+        parts = [f"{type(exc).__name__}: {exc}", traceback.format_exc(limit=8).strip()]
+        if stdout.getvalue():
+            parts.append(f"stdout before the error:\n{stdout.getvalue()[-4000:]}")
+        raise CommandError("PythonExecutionError", "\n\n".join(parts), 500) from exc
 
 
 def evaluate_expression(params: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate a Python expression."""
-    value = eval(params["expression"], {"bpy": bpy, "math": math, "json": json}, {})
-    return {"result": repr(value)}
+    """Evaluate a Python expression with a watchdog timeout."""
+    expression = params.get("expression")
+    if not isinstance(expression, str) or not expression:
+        raise CommandError("InvalidParams", "expression must be a non-empty string.", 400)
+    timeout = _script_timeout(params, 5.0, 60.0)
+    try:
+        with _time_limit(timeout, "Expression evaluation"):
+            value = eval(expression, {"bpy": bpy, "math": math, "json": json}, {})
+        return {"result": repr(value)}
+    except _ExecutionTimeout as exc:
+        raise CommandError(
+            "Timeout",
+            f"Expression evaluation exceeded timeout_seconds={timeout:g}s. "
+            "The watchdog thread cannot interrupt a blocking C call.",
+            504,
+        ) from exc
 
 
 def _generic_object_tool(tool: str, params: dict[str, Any]) -> Any:
@@ -1010,13 +1970,41 @@ def _generic_object_tool(tool: str, params: dict[str, Any]) -> Any:
         return {"active_camera": scene.camera.name}
     if tool == "set_camera_property":
         camera = _object(params["name"])
-        setattr(camera.data, params["property"], params["value"])
-        return {"name": camera.name, "property": params["property"], "value": getattr(camera.data, params["property"])}
+        property_name = params.get("property_name") or params.get("property")
+        if not property_name:
+            raise CommandError("InvalidParameters", "Property name is required.", 400)
+        setattr(camera.data, property_name, params["value"])
+        return {
+            "name": camera.name,
+            "property": property_name,
+            "value": getattr(camera.data, property_name),
+        }
     if tool == "point_camera_at":
         camera = _object(params["name"])
-        target = _object(params["target_object"]).location if params.get("target_object") else Vector(params["target_location"])
+        bpy.context.view_layer.update()
+        if params.get("target_object"):
+            target = _object(params["target_object"]).matrix_world.translation.copy()
+        else:
+            target = Vector(params["target_location"])
         direction = target - camera.location
-        camera.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+        track_map = {
+            "TRACK_NEGATIVE_Z": "-Z",
+            "TRACK_Z": "Z",
+            "TRACK_X": "X",
+            "TRACK_Y": "Y",
+            "TRACK_NEGATIVE_X": "-X",
+            "TRACK_NEGATIVE_Y": "-Y",
+        }
+        up_map = {"UP_X": "X", "UP_Y": "Y", "UP_Z": "Z"}
+        track_key = str(params.get("track_axis", "TRACK_NEGATIVE_Z")).upper()
+        up_key = str(params.get("up_axis", "UP_Y")).upper()
+        if track_key not in track_map:
+            raise CommandError("InvalidParams", f"Unsupported track_axis '{track_key}'.", 400)
+        if up_key not in up_map:
+            raise CommandError("InvalidParams", f"Unsupported up_axis '{up_key}'.", 400)
+        camera.rotation_euler = direction.to_track_quat(
+            track_map[track_key], up_map[up_key]
+        ).to_euler()
         return _object_summary(camera)
     if tool == "camera_from_view":
         camera = _object(params["name"])
@@ -1046,8 +2034,15 @@ def _generic_object_tool(tool: str, params: dict[str, Any]) -> Any:
         return delete_object(params)
     if tool == "set_light_property":
         light = _object(params["name"])
-        setattr(light.data, params["property"], params["value"])
-        return {"name": light.name, "property": params["property"], "value": getattr(light.data, params["property"])}
+        property_name = params.get("property_name") or params.get("property")
+        if not property_name:
+            raise CommandError("InvalidParameters", "Property name is required.", 400)
+        setattr(light.data, property_name, params["value"])
+        return {
+            "name": light.name,
+            "property": property_name,
+            "value": getattr(light.data, property_name),
+        }
     if tool == "add_modifier":
         obj = _object(params.get("object_name") or params["name"])
         mod_type = params.get("modifier_type") or params.get("type")
@@ -1228,10 +2223,13 @@ def create_primitive(params: dict[str, Any]) -> dict[str, Any]:
         solidify = obj.modifiers.new("Pipe_Wall", "SOLIDIFY")
         solidify.thickness = max(0.01, radius * 0.18)
     elif primitive_type == "monkey":
-        op = getattr(bpy.ops.mesh, "primitive_monkey_add", None)
-        if op is None:
-            raise CommandError("UnsupportedPrimitive", "Monkey primitive is not supported in this Blender version.", 400)
-        op(location=location, rotation=rotation, scale=size)
+        if "primitive_monkey_add" not in dir(bpy.ops.mesh):
+            raise CommandError(
+                "UnsupportedPrimitive",
+                "Monkey primitive is not supported in this Blender version.",
+                400,
+            )
+        bpy.ops.mesh.primitive_monkey_add(location=location, rotation=rotation, scale=size)
         obj = bpy.context.object
     else:
         raise CommandError("UnsupportedPrimitive", f"Primitive '{primitive_type}' is not supported.", 400)
@@ -1337,10 +2335,46 @@ def set_origin(params: dict[str, Any]) -> dict[str, Any]:
 
 def get_bounding_box(params: dict[str, Any]) -> dict[str, Any]:
     """Return bounds for one or more objects."""
-    bounds = [_bounds_for(_object(name)) for name in params["objects"]]
-    min_v = Vector((min(item["min"][0] for item in bounds), min(item["min"][1] for item in bounds), min(item["min"][2] for item in bounds)))
-    max_v = Vector((max(item["max"][0] for item in bounds), max(item["max"][1] for item in bounds), max(item["max"][2] for item in bounds)))
-    return {"objects": bounds, "combined": {"min": list(min_v), "max": list(max_v), "center": list((min_v + max_v) / 2), "dimensions": list(max_v - min_v)}}
+    include_children = bool(params.get("include_children", True))
+    bpy.context.view_layer.update()
+    names: list[str] = []
+    seen: set[str] = set()
+
+    def collect(obj: Any) -> None:
+        if obj.name in seen:
+            return
+        seen.add(obj.name)
+        names.append(obj.name)
+        if include_children:
+            for child in obj.children:
+                collect(child)
+
+    for name in params["objects"]:
+        collect(_object(name))
+    bounds = [_bounds_for(_object(name)) for name in names]
+    min_v = Vector(
+        (
+            min(item["min"][0] for item in bounds),
+            min(item["min"][1] for item in bounds),
+            min(item["min"][2] for item in bounds),
+        )
+    )
+    max_v = Vector(
+        (
+            max(item["max"][0] for item in bounds),
+            max(item["max"][1] for item in bounds),
+            max(item["max"][2] for item in bounds),
+        )
+    )
+    return {
+        "objects": bounds,
+        "combined": {
+            "min": list(min_v),
+            "max": list(max_v),
+            "center": list((min_v + max_v) / 2),
+            "dimensions": list(max_v - min_v),
+        },
+    }
 
 
 def snap_to_ground(params: dict[str, Any]) -> dict[str, Any]:
@@ -1941,56 +2975,138 @@ def create_capsule_segment(params: dict[str, Any]) -> dict[str, Any]:
     radius = params["radius"]
     length = params["length"]
     loc = Vector(params.get("location", (0, 0, 0)))
-    rotation = {"X": (0, math.radians(90), 0), "Y": (math.radians(90), 0, 0), "Z": (0, 0, 0)}[axis]
-    body = cyl(f"{params['name']}.Body", loc, radius, max(0.001, length - 2 * radius), _material(params["material_name"]) if params.get("material_name") else bpy.data.materials.new(f"{params['name']}_Material"), 48, rotation)
+    rotation = {
+        "X": (0, math.radians(90), 0),
+        "Y": (math.radians(90), 0, 0),
+        "Z": (0, 0, 0),
+    }[axis]
+    body_material = (
+        _material(params["material_name"])
+        if params.get("material_name")
+        else bpy.data.materials.new(f"{params['name']}_Material")
+    )
+    body = _cyl(
+        f"{params['name']}.Body",
+        loc,
+        radius,
+        max(0.001, length - 2 * radius),
+        body_material,
+        48,
+        rotation,
+    )
     direction = {"X": Vector((1, 0, 0)), "Y": Vector((0, 1, 0)), "Z": Vector((0, 0, 1))}[axis]
-    material = body.data.materials[0] if body.data.materials else None
-    cap_a = sphere(f"{params['name']}.Cap_A", loc + direction * (length / 2 - radius), radius, material or body.data.materials[0])
-    cap_b = sphere(f"{params['name']}.Cap_B", loc - direction * (length / 2 - radius), radius, material or body.data.materials[0])
+    material = body.data.materials[0] if body.data.materials else body_material
+    cap_a = _sphere(
+        f"{params['name']}.Cap_A",
+        loc + direction * (length / 2 - radius),
+        radius,
+        material,
+    )
+    cap_b = _sphere(
+        f"{params['name']}.Cap_B",
+        loc - direction * (length / 2 - radius),
+        radius,
+        material,
+    )
     return {"name": params["name"], "parts": [body.name, cap_a.name, cap_b.name]}
 
 
 def create_panel_seam(params: dict[str, Any]) -> dict[str, Any]:
     """Create a panel seam as a thin detail strip."""
-    obj = cube(params["name"], params["location"], params["size"], _material(params["material_name"]) if params.get("material_name") else bpy.data.materials.new(f"{params['name']}_Material"), params.get("orientation", (0, 0, 0)))
+    material = (
+        _material(params["material_name"])
+        if params.get("material_name")
+        else bpy.data.materials.new(f"{params['name']}_Material")
+    )
+    obj = _cube(
+        params["name"],
+        params["location"],
+        params["size"],
+        material,
+        params.get("orientation", (0, 0, 0)),
+    )
     obj["mcp:role"] = "panel_seam"
     if params.get("target_name"):
-        obj.parent = _object(params["target_name"])
+        _parent_keep_world_transform(obj, _object(params["target_name"]))
     return {**_object_summary(obj), "bounds": _bounds_for(obj)}
 
 
 def create_ring_joint(params: dict[str, Any]) -> dict[str, Any]:
     """Create a torus ring joint."""
-    material = _material(params["material_name"]) if params.get("material_name") else bpy.data.materials.new(f"{params['name']}_Material")
-    obj = torus(params["name"], params["location"], params["major_radius"], params["minor_radius"], material, params.get("orientation", (0, 0, 0)))
+    material = (
+        _material(params["material_name"])
+        if params.get("material_name")
+        else bpy.data.materials.new(f"{params['name']}_Material")
+    )
+    obj = _torus(
+        params["name"],
+        params["location"],
+        params["major_radius"],
+        params["minor_radius"],
+        material,
+        params.get("orientation", (0, 0, 0)),
+    )
     obj["mcp:role"] = "ring_joint"
     return _object_summary(obj)
 
 
 def create_slot_cut(params: dict[str, Any]) -> dict[str, Any]:
     """Create and optionally apply a Boolean rectangular slot."""
-    cutter = cube(params.get("name", "Slot_Cutter"), params["location"], params["size"], bpy.data.materials.new(f"{params.get('name', 'Slot_Cutter')}_Material"))
+    cutter = _cube(
+        params.get("name", "Slot_Cutter"),
+        params["location"],
+        params["size"],
+        bpy.data.materials.new(f"{params.get('name', 'Slot_Cutter')}_Material"),
+    )
     cutter.display_type = "WIRE"
     cutter.hide_render = True
     if params.get("apply", True):
-        return boolean_operation({"target": params["target"], "cutter": cutter.name, "operation": "DIFFERENCE", "apply": True, "keep_cutter": params.get("keep_cutter", False)})
+        return boolean_operation(
+            {
+                "target": params["target"],
+                "cutter": cutter.name,
+                "operation": "DIFFERENCE",
+                "apply": True,
+                "keep_cutter": params.get("keep_cutter", False),
+            }
+        )
     return {"cutter": cutter.name, "target": params["target"], "applied": False}
 
 
 def add_screw_array(params: dict[str, Any]) -> dict[str, Any]:
     """Place screw heads at points."""
-    material = _material(params["material_name"]) if params.get("material_name") else bpy.data.materials.new(f"{params.get('name_prefix', 'Screw')}_Material")
+    material = (
+        _material(params["material_name"])
+        if params.get("material_name")
+        else bpy.data.materials.new(f"{params.get('name_prefix', 'Screw')}_Material")
+    )
     created = []
     for index, point in enumerate(params["points"], 1):
-        head = cyl(f"{params.get('name_prefix', 'Screw')}_{index:03d}", point, params.get("radius", 0.08), params.get("depth", 0.035), material, 32)
-        slot = cube(f"{head.name}_Slot", (point[0], point[1], point[2] + params.get("depth", 0.035) / 2), (params.get("radius", 0.08) * 1.3, 0.018, 0.012), material)
+        head = _cyl(
+            f"{params.get('name_prefix', 'Screw')}_{index:03d}",
+            point,
+            params.get("radius", 0.08),
+            params.get("depth", 0.035),
+            material,
+            32,
+        )
+        slot = _cube(
+            f"{head.name}_Slot",
+            (point[0], point[1], point[2] + params.get("depth", 0.035) / 2),
+            (params.get("radius", 0.08) * 1.3, 0.018, 0.012),
+            material,
+        )
         created.extend([head.name, slot.name])
     return {"created": created}
 
 
 def add_vent_grille(params: dict[str, Any]) -> dict[str, Any]:
     """Create repeated vent slats."""
-    material = _material(params["material_name"]) if params.get("material_name") else bpy.data.materials.new(f"{params['name']}_Material")
+    material = (
+        _material(params["material_name"])
+        if params.get("material_name")
+        else bpy.data.materials.new(f"{params['name']}_Material")
+    )
     axis = _axis_index(params.get("axis", "X"))
     base = Vector(params["location"])
     created = []
@@ -1999,7 +3115,12 @@ def add_vent_grille(params: dict[str, Any]) -> dict[str, Any]:
     for index in range(count):
         loc = base.copy()
         loc[axis] += start + index * params["spacing"]
-        obj = cube(f"{params['name']}_Slat_{index + 1:03d}", loc, params["slat_size"], material)
+        obj = _cube(
+            f"{params['name']}_Slat_{index + 1:03d}",
+            loc,
+            params["slat_size"],
+            material,
+        )
         created.append(obj.name)
     return {"created": created, "count": len(created)}
 
@@ -2039,13 +3160,43 @@ def create_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
         for socket, value in values.items():
             if socket in bsdf.inputs:
                 bsdf.inputs[socket].default_value = value
+    normal_strength = float(params.get("normal_strength", 1.0))
     for channel, path in params.get("texture_paths", {}).items():
-        with contextlib.suppress(Exception):
-            image = bpy.data.images.load(path)
-            tex = material.node_tree.nodes.new("ShaderNodeTexImage")
-            tex.name = f"{channel}_Texture"
-            tex.image = image
-            if bsdf and channel in {"Base Color", "base_color", "albedo", "diffuse"}:
+        key = str(channel).strip().lower().replace(" ", "_").replace("-", "_")
+        try:
+            image = bpy.data.images.load(str(path), check_existing=True)
+        except Exception:
+            continue
+        tex = material.node_tree.nodes.new("ShaderNodeTexImage")
+        tex.name = f"{channel}_Texture"
+        tex.image = image
+        if key in {"normal", "normal_map", "normalmap"}:
+            image.colorspace_settings.name = "Non-Color"
+            normal_node = material.node_tree.nodes.new("ShaderNodeNormalMap")
+            normal_node.name = f"{channel}_NormalMap"
+            normal_node.inputs["Strength"].default_value = normal_strength
+            material.node_tree.links.new(tex.outputs["Color"], normal_node.inputs["Color"])
+            if bsdf and "Normal" in bsdf.inputs:
+                material.node_tree.links.new(
+                    normal_node.outputs["Normal"], bsdf.inputs["Normal"]
+                )
+        elif key in {"roughness", "roughness_map"}:
+            image.colorspace_settings.name = "Non-Color"
+            if bsdf and "Roughness" in bsdf.inputs:
+                material.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Roughness"])
+        elif key in {"metallic", "metallic_map", "metalness"}:
+            image.colorspace_settings.name = "Non-Color"
+            if bsdf and "Metallic" in bsdf.inputs:
+                material.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Metallic"])
+        elif key in {
+            "base_color",
+            "basecolor",
+            "albedo",
+            "diffuse",
+            "diffuse_map",
+            "color",
+        }:
+            if bsdf and "Base Color" in bsdf.inputs:
                 material.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
     return {"name": material.name, "base_color": list(material.diffuse_color), "use_nodes": material.use_nodes}
 
@@ -2070,8 +3221,19 @@ def create_toon_material(params: dict[str, Any]) -> dict[str, Any]:
 
 def create_procedural_material(params: dict[str, Any]) -> dict[str, Any]:
     """Create a procedural noise-based material."""
+    base_color = _hex_or_rgba(params["base_color"])
+    secondary_raw = params.get("secondary_color")
+    if secondary_raw is None:
+        secondary_color = (
+            base_color[0] * 0.25,
+            base_color[1] * 0.25,
+            base_color[2] * 0.25,
+            1.0,
+        )
+    else:
+        secondary_color = _hex_or_rgba(secondary_raw)
     material = bpy.data.materials.new(params["name"])
-    material.diffuse_color = _hex_or_rgba(params["base_color"])
+    material.diffuse_color = base_color
     material.use_nodes = True
     nodes = material.node_tree.nodes
     bsdf = nodes.get("Principled BSDF")
@@ -2080,8 +3242,8 @@ def create_procedural_material(params: dict[str, Any]) -> dict[str, Any]:
     noise.inputs["Detail"].default_value = 8
     color_ramp = nodes.new("ShaderNodeValToRGB")
     color_ramp.color_ramp.elements[0].position = 0.25
-    color_ramp.color_ramp.elements[0].color = _hex_or_rgba(params["secondary_color"])
-    color_ramp.color_ramp.elements[1].color = _hex_or_rgba(params["base_color"])
+    color_ramp.color_ramp.elements[0].color = secondary_color
+    color_ramp.color_ramp.elements[1].color = base_color
     material.node_tree.links.new(noise.outputs["Fac"], color_ramp.inputs["Fac"])
     if bsdf:
         material.node_tree.links.new(color_ramp.outputs["Color"], bsdf.inputs["Base Color"])
@@ -2210,7 +3372,7 @@ def create_decal(params: dict[str, Any]) -> dict[str, Any]:
         bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
     obj.data.materials.append(material)
     if params.get("target_object"):
-        obj.parent = _object(params["target_object"])
+        _parent_keep_world_transform(obj, _object(params["target_object"]))
     obj["mcp:role"] = "decal"
     return _object_summary(obj)
 
@@ -2413,15 +3575,49 @@ def suggest_model_improvements(params: dict[str, Any]) -> dict[str, Any]:
     return {"quality": quality, "suggestions": suggestions}
 
 
+def _eevee_engine_id() -> str:
+    """Return the EEVEE engine identifier accepted by this Blender version."""
+    version = bpy.app.version
+    if (4, 2, 0) <= version < (5, 0, 0):
+        return "BLENDER_EEVEE_NEXT"
+    return "BLENDER_EEVEE"
+
+
 def set_render_engine(params: dict[str, Any]) -> dict[str, Any]:
     scene = bpy.context.scene
-    engine = params["engine"].upper()
-    if engine == "BLENDER_EEVEE_NEXT":
-        engine = "BLENDER_EEVEE"
-    scene.render.engine = engine
+    requested = str(params["engine"]).upper()
+    if requested in {"EEVEE", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"}:
+        candidates = [
+            _eevee_engine_id(),
+            "BLENDER_EEVEE",
+            "BLENDER_EEVEE_NEXT",
+            "EEVEE",
+        ]
+    elif requested in {"WORKBENCH", "BLENDER_WORKBENCH"}:
+        candidates = ["BLENDER_WORKBENCH", "WORKBENCH"]
+    else:
+        candidates = [requested]
+    last_error: Exception | None = None
+    engine = requested
+    for candidate in dict.fromkeys(candidates):
+        try:
+            scene.render.engine = candidate
+            engine = candidate
+            break
+        except Exception as exc:  # noqa: BLE001 - probe valid enum identifiers
+            last_error = exc
+    else:
+        raise CommandError(
+            "InvalidEngine",
+            f"Render engine '{params['engine']}' is not available: {last_error}",
+            400,
+        )
     if params.get("device") and engine == "CYCLES":
         scene.cycles.device = params["device"].upper()
-    return {"engine": scene.render.engine, "device": getattr(scene.cycles, "device", None) if hasattr(scene, "cycles") else None}
+    return {
+        "engine": scene.render.engine,
+        "device": getattr(scene.cycles, "device", None) if hasattr(scene, "cycles") else None,
+    }
 
 
 def set_render_resolution(params: dict[str, Any]) -> dict[str, Any]:
@@ -2480,12 +3676,15 @@ def set_eevee_settings(params: dict[str, Any]) -> dict[str, Any]:
             eevee.use_ssr = bool(params["screen_space_reflections"])
         elif hasattr(eevee, "use_raytracing"):
             eevee.use_raytracing = bool(params["screen_space_reflections"])
+    if params.get("shadows") is not None and hasattr(eevee, "use_shadows"):
+        eevee.use_shadows = bool(params["shadows"])
     for k, v in params.get("settings", {}).items():
         if hasattr(eevee, k):
             setattr(eevee, k, v)
     return {
         "ambient_occlusion": getattr(eevee, "use_ambient_occlusion", getattr(eevee, "use_gtao", None)),
         "bloom": getattr(eevee, "use_bloom", None),
+        "shadows": getattr(eevee, "use_shadows", None),
         "ssr": getattr(eevee, "use_ssr", getattr(eevee, "use_raytracing", None))
     }
 
@@ -2552,6 +3751,7 @@ def set_color_management(params: dict[str, Any]) -> dict[str, Any]:
     return {"view_transform": vs.view_transform, "exposure": vs.exposure, "gamma": vs.gamma}
 
 
+@_restore_mode_after_call
 def unwrap_uv(params: dict[str, Any]) -> dict[str, Any]:
     obj = _object(params["object_name"])
     bpy.context.view_layer.objects.active = obj
@@ -2584,6 +3784,7 @@ def unwrap_uv(params: dict[str, Any]) -> dict[str, Any]:
     return {"object_name": obj.name, "uv_map": obj.data.uv_layers.active.name, "method": method}
 
 
+@_restore_mode_after_call
 def pack_uvs(params: dict[str, Any]) -> dict[str, Any]:
     obj = _object(params["object_name"])
     bpy.context.view_layer.objects.active = obj
@@ -2605,6 +3806,7 @@ def pack_uvs(params: dict[str, Any]) -> dict[str, Any]:
     return {"object_name": obj.name, "packed": True}
 
 
+@_restore_mode_after_call
 def scale_uvs(params: dict[str, Any]) -> dict[str, Any]:
     obj = _object(params["object_name"])
     bpy.context.view_layer.objects.active = obj
@@ -2624,53 +3826,202 @@ def scale_uvs(params: dict[str, Any]) -> dict[str, Any]:
     return {"object_name": obj.name, "scaled": True, "scale": scale}
 
 
+@_restore_mode_after_call
 def select_uv_island(params: dict[str, Any]) -> dict[str, Any]:
     obj = _object(params["object_name"])
+    uv_map_name = params.get("uv_map")
+    if uv_map_name:
+        uv_data = obj.data.uv_layers.get(str(uv_map_name))
+        if uv_data is None:
+            raise CommandError("UVMapNotFound", f"UV map '{uv_map_name}' does not exist.", 404)
+        obj.data.uv_layers.active = uv_data
+    active_uv_name = obj.data.uv_layers.active.name if obj.data.uv_layers.active else None
     bpy.context.view_layer.objects.active = obj
     bpy.ops.object.mode_set(mode="EDIT")
-    bm = bmesh.from_edit_mesh(obj.data)
-    if not params.get("extend", False):
-        for f in bm.faces:
-            f.select = False
-    if params.get("face_index") is not None:
-        face_idx = params["face_index"]
-        if face_idx < len(bm.faces):
-            bm.faces[face_idx].select = True
-            bmesh.update_edit_mesh(obj.data)
-            bpy.ops.mesh.select_linked(delimit={'UV'})
-    bmesh.update_edit_mesh(obj.data)
-    bpy.ops.object.mode_set(mode="OBJECT")
-    return {"object_name": obj.name, "selected": True}
+    try:
+        bm = bmesh.from_edit_mesh(obj.data)
+        bm.faces.ensure_lookup_table()
+        layer_name = str(uv_map_name) if uv_map_name else active_uv_name
+        uv_layer = bm.loops.layers.uv.get(layer_name) if layer_name else None
+        if uv_layer is None:
+            raise CommandError("UVMapNotFound", "No UV map is available on the mesh.", 404)
+        face_count = len(bm.faces)
+        parents = list(range(face_count))
+
+        def find(index: int) -> int:
+            while parents[index] != index:
+                parents[index] = parents[parents[index]]
+                index = parents[index]
+            return index
+
+        def union(first: int, second: int) -> None:
+            root_a = find(first)
+            root_b = find(second)
+            if root_a != root_b:
+                parents[root_b] = root_a
+
+        edge_owner: dict[Any, int] = {}
+        for face in bm.faces:
+            for loop in face.loops:
+                next_loop = loop.link_loop_next
+                uv_a = loop[uv_layer].uv
+                uv_b = next_loop[uv_layer].uv
+                point_a = (loop.vert.index, round(uv_a.x, 6), round(uv_a.y, 6))
+                point_b = (
+                    next_loop.vert.index,
+                    round(uv_b.x, 6),
+                    round(uv_b.y, 6),
+                )
+                key = (point_a, point_b) if point_a <= point_b else (point_b, point_a)
+                if key in edge_owner:
+                    union(face.index, edge_owner[key])
+                else:
+                    edge_owner[key] = face.index
+        groups: dict[int, list[int]] = {}
+        for face in bm.faces:
+            groups.setdefault(find(face.index), []).append(face.index)
+        islands = sorted(
+            (sorted(indices) for indices in groups.values()), key=lambda item: item[0]
+        )
+        face_index = params.get("face_index")
+        island_index = params.get("island_index")
+        if island_index is not None:
+            if not 0 <= island_index < len(islands):
+                raise CommandError(
+                    "InvalidParams",
+                    f"UV island index {island_index} is out of range (0-{len(islands) - 1}).",
+                    400,
+                )
+            target_faces = islands[island_index]
+        elif face_index is not None:
+            if not 0 <= face_index < face_count:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Face index {face_index} is out of range (0-{face_count - 1}).",
+                    400,
+                )
+            target_faces = next(
+                indices for indices in islands if face_index in indices
+            )
+        else:
+            raise CommandError(
+                "InvalidParams", "Provide face_index or island_index.", 400
+            )
+        if not params.get("extend", False):
+            for vert in bm.verts:
+                vert.select = False
+            for edge in bm.edges:
+                edge.select = False
+            for face in bm.faces:
+                face.select = False
+        for index in target_faces:
+            face = bm.faces[index]
+            face.select = True
+            for vertex in face.verts:
+                vertex.select = True
+            for edge in face.edges:
+                edge.select = True
+        bmesh.update_edit_mesh(obj.data)
+    finally:
+        current = bpy.context.object
+        if current is not None and current.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+    return {
+        "object_name": obj.name,
+        "selected": True,
+        "uv_map": obj.data.uv_layers.active.name if obj.data.uv_layers.active else layer_name,
+        "face_index": face_index,
+        "island_index": island_index,
+        "selected_faces": target_faces,
+        "islands": len(islands),
+    }
 
 
+@_restore_mode_after_call
 def export_uv_layout(params: dict[str, Any]) -> dict[str, Any]:
     obj = _object(params["object_name"])
     bpy.context.view_layer.objects.active = obj
     bpy.ops.object.mode_set(mode="EDIT")
-    bpy.ops.mesh.select_all(action="SELECT")
-    bpy.ops.uv.export_layout(
-        filepath=params["output_path"],
-        size=params.get("size", (2048, 2048)),
-        opacity=params.get("opacity", 0.25),
-        format=params.get("mode", "PNG").upper()
-    )
-    bpy.ops.object.mode_set(mode="OBJECT")
+    try:
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.uv.export_layout(
+            filepath=params["output_path"],
+            size=params.get("size", (2048, 2048)),
+            opacity=params.get("opacity", 0.25),
+            mode=params.get("mode", "PNG").upper(),
+            modified=params.get("modified", False),
+        )
+    finally:
+        current = bpy.context.object
+        if current is not None and current.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
     return {"object_name": obj.name, "filepath": params["output_path"]}
+
+
+def _ensure_node_group_io(node_group: Any) -> None:
+    """Ensure a Geometry Nodes group exposes linked Geometry I/O sockets."""
+    interface = getattr(node_group, "interface", None)
+    if interface is not None:
+        if hasattr(interface, "items_tree"):
+            existing = list(interface.items_tree)
+        else:
+            items = getattr(interface, "items", [])
+            existing = list(items() if callable(items) else items)
+
+        def has_socket(in_out: str, name: str) -> bool:
+            return any(
+                getattr(item, "item_type", "SOCKET") == "SOCKET"
+                and getattr(item, "in_out", None) == in_out
+                and getattr(item, "name", None) == name
+                for item in existing
+            )
+
+        if not has_socket("INPUT", "Geometry"):
+            interface.new_socket(
+                name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry"
+            )
+        if not has_socket("OUTPUT", "Geometry"):
+            interface.new_socket(
+                name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry"
+            )
+    else:
+        if not any(socket.name == "Geometry" for socket in node_group.inputs):
+            node_group.inputs.new("NodeSocketGeometry", "Geometry")
+        if not any(socket.name == "Geometry" for socket in node_group.outputs):
+            node_group.outputs.new("NodeSocketGeometry", "Geometry")
+    nodes = node_group.nodes
+    group_input = next((node for node in nodes if node.bl_idname == "NodeGroupInput"), None)
+    if group_input is None:
+        group_input = nodes.new("NodeGroupInput")
+    group_output = next((node for node in nodes if node.bl_idname == "NodeGroupOutput"), None)
+    if group_output is None:
+        group_output = nodes.new("NodeGroupOutput")
+    if group_input.outputs and group_output.inputs:
+        input_socket = group_input.outputs.get("Geometry") or group_input.outputs[0]
+        output_socket = group_output.inputs.get("Geometry") or group_output.inputs[0]
+        already_linked = any(
+            link.from_node == group_input
+            and link.from_socket == input_socket
+            and link.to_node == group_output
+            and link.to_socket == output_socket
+            for link in node_group.links
+        )
+        if not already_linked:
+            node_group.links.new(input_socket, output_socket)
 
 
 def add_geometry_nodes_modifier(params: dict[str, Any]) -> dict[str, Any]:
     obj = _object(params["object_name"])
-    modifier = obj.modifiers.new(params.get("modifier_name", "Geometry Nodes"), "NODES")
-    if params.get("node_group_name"):
-        group_name = params["node_group_name"]
-        node_group = bpy.data.node_groups.get(group_name)
-        if not node_group:
-            node_group = bpy.data.node_groups.new(group_name, "GeometryNodeTree")
-            if params.get("create_default_io", True):
-                node_group.nodes.new("NodeGroupInput")
-                node_group.nodes.new("NodeGroupOutput")
-        modifier.node_group = node_group
-    return {"object_name": obj.name, "modifier_name": modifier.name, "node_group": modifier.node_group.name if modifier.node_group else None}
+    modifier_name = params.get("modifier_name", "Geometry Nodes")
+    modifier = obj.modifiers.new(modifier_name, "NODES")
+    group_name = params.get("node_group_name") or f"{obj.name} {modifier_name}"
+    node_group = bpy.data.node_groups.get(group_name)
+    if node_group is None:
+        node_group = bpy.data.node_groups.new(group_name, "GeometryNodeTree")
+    if params.get("create_default_io", True):
+        _ensure_node_group_io(node_group)
+    modifier.node_group = node_group
+    return {"object_name": obj.name, "modifier_name": modifier.name, "node_group": node_group.name}
 
 
 def create_node(params: dict[str, Any]) -> dict[str, Any]:
@@ -2761,8 +4112,16 @@ def set_geonode_input(params: dict[str, Any]) -> dict[str, Any]:
     
     found_input = None
     if hasattr(group, "interface"):
-        for item in group.interface.items:
-            if item.item_type == "SOCKET" and item.in_out == "INPUT" and item.name == params["input_name"]:
+        items = getattr(group.interface, "items_tree", None)
+        if items is None:
+            raw_items = getattr(group.interface, "items", [])
+            items = raw_items() if callable(raw_items) else raw_items
+        for item in items:
+            if (
+                item.item_type == "SOCKET"
+                and item.in_out == "INPUT"
+                and item.name == params["input_name"]
+            ):
                 found_input = item
                 break
     else:
@@ -2772,7 +4131,14 @@ def set_geonode_input(params: dict[str, Any]) -> dict[str, Any]:
         raise CommandError("InputNotFound", f"Group input '{params['input_name']}' not found.")
         
     identifier = found_input.identifier
-    modifier[identifier] = params["value"]
+    try:
+        modifier[identifier] = params["value"]
+    except (TypeError, ValueError, RuntimeError, KeyError) as exc:
+        raise CommandError(
+            "InvalidParams",
+            f"Invalid value for Geometry Nodes input '{params['input_name']}': {exc}",
+            400,
+        ) from exc
     obj.data.update()
     return {"object_name": obj.name, "input_name": params["input_name"], "value": modifier[identifier]}
 
@@ -2821,22 +4187,22 @@ def import_file(params: dict[str, Any]) -> dict[str, Any]:
     if fmt == "FBX":
         bpy.ops.import_scene.fbx(filepath=filepath, **params.get("options", {}))
     elif fmt == "OBJ":
-        if hasattr(bpy.ops.import_scene, "obj"):
-            bpy.ops.import_scene.obj(filepath=filepath, **params.get("options", {}))
-        else:
+        if "obj_import" in dir(bpy.ops.wm):
             bpy.ops.wm.obj_import(filepath=filepath, **params.get("options", {}))
+        else:
+            bpy.ops.import_scene.obj(filepath=filepath, **params.get("options", {}))
     elif fmt in ("GLTF", "GLB"):
         bpy.ops.import_scene.gltf(filepath=filepath, **params.get("options", {}))
     elif fmt == "STL":
-        if hasattr(bpy.ops.import_mesh, "stl"):
-            bpy.ops.import_mesh.stl(filepath=filepath, **params.get("options", {}))
-        else:
+        if "stl_import" in dir(bpy.ops.wm):
             bpy.ops.wm.stl_import(filepath=filepath, **params.get("options", {}))
-    elif fmt == "PLY":
-        if hasattr(bpy.ops.import_mesh, "ply"):
-            bpy.ops.import_mesh.ply(filepath=filepath, **params.get("options", {}))
         else:
+            bpy.ops.import_mesh.stl(filepath=filepath, **params.get("options", {}))
+    elif fmt == "PLY":
+        if "ply_import" in dir(bpy.ops.wm):
             bpy.ops.wm.ply_import(filepath=filepath, **params.get("options", {}))
+        else:
+            bpy.ops.import_mesh.ply(filepath=filepath, **params.get("options", {}))
     elif fmt == "ABC":
         bpy.ops.wm.alembic_import(filepath=filepath, **params.get("options", {}))
     elif fmt == "USD":
@@ -2875,33 +4241,78 @@ def export_file(params: dict[str, Any]) -> dict[str, Any]:
         fmt = ext_map.get(ext, "AUTO")
     if fmt == "AUTO":
         raise CommandError("UnknownFormat", "Could not automatically determine the file format.")
-    
-    opts = params.get("options", {})
+    opts = dict(params.get("options", {}))
     selected_only = params.get("selected_only", False)
-    
+    warnings_list: list[str] = []
     if fmt == "FBX":
-        bpy.ops.export_scene.fbx(filepath=filepath, use_selection=selected_only, **opts)
+        export_operator = bpy.ops.export_scene.fbx
+        selection_kwargs = {"use_selection": selected_only}
     elif fmt == "OBJ":
-        if hasattr(bpy.ops.export_scene, "obj"):
-            bpy.ops.export_scene.obj(filepath=filepath, use_selection=selected_only, **opts)
+        if "obj_export" in dir(bpy.ops.wm):
+            export_operator = bpy.ops.wm.obj_export
+            selection_kwargs = {"export_selected_objects": selected_only}
         else:
-            bpy.ops.wm.obj_export(filepath=filepath, export_selected=selected_only, **opts)
+            export_operator = bpy.ops.export_scene.obj
+            selection_kwargs = {"use_selection": selected_only}
     elif fmt in ("GLTF", "GLB"):
-        export_format = "GLB" if os.path.splitext(filepath)[1].lower() == ".glb" else "GLTF_EMBEDDED"
-        bpy.ops.export_scene.gltf(filepath=filepath, export_format=export_format, use_selection=selected_only, **opts)
+        export_operator = bpy.ops.export_scene.gltf
+        selection_kwargs = {
+            "export_format": (
+                "GLB"
+                if os.path.splitext(filepath)[1].lower() == ".glb"
+                else "GLTF_SEPARATE"
+            ),
+            "use_selection": selected_only,
+        }
     elif fmt == "STL":
-        if hasattr(bpy.ops.export_mesh, "stl"):
-            bpy.ops.export_mesh.stl(filepath=filepath, use_selection=selected_only, **opts)
+        if "stl_export" in dir(bpy.ops.wm):
+            export_operator = bpy.ops.wm.stl_export
+            selection_kwargs = {"export_selected_objects": selected_only}
         else:
-            bpy.ops.wm.stl_export(filepath=filepath, export_selected=selected_only, **opts)
+            export_operator = bpy.ops.export_mesh.stl
+            selection_kwargs = {"use_selection": selected_only}
     elif fmt == "PLY":
-        if hasattr(bpy.ops.export_mesh, "ply"):
-            bpy.ops.export_mesh.ply(filepath=filepath, use_selection=selected_only, **opts)
+        if "ply_export" in dir(bpy.ops.wm):
+            export_operator = bpy.ops.wm.ply_export
+            selection_kwargs = {"export_selected_objects": selected_only}
         else:
-            bpy.ops.wm.ply_export(filepath=filepath, export_selected=selected_only, **opts)
+            export_operator = bpy.ops.export_mesh.ply
+            selection_kwargs = {"use_selection": selected_only}
+    elif fmt == "ABC":
+        export_operator = bpy.ops.wm.alembic_export
+        selection_kwargs = {"selected": selected_only}
+    elif fmt == "USD":
+        export_operator = bpy.ops.wm.usd_export
+        selection_kwargs = {"selected_objects_only": selected_only}
     else:
         raise CommandError("UnsupportedFormat", f"Exporter for format '{fmt}' is not implemented.")
-    return {"filepath": filepath}
+
+    def set_export_option(
+        option_name: str, value: Any, candidates: tuple[str, ...]
+    ) -> None:
+        if any(candidate in opts for candidate in candidates):
+            return
+        for candidate in candidates:
+            if _operator_has_property(export_operator, candidate):
+                opts[candidate] = value
+                return
+        if value:
+            warnings_list.append(f"{fmt} exporter does not support {option_name}.")
+
+    set_export_option(
+        "apply_modifiers",
+        bool(params.get("apply_modifiers", True)),
+        ("apply_modifiers", "use_mesh_modifiers", "export_apply"),
+    )
+    set_export_option(
+        "triangulate",
+        bool(params.get("triangulate", False)),
+        ("export_triangulated_mesh", "use_triangles", "triangulate_meshes", "triangulate"),
+    )
+    call_kwargs = {**selection_kwargs, **opts}
+    call_kwargs["filepath"] = filepath
+    export_operator(**call_kwargs)
+    return {"filepath": filepath, "warnings": warnings_list}
 
 
 def import_image_as_plane(params: dict[str, Any]) -> dict[str, Any]:
@@ -3000,11 +4411,125 @@ def _load_blend_library(mode: str, params: dict[str, Any]) -> dict[str, Any]:
 
 
 def install_addon(params: dict[str, Any]) -> dict[str, Any]:
-    addon_path = params["addon_path"]
-    bpy.ops.preferences.addon_install(filepath=addon_path)
-    module_name = params.get("module_name") or os.path.splitext(os.path.basename(addon_path))[0]
-    bpy.ops.preferences.addon_enable(module=module_name)
-    return {"module_name": module_name, "status": "enabled"}
+    """Install a .py or .zip addon and optionally enable it."""
+    addon_path = params.get("path")
+    if not isinstance(addon_path, str) or not addon_path:
+        raise CommandError("InvalidParams", "path must be a non-empty .py or .zip file path.", 400)
+    if not os.path.isfile(addon_path):
+        raise CommandError(
+            "AddonPathNotFound",
+            f"Addon path '{addon_path}' does not exist or is not a file. "
+            "Provide a .py or .zip addon path.",
+            404,
+        )
+    requested_type = str(params.get("source_type", "auto")).lower()
+    suffix = os.path.splitext(addon_path)[1].lower()
+    if requested_type == "auto":
+        if suffix == ".py":
+            resolved_type = "py"
+        elif suffix == ".zip":
+            resolved_type = "zip"
+        else:
+            raise CommandError(
+                "InvalidParams",
+                f"Unsupported addon source '{addon_path}': expected a .py addon or .zip archive.",
+                400,
+            )
+    elif requested_type == "py":
+        if suffix != ".py":
+            raise CommandError(
+                "InvalidParams",
+                f"source_type='py' requires a .py addon file, got '{suffix or 'no extension'}'. "
+                "Pass a .py addon path or use source_type='auto'.",
+                400,
+            )
+        resolved_type = "py"
+    elif requested_type == "zip":
+        if suffix != ".zip":
+            raise CommandError(
+                "InvalidParams",
+                f"source_type='zip' requires a .zip archive, got '{suffix or 'no extension'}'. "
+                "Pass a .zip addon path or use source_type='auto'.",
+                400,
+            )
+        resolved_type = "zip"
+    else:
+        raise CommandError(
+            "InvalidParams",
+            f"source_type must be 'auto', 'py', or 'zip'; got '{requested_type}'.",
+            400,
+        )
+    derived_name = os.path.splitext(os.path.basename(addon_path))[0]
+    module_name = params.get("module_name") or derived_name
+    if not isinstance(module_name, str) or not module_name:
+        raise CommandError("InvalidParams", "module_name must be a non-empty string.", 400)
+    if resolved_type == "py" and module_name != derived_name:
+        raise CommandError(
+            "InvalidParams",
+            f"module_name '{module_name}' does not match .py addon module '{derived_name}'. "
+            f"Omit module_name or use '{derived_name}'.",
+            400,
+        )
+    overwrite = bool(params.get("overwrite", True))
+    enable = bool(params.get("enable", True))
+    install_operator = bpy.ops.preferences.addon_install
+    install_kwargs: dict[str, Any] = {"filepath": addon_path}
+    if _operator_has_property(install_operator, "overwrite"):
+        install_kwargs["overwrite"] = overwrite
+    if _operator_has_property(install_operator, "enable_on_install"):
+        install_kwargs["enable_on_install"] = False
+    try:
+        install_result = install_operator(**install_kwargs)
+    except Exception as exc:  # noqa: BLE001 - report Blender install failures
+        raise CommandError(
+            "AddonInstallFailed",
+            f"Blender could not install addon '{addon_path}': {exc}. "
+            "Check the addon file and Blender permissions.",
+            500,
+        ) from exc
+    if "FINISHED" not in install_result:
+        if not overwrite and "CANCELLED" in install_result:
+            raise CommandError(
+                "AddonAlreadyInstalled",
+                f"Addon '{module_name}' is already installed; pass overwrite=True to replace it.",
+                409,
+            )
+        raise CommandError(
+            "AddonInstallFailed",
+            f"Blender did not install addon '{addon_path}' "
+            f"(operator result: {sorted(install_result)}). "
+            "Check the addon file and Blender permissions.",
+            500,
+        )
+    if enable:
+        enable_operator = bpy.ops.preferences.addon_enable
+        try:
+            enable_result = enable_operator(module=module_name)
+        except Exception as exc:  # noqa: BLE001 - report Blender enable failures
+            raise CommandError(
+                "AddonEnableFailed",
+                f"Addon '{module_name}' was installed but enabling failed: {exc}. "
+                "Check module_name or pass enable=False.",
+                500,
+            ) from exc
+        enabled = module_name in bpy.context.preferences.addons
+        if "FINISHED" not in enable_result or not enabled:
+            raise CommandError(
+                "AddonEnableFailed",
+                f"Addon '{module_name}' was installed but Blender could not enable it. "
+                "Check module_name or pass enable=False.",
+                500,
+            )
+    else:
+        enabled = module_name in bpy.context.preferences.addons
+    return {
+        "module_name": module_name,
+        "installed": True,
+        "enabled": enabled,
+        "status": "enabled" if enabled else "installed",
+        "path": addon_path,
+        "source_type": resolved_type,
+    }
 
 
 def create_three_point_lighting(params: dict[str, Any]) -> dict[str, Any]:
@@ -3182,9 +4707,8 @@ def set_interpolation(params: dict[str, Any]) -> dict[str, Any]:
     if not obj.animation_data or not obj.animation_data.action:
         raise CommandError("NoAnimationData", f"Object '{obj.name}' has no active action/keyframes.")
         
-    action = obj.animation_data.action
     count = 0
-    for fc in action.fcurves:
+    for fc in _get_fcurves(obj):
         if data_path and fc.data_path != data_path:
             continue
         for kp in fc.keyframe_points:
@@ -3404,6 +4928,7 @@ def setup_studio_backdrop_and_lighting(params: dict[str, Any]) -> dict[str, Any]
     }
 
 
+@_restore_mode_after_call
 def polish_topology(params: dict[str, Any]) -> dict[str, Any]:
     names = params.get("objects")
     if not names:
@@ -3462,7 +4987,7 @@ def polish_topology(params: dict[str, Any]) -> dict[str, Any]:
         if hasattr(obj.data, "use_auto_smooth"):
             obj.data.use_auto_smooth = True
             obj.data.auto_smooth_angle = math.radians(params.get("auto_smooth_angle", 30.0))
-        elif hasattr(bpy.ops.object, "shade_smooth_by_angle"):
+        elif "shade_smooth_by_angle" in dir(bpy.ops.object):
             # Blender 4.2+ / 5.1+ operator
             bpy.ops.object.shade_smooth_by_angle(angle=math.radians(params.get("auto_smooth_angle", 30.0)))
         else:
@@ -3480,6 +5005,7 @@ def polish_topology(params: dict[str, Any]) -> dict[str, Any]:
     return {"polished_count": polished_count, "objects": names}
 
 
+@_restore_mode_after_call
 def setup_subdivision_modeling(params: dict[str, Any]) -> dict[str, Any]:
     obj = _object(params["object_name"])
     if obj.type != 'MESH':
@@ -3572,70 +5098,177 @@ def remesh_for_sculpting(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _set_glare_bloom(glare_node: Any) -> None:
+    """Configure a Glare node as bloom across Blender 3.6-5.3 APIs."""
+    if hasattr(glare_node, "glare_type"):
+        glare_node.glare_type = "BLOOM"
+        if hasattr(glare_node, "quality"):
+            glare_node.quality = "MEDIUM"
+        return
+    for socket_name, value in (("Type", "Bloom"), ("Quality", "Medium")):
+        if socket_name in glare_node.inputs:
+            try:
+                glare_node.inputs[socket_name].default_value = value
+            except Exception:  # noqa: BLE001 - best effort for enum socket changes
+                pass
+
+
+def _enable_compositor_bloom(scene: Any) -> str:
+    """Enable a compositor Glare bloom, using the API of this Blender version."""
+    version = bpy.app.version
+    if version >= (5, 0, 0):
+        group = getattr(scene, "compositing_node_group", None)
+        if group is None:
+            group = bpy.data.node_groups.get("MCP_Compositor")
+            if group is None:
+                group = bpy.data.node_groups.new("MCP_Compositor", "CompositorNodeTree")
+            interface = getattr(group, "interface", None)
+            if interface is not None:
+                if hasattr(interface, "items_tree"):
+                    existing = list(interface.items_tree)
+                else:
+                    raw_items = getattr(interface, "items", [])
+                    existing = list(raw_items() if callable(raw_items) else raw_items)
+                has_output = any(
+                    getattr(item, "item_type", "SOCKET") == "SOCKET"
+                    and getattr(item, "in_out", None) == "OUTPUT"
+                    for item in existing
+                )
+                if not has_output:
+                    interface.new_socket(
+                        name="Image", in_out="OUTPUT", socket_type="NodeSocketColor"
+                    )
+            scene.compositing_node_group = group
+        if hasattr(scene, "use_nodes"):
+            try:
+                scene.use_nodes = True
+            except Exception:  # noqa: BLE001 - deprecated flag may be read-only
+                pass
+    else:
+        tree = getattr(scene, "node_tree", None)
+        if tree is None:
+            try:
+                scene.use_nodes = True
+            except Exception:  # noqa: BLE001 - old compositor toggle
+                pass
+            tree = getattr(scene, "node_tree", None)
+        if tree is None:
+            return "Bloom unavailable: scene compositor node tree is not accessible."
+        group = tree
+    nodes = group.nodes
+    links = group.links
+    render_layers = next(
+        (
+            node
+            for node in nodes
+            if node.bl_idname in {"CompositorNodeRLayers", "CompositorNodeRlayers"}
+            or getattr(node, "type", None) == "R_LAYERS"
+        ),
+        None,
+    )
+    if render_layers is None:
+        try:
+            render_layers = nodes.new("CompositorNodeRLayers")
+        except Exception as exc:  # noqa: BLE001 - compositor node API variance
+            return f"Bloom unavailable: Render Layers node failed: {exc}"
+    glare_node = next(
+        (
+            node
+            for node in nodes
+            if node.bl_idname == "CompositorNodeGlare" or getattr(node, "type", None) == "GLARE"
+        ),
+        None,
+    )
+    if glare_node is None:
+        try:
+            glare_node = nodes.new("CompositorNodeGlare")
+        except Exception as exc:  # noqa: BLE001 - compositor node API variance
+            return f"Bloom unavailable: Glare node failed: {exc}"
+    _set_glare_bloom(glare_node)
+    output_node = next(
+        (
+            node
+            for node in nodes
+            if node.bl_idname in {"NodeGroupOutput", "CompositorNodeComposite"}
+            or getattr(node, "type", None) == "COMPOSITE"
+        ),
+        None,
+    )
+    if output_node is None:
+        output_type = "NodeGroupOutput" if version >= (5, 0, 0) else "CompositorNodeComposite"
+        try:
+            output_node = nodes.new(output_type)
+        except Exception as exc:  # noqa: BLE001 - compositor node API variance
+            return f"Bloom unavailable: compositor output node failed: {exc}"
+    image_output = render_layers.outputs.get("Image") if hasattr(render_layers.outputs, "get") else None
+    if image_output is None and len(render_layers.outputs):
+        image_output = render_layers.outputs[0]
+    glare_input = glare_node.inputs.get("Image") if hasattr(glare_node.inputs, "get") else None
+    if glare_input is None and len(glare_node.inputs):
+        glare_input = glare_node.inputs[0]
+    if image_output is not None and glare_input is not None:
+        if not any(
+            link.from_node == render_layers and link.to_node == glare_node for link in links
+        ):
+            links.new(image_output, glare_input)
+    glare_outputs = glare_node.outputs
+    glare_output = glare_outputs.get("Image") if hasattr(glare_outputs, "get") else None
+    if glare_output is None and len(glare_outputs):
+        glare_output = glare_outputs[0]
+    output_input = None
+    if output_node is not None:
+        output_input = (
+            output_node.inputs.get("Image") if hasattr(output_node.inputs, "get") else None
+        )
+        if output_input is None and len(output_node.inputs):
+            output_input = output_node.inputs[0]
+    if glare_output is not None and output_input is not None:
+        if not any(
+            link.from_node == glare_node and link.to_node == output_node for link in links
+        ):
+            links.new(glare_output, output_input)
+    return "Enabled via Compositor"
+
+
 def set_renderer_effects(params: dict[str, Any]) -> dict[str, Any]:
     scene = bpy.context.scene
-    version = bpy.app.version
-    
-    bloom = params.get("bloom", True)
-    ao = params.get("ambient_occlusion", True)
-    ssr = params.get("screen_space_reflections", True)
-    raytracing = params.get("raytracing", ssr)
-    
-    results = {}
-    
-    if scene.render.engine not in {'EEVEE', 'BLENDER_EEVEE', 'BLENDER_EEVEE_NEXT'}:
-        # Force EEVEE for realtime effects
-        scene.render.engine = 'BLENDER_EEVEE' if hasattr(bpy.types, "RenderSettings") and version < (4, 2) else 'BLENDER_EEVEE_NEXT'
-        if not hasattr(scene.render, "engine") or scene.render.engine not in {'EEVEE', 'BLENDER_EEVEE_NEXT'}:
-            for engine in ['BLENDER_EEVEE_NEXT', 'EEVEE', 'BLENDER_EEVEE']:
-                try:
-                    scene.render.engine = engine
-                    break
-                except Exception:
-                    pass
-
-    engine = scene.render.engine
-    results["engine"] = engine
-    
-    if version >= (4, 2, 0):
-        if hasattr(scene, "eevee"):
+    bloom = bool(params.get("bloom", True))
+    ao = bool(params.get("ambient_occlusion", True))
+    ssr = bool(params.get("screen_space_reflections", params.get("raytracing", True)))
+    raytracing = bool(params.get("raytracing", ssr))
+    results: dict[str, Any] = {}
+    if scene.render.engine not in {"EEVEE", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"}:
+        try:
+            set_render_engine({"engine": "EEVEE"})
+        except CommandError as exc:
+            return {"engine": scene.render.engine, "bloom": f"Bloom unavailable: {exc}"}
+    results["engine"] = scene.render.engine
+    if hasattr(scene, "eevee"):
+        if hasattr(scene.eevee, "use_gtao"):
             scene.eevee.use_gtao = ao
-            scene.eevee.use_raytracing = raytracing
             results["ambient_occlusion"] = scene.eevee.use_gtao
+        else:
+            results["ambient_occlusion"] = (
+                "Unavailable: Scene.eevee.use_gtao is not supported in this Blender version."
+            )
+        if hasattr(scene.eevee, "use_raytracing"):
+            scene.eevee.use_raytracing = raytracing
             results["raytracing"] = scene.eevee.use_raytracing
-            
-            if bloom:
-                try:
-                    scene.use_nodes = True
-                    tree = scene.node_tree
-                    glare_node = next((n for n in tree.nodes if n.type == 'GLARE'), None)
-                    if not glare_node:
-                        glare_node = tree.nodes.new('CompositorNodeGlare')
-                        glare_node.glare_type = 'BLOOM'
-                        glare_node.quality = 'MEDIUM'
-                        
-                        rl_node = next((n for n in tree.nodes if n.type == 'R_LAYERS'), None)
-                        comp_node = next((n for n in tree.nodes if n.type == 'COMPOSITE'), None)
-                        if rl_node and comp_node:
-                            tree.links.new(rl_node.outputs['Image'], glare_node.inputs['Image'])
-                            tree.links.new(glare_node.outputs['Image'], comp_node.inputs['Image'])
-                    results["bloom"] = "Enabled via Compositor"
-                except Exception as exc:
-                    results["bloom"] = f"Compositor configuration failed: {str(exc)}"
-            else:
-                results["bloom"] = "Disabled"
-    else:
-        if hasattr(scene, "eevee"):
-            if hasattr(scene.eevee, "use_bloom"):
-                scene.eevee.use_bloom = bloom
-                results["bloom"] = scene.eevee.use_bloom
-            if hasattr(scene.eevee, "use_gtao"):
-                scene.eevee.use_gtao = ao
-                results["ambient_occlusion"] = scene.eevee.use_gtao
-            if hasattr(scene.eevee, "use_ssr"):
-                scene.eevee.use_ssr = ssr
-                results["screen_space_reflections"] = scene.eevee.use_ssr
-                
+        else:
+            results["raytracing"] = (
+                "Unavailable: Scene.eevee.use_raytracing is not supported in this Blender version."
+            )
+        if hasattr(scene.eevee, "use_bloom"):
+            scene.eevee.use_bloom = bloom
+            results["bloom"] = scene.eevee.use_bloom
+        if hasattr(scene.eevee, "use_ssr"):
+            scene.eevee.use_ssr = ssr
+            results["screen_space_reflections"] = scene.eevee.use_ssr
+    if "bloom" not in results:
+        if bloom:
+            results["bloom"] = _enable_compositor_bloom(scene)
+        else:
+            results["bloom"] = "Disabled"
     return results
 
 
@@ -3649,10 +5282,15 @@ def render_viewport_to_base64(params: dict[str, Any]) -> dict[str, Any]:
     scene = bpy.context.scene
     orig_path = scene.render.filepath
     orig_format = scene.render.image_settings.file_format
+    orig_percentage = scene.render.resolution_percentage
+    longest_side = max(scene.render.resolution_x, scene.render.resolution_y)
     
     try:
         scene.render.filepath = temp_path
         scene.render.image_settings.file_format = 'PNG'
+        scene.render.resolution_percentage = max(
+            1, min(orig_percentage, MAX_PREVIEW_SIDE * 100 // longest_side)
+        )
         
         # Render OpenGL viewport (very fast)
         bpy.ops.render.opengl(write_still=True, view_context=True)
@@ -3668,6 +5306,7 @@ def render_viewport_to_base64(params: dict[str, Any]) -> dict[str, Any]:
     finally:
         scene.render.filepath = orig_path
         scene.render.image_settings.file_format = orig_format
+        scene.render.resolution_percentage = orig_percentage
         if os.path.exists(temp_path):
             try:
                 os.remove(temp_path)
@@ -3675,6 +5314,7 @@ def render_viewport_to_base64(params: dict[str, Any]) -> dict[str, Any]:
                 pass
 
 
+@_restore_mode_after_call
 def create_character_skeleton(params: dict[str, Any]) -> dict[str, Any]:
     name = params.get("name", "Skeleton")
     skeleton_type = params.get("skeleton_type", "HUMANOID").upper()

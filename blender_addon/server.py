@@ -60,16 +60,30 @@ async def _write_response(writer: asyncio.StreamWriter, response: dict[str, Any]
     await writer.drain()
 
 
+async def _read_line(reader: asyncio.StreamReader) -> bytes | None:
+    """Read one line, or discard it and return None when it exceeds the limit."""
+    oversized = False
+    while True:
+        try:
+            line = await reader.readuntil(b"\n")
+        except asyncio.LimitOverrunError as exc:
+            oversized = True
+            await reader.readexactly(exc.consumed)
+        except asyncio.IncompleteReadError:
+            return b""
+        else:
+            return None if oversized else line
+
+
 async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     global _last_command
     peer = writer.get_extra_info("peername")
     log(f"Client connected: {peer}")
     try:
         while True:
-            line = await reader.readline()
-            if not line:
-                break
-            if len(line) > MAX_LINE_BYTES:
+            line = await _read_line(reader)
+            if line is None:
+                log("Error: PayloadTooLarge")
                 await _write_response(
                     writer,
                     {
@@ -85,6 +99,8 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
                     },
                 )
                 continue
+            if not line:
+                break
             try:
                 request = json.loads(line.decode("utf-8"))
             except json.JSONDecodeError as exc:
@@ -126,7 +142,9 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
 
 async def _serve(host: str, port: int) -> None:
     global _server
-    _server = await asyncio.start_server(_handle_client, host=host, port=port)
+    _server = await asyncio.start_server(
+        _handle_client, host=host, port=port, limit=MAX_LINE_BYTES
+    )
     sockets = ", ".join(_format_socket(sock) for sock in (_server.sockets or []))
     _running.set()
     log(f"Server listening on {sockets}")
