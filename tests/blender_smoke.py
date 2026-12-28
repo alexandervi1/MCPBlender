@@ -6,6 +6,7 @@ import base64
 import json
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 from collections.abc import Callable
@@ -8942,6 +8943,2065 @@ def case_md_apply_displacement_map() -> None:
     )
 
 
+def case_l6_a1_modifier_pointers() -> None:
+    """Pointer modifier properties resolve objects, textures, node groups and clear."""
+    cube = create_primitive_object("PtrCube", "cube", (2.0, 2.0, 2.0))
+    cutter = create_primitive_object("C", "cube", (1.0, 1.0, 1.0))
+    other = create_primitive_object("D", "cube", (1.0, 1.0, 1.0))
+    texture = bpy.data.textures.new("DispTex", "CLOUDS")
+    node_group = bpy.data.node_groups.new("GNTest", "GeometryNodeTree")
+    collection = bpy.data.collections.new("ModCol")
+    bpy.context.scene.collection.children.link(collection)
+
+    res = assert_ok(
+        call(
+            "add_modifier",
+            {
+                "object_name": "PtrCube",
+                "modifier_type": "BOOLEAN",
+                "name": "BoolAdd",
+                "properties": {"object": "C", "operation": "DIFFERENCE"},
+            },
+        ),
+        "add boolean object pointer",
+    )
+    bool_mod = cube.modifiers.get("BoolAdd")
+    if bool_mod is None or bool_mod.object is not cutter or res.get("type") != "BOOLEAN":
+        raise AssertionError(f"boolean object pointer add failed: {res}")
+    res = assert_ok(
+        call(
+            "set_modifier_property",
+            {
+                "object_name": "PtrCube",
+                "modifier_name": "BoolAdd",
+                "property_name": "object",
+                "value": "D",
+            },
+        ),
+        "set boolean object pointer",
+    )
+    if bool_mod.object is not other or res.get("value") != "D":
+        raise AssertionError(f"boolean object set failed: {bool_mod.object}, {res}")
+    res = assert_ok(
+        call(
+            "set_modifier_property",
+            {
+                "object_name": "PtrCube",
+                "modifier_name": "BoolAdd",
+                "property_name": "object",
+                "value": None,
+            },
+        ),
+        "clear boolean object pointer",
+    )
+    if bool_mod.object is not None or res.get("value") is not None:
+        raise AssertionError(f"boolean object clear failed: {res}")
+    err = assert_error(
+        call(
+            "set_modifier_property",
+            {
+                "object_name": "PtrCube",
+                "modifier_name": "BoolAdd",
+                "property_name": "object",
+                "value": "MissingPointerObject",
+            },
+        ),
+        "InvalidParams",
+        "missing object pointer",
+    )
+    message_lower = str(err.get("message", "")).lower()
+    if "missingpointerobject" not in message_lower or bool_mod.object is not None:
+        raise AssertionError(f"missing pointer error mismatch: {err}")
+    err = assert_error(
+        call(
+            "set_modifier_property",
+            {
+                "object_name": "PtrCube",
+                "modifier_name": "BoolAdd",
+                "property_name": "object",
+                "value": "PtrCube",
+            },
+        ),
+        "InvalidParams",
+        "self object pointer",
+    )
+    message_lower = str(err.get("message", "")).lower()
+    if "itself" not in message_lower and "self" not in message_lower:
+        raise AssertionError(f"self pointer error mismatch: {err}")
+    if bool_mod.object is not None:
+        raise AssertionError("self pointer failure changed modifier")
+
+    assert_ok(
+        call(
+            "add_modifier",
+            {
+                "object_name": "PtrCube",
+                "modifier_type": "MIRROR",
+                "name": "MirrorAdd",
+                "properties": {"mirror_object": "C"},
+            },
+        ),
+        "add mirror pointer",
+    )
+    mirror_mod = cube.modifiers.get("MirrorAdd")
+    if mirror_mod is None or mirror_mod.mirror_object is not cutter:
+        raise AssertionError("mirror_object pointer add failed")
+    assert_ok(
+        call(
+            "set_modifier_property",
+            {
+                "object_name": "PtrCube",
+                "modifier_name": "MirrorAdd",
+                "property_name": "mirror_object",
+                "value": "D",
+            },
+        ),
+        "set mirror pointer",
+    )
+    if mirror_mod.mirror_object is not other:
+        raise AssertionError("mirror_object pointer set failed")
+    assert_ok(
+        call(
+            "set_modifier_property",
+            {
+                "object_name": "PtrCube",
+                "modifier_name": "MirrorAdd",
+                "property_name": "mirror_object",
+                "value": None,
+            },
+        ),
+        "clear mirror pointer",
+    )
+    if mirror_mod.mirror_object is not None:
+        raise AssertionError("mirror_object pointer clear failed")
+
+    assert_ok(
+        call(
+            "add_modifier",
+            {
+                "object_name": "PtrCube",
+                "modifier_type": "ARRAY",
+                "name": "ArrayAdd",
+                "properties": {"offset_object": "C"},
+            },
+        ),
+        "add array pointer",
+    )
+    array_mod = cube.modifiers.get("ArrayAdd")
+    if array_mod is None or array_mod.offset_object is not cutter:
+        raise AssertionError("offset_object pointer add failed")
+    assert_ok(
+        call(
+            "set_modifier_property",
+            {
+                "object_name": "PtrCube",
+                "modifier_name": "ArrayAdd",
+                "property_name": "offset_object",
+                "value": "D",
+            },
+        ),
+        "set array pointer",
+    )
+    if array_mod.offset_object is not other:
+        raise AssertionError("offset_object pointer set failed")
+    assert_ok(
+        call(
+            "set_modifier_property",
+            {
+                "object_name": "PtrCube",
+                "modifier_name": "ArrayAdd",
+                "property_name": "offset_object",
+                "value": None,
+            },
+        ),
+        "clear array pointer",
+    )
+    if array_mod.offset_object is not None:
+        raise AssertionError("offset_object pointer clear failed")
+
+    assert_ok(
+        call(
+            "add_modifier",
+            {
+                "object_name": "PtrCube",
+                "modifier_type": "DISPLACE",
+                "name": "DispAdd",
+                "properties": {"texture": "DispTex"},
+            },
+        ),
+        "add texture pointer",
+    )
+    disp_mod = cube.modifiers.get("DispAdd")
+    if disp_mod is None or disp_mod.texture is not texture:
+        raise AssertionError("texture pointer add failed")
+    assert_ok(
+        call(
+            "set_modifier_property",
+            {
+                "object_name": "PtrCube",
+                "modifier_name": "DispAdd",
+                "property_name": "texture",
+                "value": None,
+            },
+        ),
+        "clear texture pointer",
+    )
+    if disp_mod.texture is not None:
+        raise AssertionError("texture pointer clear failed")
+
+    assert_ok(
+        call(
+            "add_modifier",
+            {
+                "object_name": "PtrCube",
+                "modifier_type": "NODES",
+                "name": "GNAdd",
+                "properties": {"node_group": "GNTest"},
+            },
+        ),
+        "add node group pointer",
+    )
+    gn_mod = cube.modifiers.get("GNAdd")
+    if gn_mod is None or gn_mod.node_group is not node_group:
+        raise AssertionError("node_group pointer add failed")
+    assert_ok(
+        call(
+            "set_modifier_property",
+            {
+                "object_name": "PtrCube",
+                "modifier_name": "GNAdd",
+                "property_name": "node_group",
+                "value": None,
+            },
+        ),
+        "clear node group pointer",
+    )
+    if gn_mod.node_group is not None:
+        raise AssertionError("node_group pointer clear failed")
+
+    if hasattr(bool_mod, "collection"):
+        assert_ok(
+            call(
+                "set_modifier_property",
+                {
+                    "object_name": "PtrCube",
+                    "modifier_name": "BoolAdd",
+                    "property_name": "collection",
+                    "value": "ModCol",
+                },
+            ),
+            "set collection pointer",
+        )
+        if bool_mod.collection is not collection:
+            raise AssertionError("collection pointer set failed")
+        assert_ok(
+            call(
+                "set_modifier_property",
+                {
+                    "object_name": "PtrCube",
+                    "modifier_name": "BoolAdd",
+                    "property_name": "collection",
+                    "value": None,
+                },
+            ),
+            "clear collection pointer",
+        )
+        if bool_mod.collection is not None:
+            raise AssertionError("collection pointer clear failed")
+
+    count_before = len(cube.modifiers)
+    assert_error(
+        call(
+            "add_modifier",
+            {
+                "object_name": "PtrCube",
+                "modifier_type": "BOOLEAN",
+                "name": "BadPtr",
+                "properties": {"object": "MissingPointerObject"},
+            },
+        ),
+        "InvalidParams",
+        "add missing pointer rollback",
+    )
+    if "BadPtr" in cube.modifiers or len(cube.modifiers) != count_before:
+        raise AssertionError("failed add_modifier pointer left modifier")
+
+
+def case_l6_a2_slot_cut_warning_and_material() -> None:
+    """Slot cut warns when nothing intersects and removes its temporary material."""
+    block = create_primitive_object("Block", "cube", (2.0, 2.0, 2.0))
+    create_primitive_object("Other", "cube", (1.0, 1.0, 1.0))
+    block_before = mesh_snapshot(block)
+    volume_before = mesh_volume(block)
+    materials_before = set(bpy.data.materials.keys())
+    res = assert_ok(
+        call(
+            "create_slot_cut",
+            {
+                "target": "Block",
+                "name": "MissSlot",
+                "location": [5.0, 0.0, 0.0],
+                "size": [0.5, 0.5, 0.5],
+                "apply": True,
+                "keep_cutter": False,
+            },
+        ),
+        "slot miss",
+    )
+    warnings = res.get("warnings")
+    if not isinstance(warnings, list) or not warnings:
+        raise AssertionError(f"slot miss warnings missing: {res}")
+    text = " ".join(str(item) for item in warnings).lower()
+    if "cut" not in text and "touch" not in text and "no " not in text:
+        raise AssertionError(f"slot miss warning unclear: {warnings}")
+    if mesh_snapshot(block) != block_before or abs(mesh_volume(block) - volume_before) > 1e-4:
+        raise AssertionError("slot miss changed target geometry")
+    if "MissSlot" in bpy.data.objects or "MissSlot_Material" in bpy.data.materials:
+        raise AssertionError("slot miss left cutter/material")
+    if set(bpy.data.materials.keys()) != materials_before:
+        raise AssertionError(f"slot miss changed materials: {set(bpy.data.materials.keys())}")
+
+    fresh_scene()
+    block = create_primitive_object("Block", "cube", (2.0, 2.0, 2.0))
+    materials_before = set(bpy.data.materials.keys())
+    res = assert_ok(
+        call(
+            "create_slot_cut",
+            {
+                "target": "Block",
+                "name": "HitSlot",
+                "location": [0.0, 0.0, 0.0],
+                "size": [0.5, 0.5, 3.0],
+                "apply": True,
+                "keep_cutter": False,
+            },
+        ),
+        "slot hit",
+    )
+    if "HitSlot" in bpy.data.objects or "HitSlot_Material" in bpy.data.materials:
+        raise AssertionError("slot hit left cutter/material")
+    if set(bpy.data.materials.keys()) != materials_before:
+        raise AssertionError("slot hit changed material datablocks")
+    if res.get("warnings"):
+        raise AssertionError(f"slot hit reported warnings: {res.get('warnings')}")
+
+    fresh_scene()
+    block = create_primitive_object("Block", "cube", (2.0, 2.0, 2.0))
+    res = assert_ok(
+        call(
+            "create_slot_cut",
+            {
+                "target": "Block",
+                "name": "KeepSlot",
+                "location": [0.0, 0.0, 0.0],
+                "size": [0.5, 0.5, 3.0],
+                "apply": True,
+                "keep_cutter": True,
+            },
+        ),
+        "slot keep cutter",
+    )
+    if "KeepSlot" not in bpy.data.objects or "KeepSlot_Material" not in bpy.data.materials:
+        raise AssertionError("slot keep cutter removed cutter/material")
+    if res.get("cutter_removed") is not False:
+        raise AssertionError(f"slot keep response mismatch: {res}")
+
+
+def srgb_component_to_linear(component: float) -> float:
+    """Convert one sRGB channel in 0..1 to linear RGB."""
+    if component <= 0.04045:
+        return component / 12.92
+    return ((component + 0.055) / 1.055) ** 2.4
+
+
+def hex_rgb_linear(value: str) -> tuple[float, float, float]:
+    """Return linear RGB for a #RGB/#RGBA/#RRGGBB/#RRGGBBAA hex color."""
+    text = value.removeprefix("#")
+    if len(text) in {3, 4}:
+        text = "".join(character * 2 for character in text)
+    channels = [int(text[index : index + 2], 16) / 255.0 for index in (0, 2, 4)]
+    return tuple(srgb_component_to_linear(channel) for channel in channels)  # type: ignore[return-value]
+
+
+def raw_material(name: str) -> Any:
+    """Create a node-enabled material directly for isolated tool tests."""
+    material = bpy.data.materials.new(name)
+    material.use_nodes = True
+    return material
+
+
+def principled_node(material: Any) -> Any:
+    """Find a Principled BSDF node by idname, regardless of its name."""
+    if material.node_tree is None:
+        return None
+    return next(
+        (
+            node
+            for node in material.node_tree.nodes
+            if node.bl_idname == "ShaderNodeBsdfPrincipled"
+        ),
+        None,
+    )
+
+
+def link_into(links: Any, source: Any, source_socket: str, target: Any, target_socket: str) -> bool:
+    """Check a directed node link by socket names."""
+    return any(
+        link.from_node == source
+        and link.from_socket.name == source_socket
+        and link.to_node == target
+        and link.to_socket.name == target_socket
+        for link in links
+    )
+
+
+def case_mat_create_material() -> None:
+    """create_material honors use_nodes, color formats, parameters and idempotence."""
+    assert_ok(
+        call(
+            "create_material",
+            {
+                "material_name": "MatA",
+                "base_color": "#f08",
+                "metallic": 0.25,
+                "roughness": 0.4,
+                "specular": 0.7,
+                "alpha": 0.6,
+            },
+        ),
+        "create MatA",
+    )
+    material = bpy.data.materials.get("MatA")
+    bsdf = principled_node(material)
+    if material is None or not material.use_nodes or bsdf is None:
+        raise AssertionError("MatA node material/Principled missing")
+    expected = (1.0, 0.0, srgb_component_to_linear(136.0 / 255.0), 0.6)
+    if not near(material.diffuse_color, expected, 1e-3):
+        raise AssertionError(f"MatA diffuse mismatch: {list(material.diffuse_color)}")
+    if not near(bsdf.inputs["Base Color"].default_value, expected, 1e-3):
+        raise AssertionError("MatA Base Color mismatch")
+    if abs(bsdf.inputs["Metallic"].default_value - 0.25) > 1e-4:
+        raise AssertionError("MatA metallic mismatch")
+    if abs(bsdf.inputs["Roughness"].default_value - 0.4) > 1e-4:
+        raise AssertionError("MatA roughness mismatch")
+    if abs(bsdf.inputs["Specular IOR Level"].default_value - 0.7) > 1e-4:
+        raise AssertionError("MatA specular mismatch")
+    if abs(bsdf.inputs["Alpha"].default_value - 0.6) > 1e-4:
+        raise AssertionError("MatA alpha mismatch")
+    res = assert_ok(
+        call("create_material", {"material_name": "MatRGBA", "base_color": "#0f08"}),
+        "create RGBA hex",
+    )
+    rgba_mat = bpy.data.materials["MatRGBA"]
+    rgba_bsdf = principled_node(rgba_mat)
+    alpha_hex = 136.0 / 255.0
+    if not near(rgba_mat.diffuse_color, (0.0, 1.0, 0.0, alpha_hex), 1e-3):
+        raise AssertionError("short RGBA hex mismatch")
+    if abs(rgba_bsdf.inputs["Alpha"].default_value - alpha_hex) > 1e-3:
+        raise AssertionError("short RGBA hex alpha socket mismatch")
+    if res.get("use_nodes") is not True:
+        raise AssertionError(f"create RGBA response use_nodes: {res}")
+    assert_ok(
+        call(
+            "create_material",
+            {"material_name": "MatTuple", "base_color": [0.2, 0.4, 0.6, 0.5]},
+        ),
+        "create tuple RGBA",
+    )
+    if not near(bpy.data.materials["MatTuple"].diffuse_color, (0.2, 0.4, 0.6, 0.5), 1e-4):
+        raise AssertionError("tuple RGBA mismatch")
+    assert_ok(
+        call(
+            "create_material",
+            {"material_name": "MatTuple3", "base_color": [0.2, 0.4, 0.8]},
+        ),
+        "create tuple RGB",
+    )
+    if not near(bpy.data.materials["MatTuple3"].diffuse_color, (0.2, 0.4, 0.8, 1.0), 1e-4):
+        raise AssertionError("tuple RGB mismatch")
+    assert_ok(
+        call("create_material", {"material_name": "MatGray", "base_color": "#808080"}),
+        "create gray hex",
+    )
+    gray_linear = hex_rgb_linear("#808080")
+    if not near(bpy.data.materials["MatGray"].diffuse_color[:3], gray_linear, 1e-3):
+        raise AssertionError("gray hex conversion mismatch")
+
+    assert_error(
+        call(
+            "create_material",
+            {"material_name": "MatLegacy", "base_color": "#336699", "use_nodes": False},
+        ),
+        "InvalidParams",
+        "legacy use_nodes false",
+    )
+    if "MatLegacy" in bpy.data.materials:
+        raise AssertionError("use_nodes=False created a material")
+
+    material_count = len(bpy.data.materials)
+    node_count = len(material.node_tree.nodes)
+    assert_ok(
+        call(
+            "create_material",
+            {
+                "material_name": "MatA",
+                "base_color": "#00ff00",
+                "metallic": 0.9,
+                "roughness": 0.1,
+            },
+        ),
+        "repeat create MatA",
+    )
+    if len(bpy.data.materials) != material_count:
+        raise AssertionError("repeated create_material duplicated materials")
+    if len(bpy.data.materials["MatA"].node_tree.nodes) != node_count:
+        raise AssertionError("repeated create_material duplicated nodes")
+    metallic_value = bpy.data.materials["MatA"].node_tree.nodes["Principled BSDF"].inputs[
+        "Metallic"
+    ].default_value
+    if abs(metallic_value - 0.9) > 1e-4:
+        raise AssertionError("repeated create_material did not update MatA")
+
+    invalid_cases = (
+        ({"material_name": "BadHex", "base_color": "#12"}, "InvalidColor"),
+        ({"material_name": "BadHex2", "base_color": "whatever"}, "InvalidColor"),
+        ({"material_name": "BadRange", "base_color": [1.2, 0.0, 0.0]}, "InvalidColor"),
+        ({"material_name": "BadLen", "base_color": [0.1, 0.2]}, "InvalidColor"),
+        ({"material_name": "BadMetal", "metallic": 1.5}, "InvalidParams"),
+    )
+    before_names = set(bpy.data.materials.keys())
+    before_mat_a = tuple(bpy.data.materials["MatA"].diffuse_color)
+    for params, expected in invalid_cases:
+        assert_error(call("create_material", params), expected, f"invalid {params}")
+    if set(bpy.data.materials.keys()) != before_names:
+        raise AssertionError("invalid create_material left materials")
+    if tuple(bpy.data.materials["MatA"].diffuse_color) != before_mat_a:
+        raise AssertionError("invalid create_material changed existing material")
+
+
+def case_mat_assign_material() -> None:
+    """assign_material handles slots, face indices, shared mesh and errors."""
+    cube = create_cube("Cube")
+    base = bpy.data.materials.new("BaseMat")
+    bpy.data.materials.new("FaceMat")
+    third = bpy.data.materials.new("ThirdMat")
+    res = assert_ok(
+        call("assign_material", {"object_name": "Cube", "material_name": "BaseMat"}),
+        "assign base",
+    )
+    if [slot.material for slot in cube.material_slots] != [base]:
+        raise AssertionError("base material slot not created")
+    if [poly.material_index for poly in cube.data.polygons] != [0] * 6:
+        raise AssertionError("full assignment did not assign all faces")
+    if res.get("slot_index") != 0 or res.get("shared_mesh") is not False:
+        raise AssertionError(f"assign base response mismatch: {res}")
+    res = assert_ok(
+        call(
+            "assign_material",
+            {"object_name": "Cube", "material_name": "FaceMat", "face_indices": [0, 2, 4]},
+        ),
+        "assign faces",
+    )
+    indices = [poly.material_index for poly in cube.data.polygons]
+    if indices != [1, 0, 1, 0, 1, 0]:
+        raise AssertionError(f"face assignment mismatch: {indices}")
+    if res.get("slot_index") != 1 or res.get("assigned_faces") != [0, 2, 4]:
+        raise AssertionError(f"assign faces response mismatch: {res}")
+    assert_ok(
+        call(
+            "assign_material",
+            {"object_name": "Cube", "material_name": "BaseMat", "face_indices": [0, 2, 4]},
+        ),
+        "assign base faces",
+    )
+    if [poly.material_index for poly in cube.data.polygons] != [0] * 6:
+        raise AssertionError(
+            f"existing slot face assignment failed: "
+            f"{[poly.material_index for poly in cube.data.polygons]}"
+        )
+    assert_ok(
+        call("assign_material", {"object_name": "Cube", "material_name": "ThirdMat"}),
+        "assign third full",
+    )
+    if len(cube.material_slots) != 3 or [p.material_index for p in cube.data.polygons] != [2] * 6:
+        raise AssertionError("full assignment to existing slot failed")
+    assert_ok(
+        call("assign_material", {"object_name": "Cube", "material_name": "ThirdMat"}),
+        "repeat third",
+    )
+    if len(cube.material_slots) != 3:
+        raise AssertionError("repeated assign duplicated slots")
+    if third not in [slot.material for slot in cube.material_slots]:
+        raise AssertionError("third material missing from slots")
+
+    fresh_scene()
+    x = create_cube("X")
+    y = bpy.data.objects.new("Y", x.data)
+    bpy.context.scene.collection.objects.link(y)
+    raw_material("SharedMat")
+    res = assert_ok(
+        call("assign_material", {"object_name": "X", "material_name": "SharedMat"}),
+        "assign shared mesh",
+    )
+    if res.get("shared_mesh") is not True:
+        raise AssertionError(f"shared mesh flag missing: {res}")
+    if sorted(res.get("affected_objects", [])) != ["X", "Y"]:
+        raise AssertionError(f"shared affected objects mismatch: {res}")
+    if "shared" not in str(res.get("warning", "")).lower():
+        raise AssertionError(f"shared mesh warning missing: {res}")
+    if "SharedMat" not in [slot.material.name for slot in y.material_slots if slot.material]:
+        raise AssertionError("shared mesh object did not see material")
+
+    cube = create_cube("ErrCube")
+    assert_ok(call("create_light", {"name": "ErrLamp", "light_type": "POINT"}), "create lamp")
+    before_slots = len(cube.material_slots)
+    before_indices = [p.material_index for p in cube.data.polygons]
+    for params, expected, label in (
+        ({"object_name": "Missing", "material_name": "SharedMat"}, "ObjectNotFound", "missing obj"),
+        ({"object_name": "X", "material_name": "MissingMat"}, "MaterialNotFound", "missing mat"),
+        ({"object_name": "ErrLamp", "material_name": "SharedMat"}, "InvalidObjectType", "lamp"),
+        (
+            {"object_name": "ErrCube", "material_name": "SharedMat", "face_indices": []},
+            "InvalidParams",
+            "empty faces",
+        ),
+        (
+            {"object_name": "ErrCube", "material_name": "SharedMat", "face_indices": [99]},
+            "InvalidParams",
+            "bad face",
+        ),
+        (
+            {"object_name": "ErrCube", "material_name": "SharedMat", "face_indices": [-1]},
+            "InvalidParams",
+            "negative face",
+        ),
+    ):
+        assert_error(call("assign_material", params), expected, label)
+    if len(cube.material_slots) != before_slots:
+        raise AssertionError("invalid assign changed slots")
+    if [p.material_index for p in cube.data.polygons] != before_indices:
+        raise AssertionError("invalid assign changed face indices")
+
+
+def case_mat_list_materials() -> None:
+    """list_materials filters unused and optionally includes node summaries."""
+    used = raw_material("UsedMat")
+    raw_material("UnusedMat")
+    cube = create_cube("Cube")
+    cube.data.materials.append(used)
+    listed = assert_ok(call("list_materials", {}), "list default")
+    names = [item["name"] for item in listed]
+    if "UsedMat" not in names or "UnusedMat" not in names:
+        raise AssertionError(f"list default material names mismatch: {names}")
+    used_entry = next(item for item in listed if item["name"] == "UsedMat")
+    if "nodes" in used_entry or used_entry.get("use_nodes") is not True:
+        raise AssertionError(f"include_nodes default mismatch: {used_entry}")
+    with_nodes = assert_ok(
+        call("list_materials", {"include_nodes": True, "include_unused": False}),
+        "list nodes no unused",
+    )
+    if [item["name"] for item in with_nodes] != ["UsedMat"]:
+        raise AssertionError(f"include_unused=False mismatch: {with_nodes}")
+    node_names = [
+        node.get("name") if isinstance(node, dict) else node
+        for node in with_nodes[0].get("nodes", [])
+    ]
+    if "Principled BSDF" not in node_names:
+        raise AssertionError(f"include_nodes=True missing nodes: {with_nodes[0]}")
+    assert_error(
+        call("list_materials", {"include_nodes": "yes"}),
+        "InvalidParams",
+        "list include_nodes bad type",
+    )
+    assert_error(
+        call("list_materials", {"include_unused": "no"}),
+        "InvalidParams",
+        "list include_unused bad type",
+    )
+    assert_ok(call("enter_edit_mode", {"name": "Cube"}), "enter edit list materials")
+    active_before = bpy.context.view_layer.objects.active.name
+    selected_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    assert_ok(call("list_materials", {}), "list while edit")
+    if (
+        bpy.context.object.mode != "EDIT"
+        or bpy.context.view_layer.objects.active.name != active_before
+    ):
+        raise AssertionError("list_materials changed mode/active object")
+    if sorted(obj.name for obj in bpy.context.selected_objects) != selected_before:
+        raise AssertionError("list_materials changed selection")
+
+
+def case_mat_delete_material() -> None:
+    """delete_material warns about users, removes only the material and keeps objects."""
+    cube = create_cube("Cube")
+    other = create_cube("Other")
+    used = raw_material("MatUsed")
+    raw_material("MatOther")
+    cube.data.materials.append(used)
+    other.data.materials.append(used)
+    objects_before = sorted(bpy.data.objects.keys())
+    meshes_before = sorted(bpy.data.meshes.keys())
+    res = assert_ok(call("delete_material", {"material_name": "MatUsed"}), "delete used")
+    if "MatUsed" in bpy.data.materials:
+        raise AssertionError("used material was not deleted")
+    if sorted(res.get("used_by", [])) != ["Cube", "Other"]:
+        raise AssertionError(f"delete used_by mismatch: {res}")
+    if "cube" not in str(res.get("warning", "")).lower() and "other" not in str(
+        res.get("warning", "")
+    ).lower():
+        raise AssertionError(f"delete warning lacks objects: {res}")
+    if sorted(bpy.data.objects.keys()) != objects_before:
+        raise AssertionError("delete_material deleted objects")
+    if sorted(bpy.data.meshes.keys()) != meshes_before:
+        raise AssertionError("delete_material deleted meshes")
+    if "MatOther" not in bpy.data.materials:
+        raise AssertionError("delete_material deleted unrelated material")
+    unused = assert_ok(call("delete_material", {"material_name": "MatOther"}), "delete unused")
+    if "MatOther" in bpy.data.materials or unused.get("used_by"):
+        raise AssertionError(f"delete unused mismatch: {unused}")
+    assert_error(
+        call("delete_material", {"material_name": "MatOther"}),
+        "MaterialNotFound",
+        "delete missing material",
+    )
+
+
+def case_mat_set_material_color() -> None:
+    """set_material_color handles formats, shared users and duplicate_if_shared."""
+    material = raw_material("SharedColor")
+    cube = create_cube("Cube")
+    other = create_cube("Other")
+    cube.data.materials.append(material)
+    other.data.materials.append(material)
+    bsdf = principled_node(material)
+    res = assert_ok(
+        call(
+            "set_material_color",
+            {"material_name": "SharedColor", "color": "#ff0000"},
+        ),
+        "set red",
+    )
+    if not near(bsdf.inputs["Base Color"].default_value[:3], (1.0, 0.0, 0.0), 1e-4):
+        raise AssertionError("set_material_color did not update Base Color")
+    if not near(material.diffuse_color[:3], (1.0, 0.0, 0.0), 1e-4):
+        raise AssertionError("set_material_color did not update diffuse_color")
+    if sorted(res.get("affected_objects", [])) != ["Cube", "Other"]:
+        raise AssertionError(f"set color affected objects mismatch: {res}")
+    if "shared" not in str(res.get("warning", "")).lower():
+        raise AssertionError(f"set color shared warning missing: {res}")
+    material_count = len(bpy.data.materials)
+    node_count = len(material.node_tree.nodes)
+    assert_ok(
+        call("set_material_color", {"material_name": "SharedColor", "color": "#ff0000"}),
+        "repeat red",
+    )
+    if len(bpy.data.materials) != material_count or len(material.node_tree.nodes) != node_count:
+        raise AssertionError("repeated set_material_color duplicated data")
+    rgba_mat = raw_material("RgbaColor")
+    assert_ok(
+        call("set_material_color", {"material_name": "RgbaColor", "color": "#00ff0080"}),
+        "set RGBA hex",
+    )
+    rgba_bsdf = principled_node(rgba_mat)
+    if not near(rgba_mat.diffuse_color, (0.0, 1.0, 0.0, 128 / 255), 1e-3):
+        raise AssertionError("set RGBA hex diffuse mismatch")
+    if abs(rgba_bsdf.inputs["Alpha"].default_value - 128 / 255) > 1e-3:
+        raise AssertionError("set RGBA hex did not update alpha")
+    tuple_mat = raw_material("TupleColor")
+    assert_ok(
+        call(
+            "set_material_color",
+            {"material_name": "TupleColor", "color": [0.2, 0.4, 0.6]},
+        ),
+        "set RGB tuple",
+    )
+    if not near(tuple_mat.diffuse_color, (0.2, 0.4, 0.6, tuple_mat.diffuse_color[3]), 1e-4):
+        raise AssertionError("set RGB tuple mismatch")
+    if not near(tuple_mat.diffuse_color[:3], (0.2, 0.4, 0.6), 1e-4):
+        raise AssertionError("set RGB tuple channels mismatch")
+
+    dup_res = assert_ok(
+        call(
+            "set_material_color",
+            {
+                "material_name": "SharedColor",
+                "color": "#0000ff",
+                "duplicate_if_shared": True,
+                "object_name": "Other",
+            },
+        ),
+        "duplicate shared color",
+    )
+    unique_mat = other.material_slots[0].material
+    if (
+        unique_mat is None
+        or unique_mat is material
+        or not unique_mat.name.startswith("SharedColor_Unique")
+    ):
+        raise AssertionError(f"duplicate unique material mismatch: {dup_res}")
+    unique_color = principled_node(unique_mat).inputs["Base Color"].default_value[:3]
+    if not near(unique_color, (0.0, 0.0, 1.0), 1e-4):
+        raise AssertionError("unique material color mismatch")
+    original_color = principled_node(material).inputs["Base Color"].default_value[:3]
+    if not near(original_color, (1.0, 0.0, 0.0), 1e-4):
+        raise AssertionError("original shared material changed by duplicate")
+    if cube.material_slots[0].material is not material:
+        raise AssertionError("duplicate_if_shared changed wrong object")
+    dup_count = len(bpy.data.materials)
+    dup_name = unique_mat.name
+    assert_ok(
+        call(
+            "set_material_color",
+            {
+                "material_name": "SharedColor",
+                "color": "#00ff00",
+                "duplicate_if_shared": True,
+                "object_name": "Other",
+            },
+        ),
+        "repeat duplicate shared color",
+    )
+    if len(bpy.data.materials) != dup_count or other.material_slots[0].material.name != dup_name:
+        raise AssertionError("repeated duplicate_if_shared created material")
+    assert_error(
+        call(
+            "set_material_color",
+            {"material_name": "SharedColor", "color": "#ffffff", "duplicate_if_shared": True},
+        ),
+        "InvalidParams",
+        "duplicate without object",
+    )
+    no_prin = raw_material("NoPrinColor")
+    no_prin.node_tree.nodes.clear()
+    assert_ok(
+        call("set_material_color", {"material_name": "NoPrinColor", "color": "#123456"}),
+        "set color no principled",
+    )
+    if not near(no_prin.diffuse_color[:3], hex_rgb_linear("#123456"), 1e-3):
+        raise AssertionError("no-principled diffuse update failed")
+    if no_prin.node_tree.nodes:
+        raise AssertionError("set_material_color added nodes to no-principled material")
+    before = tuple(material.diffuse_color)
+    assert_error(
+        call("set_material_color", {"material_name": "SharedColor", "color": "#12"}),
+        "InvalidColor",
+        "set invalid color",
+    )
+    if tuple(material.diffuse_color) != before:
+        raise AssertionError("invalid color changed material")
+    assert_error(
+        call("set_material_color", {"material_name": "MissingColorMat", "color": "#ffffff"}),
+        "MaterialNotFound",
+        "set missing material",
+    )
+
+
+def case_mat_set_material_property() -> None:
+    """set_material_property validates inputs and reports old/new values."""
+    material = raw_material("PropMat")
+    cube = create_cube("Cube")
+    other = create_cube("Other")
+    cube.data.materials.append(material)
+    other.data.materials.append(material)
+    bsdf = principled_node(material)
+    res = assert_ok(
+        call(
+            "set_material_property",
+            {"material_name": "PropMat", "property_name": "roughness", "value": 0.25},
+        ),
+        "set roughness",
+    )
+    if abs(bsdf.inputs["Roughness"].default_value - 0.25) > 1e-4:
+        raise AssertionError("roughness not applied")
+    if (
+        abs(float(res.get("old_value", -1)) - 0.5) > 1e-4
+        or abs(float(res.get("value", -1)) - 0.25) > 1e-4
+    ):
+        raise AssertionError(f"property old/new mismatch: {res}")
+    if sorted(res.get("affected_objects", [])) != ["Cube", "Other"]:
+        raise AssertionError(f"property affected objects mismatch: {res}")
+    assert_ok(
+        call(
+            "set_material_property",
+            {"material_name": "PropMat", "property_name": "Base Color", "value": "#ff0000"},
+        ),
+        "set base color hex",
+    )
+    if not near(bsdf.inputs["Base Color"].default_value[:3], (1.0, 0.0, 0.0), 1e-4):
+        raise AssertionError("Base Color hex property not applied")
+    assert_ok(
+        call(
+            "set_material_property",
+            {
+                "material_name": "PropMat",
+                "property_name": "Base Color",
+                "value": [0.2, 0.4, 0.6, 0.8],
+            },
+        ),
+        "set base color rgba",
+    )
+    if not near(bsdf.inputs["Base Color"].default_value, (0.2, 0.4, 0.6, 0.8), 1e-4):
+        raise AssertionError("Base Color RGBA property not applied")
+    assert_ok(
+        call(
+            "set_material_property",
+            {"material_name": "PropMat", "property_name": "metallic", "value": 0.6},
+        ),
+        "set metallic",
+    )
+    if abs(bsdf.inputs["Metallic"].default_value - 0.6) > 1e-4:
+        raise AssertionError("metallic not applied")
+    assert_ok(
+        call(
+            "set_material_property",
+            {
+                "material_name": "PropMat",
+                "property_name": "diffuse_color",
+                "value": [0.1, 0.2, 0.3, 1.0],
+            },
+        ),
+        "set material diffuse_color property",
+    )
+    if not near(material.diffuse_color, (0.1, 0.2, 0.3, 1.0), 1e-4):
+        raise AssertionError("material property fallback failed")
+    node_count = len(material.node_tree.nodes)
+    before_rough = bsdf.inputs["Roughness"].default_value
+    for params, expected, label in (
+        ({"property_name": "roughness", "value": 1.5}, "InvalidParams", "roughness range"),
+        ({"property_name": "metallic", "value": -0.2}, "InvalidParams", "metallic range"),
+        (
+            {"property_name": "Base Color", "value": "not-color"},
+            "InvalidColor",
+            "bad color property",
+        ),
+        ({"property_name": "NoSuchInput", "value": 1.0}, "PropertyNotFound", "missing property"),
+        (
+            {"property_name": "roughness", "value": 0.3, "node_name": "MissingNode"},
+            "NodeNotFound",
+            "missing node",
+        ),
+    ):
+        assert_error(
+            call("set_material_property", {"material_name": "PropMat", **params}),
+            expected,
+            label,
+        )
+    if bsdf.inputs["Roughness"].default_value != before_rough:
+        raise AssertionError("invalid property changed roughness")
+    if len(material.node_tree.nodes) != node_count:
+        raise AssertionError("set_material_property added nodes")
+    no_prin = raw_material("NoPrinProp")
+    no_prin.node_tree.nodes.clear()
+    assert_error(
+        call(
+            "set_material_property",
+            {"material_name": "NoPrinProp", "property_name": "roughness", "value": 0.2},
+        ),
+        "NodeNotFound",
+        "set prop no principled",
+    )
+    if no_prin.node_tree.nodes:
+        raise AssertionError("set_material_property created nodes on no-principled material")
+    assert_error(
+        call(
+            "set_material_property",
+            {"material_name": "MissingPropMat", "property_name": "roughness", "value": 0.2},
+        ),
+        "MaterialNotFound",
+        "set prop missing material",
+    )
+
+
+def case_mat_create_emission_material() -> None:
+    """create_emission_material configures Principled 5.3 emission inputs idempotently."""
+    res = assert_ok(
+        call(
+            "create_emission_material",
+            {"material_name": "EmitMat", "color": "#ff8000", "strength": 4.0},
+        ),
+        "create emission",
+    )
+    material = bpy.data.materials.get("EmitMat")
+    bsdf = principled_node(material)
+    emission_node = next(
+        (n for n in material.node_tree.nodes if n.bl_idname == "ShaderNodeEmission"), None
+    )
+    if material is None or not material.use_nodes or bsdf is None:
+        raise AssertionError("emission material/Principled missing")
+    emit_linear = hex_rgb_linear("#ff8000")
+    if not near(bsdf.inputs["Emission Color"].default_value[:3], emit_linear, 1e-2):
+        raise AssertionError("Principled Emission Color mismatch")
+    if abs(bsdf.inputs["Emission Strength"].default_value - 4.0) > 1e-4:
+        raise AssertionError("Principled Emission Strength mismatch")
+    if emission_node is None:
+        raise AssertionError("legacy Emission node missing")
+    if abs(emission_node.inputs["Strength"].default_value - 4.0) > 1e-4:
+        raise AssertionError("legacy Emission Strength mismatch")
+    if not near(emission_node.inputs["Color"].default_value[:3], emit_linear, 1e-2):
+        raise AssertionError("legacy Emission Color mismatch")
+    output = next(
+        (n for n in material.node_tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial"), None
+    )
+    if output is None or not link_into(
+        material.node_tree.links, bsdf, "BSDF", output, "Surface"
+    ):
+        raise AssertionError("Principled BSDF not linked to Output Surface")
+    if res.get("strength") != 4.0:
+        raise AssertionError(f"emission response mismatch: {res}")
+    material_count = len(bpy.data.materials)
+    node_count = len(material.node_tree.nodes)
+    assert_ok(
+        call(
+            "create_emission_material",
+            {"material_name": "EmitMat", "color": "#00ff00", "strength": 2.0},
+        ),
+        "repeat emission",
+    )
+    if len(bpy.data.materials) != material_count or len(material.node_tree.nodes) != node_count:
+        raise AssertionError("repeated emission created material/nodes")
+    if abs(principled_node(material).inputs["Emission Strength"].default_value - 2.0) > 1e-4:
+        raise AssertionError("repeated emission did not update strength")
+    assert_error(
+        call(
+            "create_emission_material",
+            {"material_name": "EmitBad", "color": "#00ff00", "strength": -1.0},
+        ),
+        "InvalidParams",
+        "negative emission strength",
+    )
+    assert_error(
+        call(
+            "create_emission_material",
+            {"material_name": "EmitBad", "color": "#12", "strength": 1.0},
+        ),
+        "InvalidColor",
+        "bad emission color",
+    )
+
+
+def case_mat_create_glass_material() -> None:
+    """create_glass_material applies Principled 5.3 glass inputs idempotently."""
+    res = assert_ok(
+        call(
+            "create_glass_material",
+            {
+                "material_name": "GlassMat",
+                "color": "#88ccffcc",
+                "ior": 1.6,
+                "roughness": 0.1,
+                "transmission": 0.8,
+            },
+        ),
+        "create glass",
+    )
+    material = bpy.data.materials.get("GlassMat")
+    bsdf = principled_node(material)
+    if material is None or not material.use_nodes or bsdf is None:
+        raise AssertionError("glass material/Principled missing")
+    if not near(bsdf.inputs["Base Color"].default_value[:3], hex_rgb_linear("#88ccff"), 1e-3):
+        raise AssertionError("glass Base Color mismatch")
+    if abs(bsdf.inputs["Alpha"].default_value - 0xCC / 255) > 1e-3:
+        raise AssertionError("glass RGBA alpha mismatch")
+    if abs(bsdf.inputs["IOR"].default_value - 1.6) > 1e-4:
+        raise AssertionError("glass IOR mismatch")
+    transmission_socket = bsdf.inputs.get("Transmission Weight") or bsdf.inputs.get("Transmission")
+    if transmission_socket is None or abs(transmission_socket.default_value - 0.8) > 1e-4:
+        raise AssertionError("glass transmission mismatch")
+    if abs(bsdf.inputs["Roughness"].default_value - 0.1) > 1e-4:
+        raise AssertionError("glass roughness mismatch")
+    if hasattr(material, "use_screen_refraction") and not material.use_screen_refraction:
+        raise AssertionError("glass use_screen_refraction not set")
+    if res.get("ior") != 1.6:
+        raise AssertionError(f"glass response mismatch: {res}")
+    material_count = len(bpy.data.materials)
+    node_count = len(material.node_tree.nodes)
+    assert_ok(
+        call(
+            "create_glass_material",
+            {
+                "material_name": "GlassMat",
+                "color": "#ffffff",
+                "ior": 1.3,
+                "roughness": 0.2,
+                "transmission": 0.5,
+            },
+        ),
+        "repeat glass",
+    )
+    if len(bpy.data.materials) != material_count or len(material.node_tree.nodes) != node_count:
+        raise AssertionError("repeated glass created material/nodes")
+    if abs(principled_node(material).inputs["IOR"].default_value - 1.3) > 1e-4:
+        raise AssertionError("repeated glass did not update IOR")
+    for params, expected, label in (
+        ({"ior": 1.0}, "InvalidParams", "glass IOR low"),
+        ({"roughness": 1.5}, "InvalidParams", "glass roughness high"),
+        ({"transmission": -0.1}, "InvalidParams", "glass transmission low"),
+        ({"color": "#12"}, "InvalidColor", "glass bad color"),
+    ):
+        before = tuple(principled_node(material).inputs["Base Color"].default_value)
+        assert_error(
+            call("create_glass_material", {"material_name": "GlassMat", **params}),
+            expected,
+            label,
+        )
+        if tuple(principled_node(material).inputs["Base Color"].default_value) != before:
+            raise AssertionError(f"{label} changed material")
+
+
+def case_mat_add_texture() -> None:
+    """add_texture validates files/options, links Normal Map and is idempotent."""
+    png = write_png("mat_texture_l6.png")
+    material = raw_material("TexMat")
+    bsdf = principled_node(material)
+    res = assert_ok(
+        call(
+            "add_texture",
+            {
+                "material_name": "TexMat",
+                "image_path": png,
+                "socket": "Base Color",
+                "colorspace": "sRGB",
+                "node_name": "AlbedoTex",
+                "uv_map": "UV2",
+            },
+        ),
+        "add base texture",
+    )
+    texture = material.node_tree.nodes.get("AlbedoTex")
+    if texture is None or texture.bl_idname != "ShaderNodeTexImage" or texture.image is None:
+        raise AssertionError(f"add_texture node mismatch: {res}")
+    if texture.image.colorspace_settings.name != "sRGB":
+        raise AssertionError("add_texture sRGB colorspace not applied")
+    if not link_into(material.node_tree.links, texture, "Color", bsdf, "Base Color"):
+        raise AssertionError("add_texture not linked to Base Color")
+    if res.get("colorspace") != "sRGB" or res.get("node_name") != "AlbedoTex":
+        raise AssertionError(f"add_texture response mismatch: {res}")
+    node_count = len(material.node_tree.nodes)
+    image_count = len(bpy.data.images)
+    assert_ok(
+        call(
+            "add_texture",
+            {
+                "material_name": "TexMat",
+                "image_path": png,
+                "socket": "Base Color",
+                "colorspace": "Non-Color",
+                "node_name": "AlbedoTex",
+                "uv_map": "UV2",
+            },
+        ),
+        "repeat texture",
+    )
+    if len(material.node_tree.nodes) != node_count or len(bpy.data.images) != image_count:
+        raise AssertionError("repeated add_texture duplicated nodes/images")
+    if texture.image.colorspace_settings.name != "Non-Color":
+        raise AssertionError("repeat add_texture did not update colorspace")
+
+    normal_mat = raw_material("NormalTexMat")
+    normal_bsdf = principled_node(normal_mat)
+    assert_ok(
+        call(
+            "add_texture",
+            {
+                "material_name": "NormalTexMat",
+                "image_path": png,
+                "socket": "Normal",
+                "colorspace": "Non-Color",
+                "node_name": "NormalTex",
+            },
+        ),
+        "add normal texture",
+    )
+    normal_tex = normal_mat.node_tree.nodes.get("NormalTex")
+    normal_map = next(
+        (n for n in normal_mat.node_tree.nodes if n.bl_idname == "ShaderNodeNormalMap"), None
+    )
+    if (
+        normal_tex is None
+        or normal_map is None
+        or not link_into(normal_mat.node_tree.links, normal_tex, "Color", normal_map, "Color")
+        or not link_into(normal_mat.node_tree.links, normal_map, "Normal", normal_bsdf, "Normal")
+    ):
+        raise AssertionError("normal texture is not routed through Normal Map node")
+
+    node_before = len(material.node_tree.nodes)
+    image_before = len(bpy.data.images)
+    for params, expected, label in (
+        ({"image_path": "/definitely/missing_tex.png"}, "FileNotFound", "missing texture"),
+        (
+            {"image_path": png, "colorspace": "NotAColorspace", "node_name": "BadColor"},
+            "InvalidParams",
+            "bad colorspace",
+        ),
+        (
+            {"image_path": png, "socket": "NotASocket", "node_name": "BadSocket"},
+            "InvalidParams",
+            "bad socket",
+        ),
+    ):
+        error = assert_error(
+            call("add_texture", {"material_name": "TexMat", "socket": "Base Color", **params}),
+            expected,
+            label,
+        )
+        if label == "bad socket" and "base color" not in str(error.get("message", "")).lower():
+            raise AssertionError(f"bad socket error lacks valid inputs: {error}")
+    if len(material.node_tree.nodes) != node_before or len(bpy.data.images) != image_before:
+        raise AssertionError("failed add_texture left nodes/images")
+    no_prin = raw_material("NoPrinTex")
+    no_prin.node_tree.nodes.clear()
+    assert_error(
+        call(
+            "add_texture",
+            {"material_name": "NoPrinTex", "image_path": png, "node_name": "FailTex"},
+        ),
+        "NodeNotFound",
+        "texture no principled",
+    )
+    if no_prin.node_tree.nodes:
+        raise AssertionError("failed add_texture created node on no-principled material")
+    assert_error(
+        call("add_texture", {"material_name": "MissingTexMat", "image_path": png}),
+        "MaterialNotFound",
+        "texture missing material",
+    )
+
+
+def case_mat_setup_pbr_material() -> None:
+    """setup_pbr_material prevalidates maps, builds links and does not duplicate nodes."""
+    paths: dict[str, str] = {}
+    for key in ("diffuse", "normal", "roughness", "metallic", "displacement"):
+        paths[key] = write_png(f"pbr_l6_{key}.png")
+    material = raw_material("PbrMat")
+    user_node = material.node_tree.nodes.new("ShaderNodeValue")
+    user_node.name = "UserNode"
+    res = assert_ok(
+        call(
+            "setup_pbr_material",
+            {
+                "material_name": "PbrMat",
+                "diffuse_map": paths["diffuse"],
+                "normal_map": paths["normal"],
+                "roughness_map": paths["roughness"],
+                "metallic_map": paths["metallic"],
+                "displacement_map": paths["displacement"],
+                "normal_strength": 0.7,
+                "displacement_scale": 0.25,
+            },
+        ),
+        "setup pbr all maps",
+    )
+    bsdf = principled_node(material)
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    if bsdf is None or nodes.get("UserNode") is None:
+        raise AssertionError("setup_pbr_material lost user node or Principled")
+    image_nodes = [n for n in nodes if n.bl_idname == "ShaderNodeTexImage"]
+    by_path = {
+        Path(bpy.path.abspath(node.image.filepath)): node
+        for node in image_nodes
+        if node.image is not None
+    }
+    diffuse = by_path.get(Path(paths["diffuse"]))
+    normal = by_path.get(Path(paths["normal"]))
+    roughness = by_path.get(Path(paths["roughness"]))
+    metallic = by_path.get(Path(paths["metallic"]))
+    displacement = by_path.get(Path(paths["displacement"]))
+    if any(node is None for node in (diffuse, normal, roughness, metallic, displacement)):
+        raise AssertionError("setup_pbr_material missing image nodes")
+    if (
+        diffuse.image.colorspace_settings.name != "sRGB"
+        or not link_into(links, diffuse, "Color", bsdf, "Base Color")
+    ):
+        raise AssertionError("diffuse map sRGB/link mismatch")
+    for node, socket in ((roughness, "Roughness"), (metallic, "Metallic")):
+        if node.image.colorspace_settings.name != "Non-Color" or not link_into(
+            links, node, "Color", bsdf, socket
+        ):
+            raise AssertionError(f"{socket} map colorspace/link mismatch")
+    normal_node = next((n for n in nodes if n.bl_idname == "ShaderNodeNormalMap"), None)
+    if normal_node is None:
+        raise AssertionError("normal map node missing")
+    if normal.image.colorspace_settings.name != "Non-Color":
+        raise AssertionError("normal map not Non-Color")
+    if (
+        abs(normal_node.inputs["Strength"].default_value - 0.7) > 1e-4
+        or not link_into(links, normal, "Color", normal_node, "Color")
+        or not link_into(links, normal_node, "Normal", bsdf, "Normal")
+    ):
+        raise AssertionError("normal map routing/strength mismatch")
+    displacement_node = next((n for n in nodes if n.bl_idname == "ShaderNodeDisplacement"), None)
+    output = next((n for n in nodes if n.bl_idname == "ShaderNodeOutputMaterial"), None)
+    if displacement_node is None or output is None:
+        raise AssertionError("displacement node/output missing")
+    if displacement.image.colorspace_settings.name != "Non-Color":
+        raise AssertionError("displacement map not Non-Color")
+    if (
+        abs(displacement_node.inputs["Scale"].default_value - 0.25) > 1e-4
+        or not link_into(links, displacement, "Color", displacement_node, "Height")
+        or not link_into(links, displacement_node, "Displacement", output, "Displacement")
+    ):
+        raise AssertionError("displacement routing/scale mismatch")
+    if "links" not in res or not res.get("links"):
+        raise AssertionError(f"setup_pbr_material response lacks links: {res}")
+    node_count = len(nodes)
+    material_count = len(bpy.data.materials)
+    image_count = len(bpy.data.images)
+    link_count = len(links)
+    assert_ok(
+        call(
+            "setup_pbr_material",
+            {
+                "material_name": "PbrMat",
+                "diffuse_map": paths["diffuse"],
+                "normal_map": paths["normal"],
+                "roughness_map": paths["roughness"],
+                "metallic_map": paths["metallic"],
+                "displacement_map": paths["displacement"],
+                "normal_strength": 0.7,
+                "displacement_scale": 0.25,
+            },
+        ),
+        "repeat pbr setup",
+    )
+    if (
+        len(material.node_tree.nodes) != node_count
+        or len(material.node_tree.links) != link_count
+        or len(bpy.data.materials) != material_count
+        or len(bpy.data.images) != image_count
+    ):
+        raise AssertionError("repeated setup_pbr_material duplicated data")
+    images_before = len(bpy.data.images)
+    mats_before = len(bpy.data.materials)
+    assert_error(
+        call(
+            "setup_pbr_material",
+            {"material_name": "MissingPbrMat", "diffuse_map": "/definitely/missing_pbr.png"},
+        ),
+        "FileNotFound",
+        "pbr missing map",
+    )
+    if "MissingPbrMat" in bpy.data.materials:
+        raise AssertionError("pbr missing map created material")
+    if len(bpy.data.images) != images_before or len(bpy.data.materials) != mats_before:
+        raise AssertionError("pbr missing map left data")
+    assert_error(
+        call(
+            "setup_pbr_material",
+            {"material_name": "PbrMat", "diffuse_map": paths["diffuse"], "normal_strength": -1.0},
+        ),
+        "InvalidParams",
+        "pbr negative strength",
+    )
+
+
+def case_mat_setup_advanced_pbr_material() -> None:
+    """setup_advanced_pbr_material builds triplanar mapping atomically and idempotently."""
+    paths: dict[str, str] = {}
+    for key in ("diffuse", "normal", "roughness", "metallic"):
+        paths[key] = write_png(f"pbr_adv_l6_{key}.png")
+    res = assert_ok(
+        call(
+            "setup_advanced_pbr_material",
+            {
+                "material_name": "AdvMat",
+                "diffuse_map": paths["diffuse"],
+                "normal_map": paths["normal"],
+                "roughness_map": paths["roughness"],
+                "metallic_map": paths["metallic"],
+                "normal_strength": 1.2,
+                "scale": [2.0, 3.0, 4.0],
+                "rotation": [0.1, 0.2, 0.3],
+                "translation": [1.0, 2.0, 3.0],
+                "blend": 0.35,
+                "color_tint": "#ffcc33",
+                "metallic": 0.5,
+                "roughness": 0.25,
+            },
+        ),
+        "setup advanced pbr",
+    )
+    material = bpy.data.materials.get("AdvMat")
+    bsdf = principled_node(material)
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    if material is None or not material.use_nodes or bsdf is None:
+        raise AssertionError("advanced material/Principled missing")
+    mapping = next((n for n in nodes if n.bl_idname == "ShaderNodeMapping"), None)
+    texcoord = next((n for n in nodes if n.bl_idname == "ShaderNodeTexCoord"), None)
+    if mapping is None or texcoord is None:
+        raise AssertionError("Triplanar mapping/texcoord nodes missing")
+    if not near(mapping.inputs["Scale"].default_value, (2.0, 3.0, 4.0), 1e-4):
+        raise AssertionError("advanced mapping scale mismatch")
+    if not near(mapping.inputs["Rotation"].default_value, (0.1, 0.2, 0.3), 1e-4):
+        raise AssertionError("advanced mapping rotation mismatch")
+    if not near(mapping.inputs["Location"].default_value, (1.0, 2.0, 3.0), 1e-4):
+        raise AssertionError("advanced mapping translation mismatch")
+    if not link_into(links, texcoord, "Object", mapping, "Vector"):
+        raise AssertionError("texcoord Object not linked to mapping Vector")
+    image_nodes = [n for n in nodes if n.bl_idname == "ShaderNodeTexImage"]
+    if len(image_nodes) != 4:
+        raise AssertionError(f"advanced image nodes count: {len(image_nodes)}")
+    by_path = {
+        Path(bpy.path.abspath(node.image.filepath)): node
+        for node in image_nodes
+        if node.image is not None
+    }
+    diffuse = by_path.get(Path(paths["diffuse"]))
+    normal = by_path.get(Path(paths["normal"]))
+    roughness = by_path.get(Path(paths["roughness"]))
+    metallic = by_path.get(Path(paths["metallic"]))
+    if any(node is None for node in (diffuse, normal, roughness, metallic)):
+        raise AssertionError("advanced map image nodes missing")
+    for node in image_nodes:
+        if node.projection != "BOX" or abs(node.projection_blend - 0.35) > 1e-4:
+            raise AssertionError("advanced triplanar BOX/blend mismatch")
+        if not any(
+            link.from_node == mapping
+            and link.to_node == node
+            and link.to_socket == node.inputs["Vector"]
+            for link in links
+        ):
+            raise AssertionError("mapping not linked to image texture Vector")
+    if diffuse.image.colorspace_settings.name != "sRGB":
+        raise AssertionError("advanced diffuse map not sRGB")
+    for node in (normal, roughness, metallic):
+        if node.image.colorspace_settings.name != "Non-Color":
+            raise AssertionError("advanced data map not Non-Color")
+    normal_node = next((n for n in nodes if n.bl_idname == "ShaderNodeNormalMap"), None)
+    if (
+        normal_node is None
+        or abs(normal_node.inputs["Strength"].default_value - 1.2) > 1e-4
+        or not link_into(links, normal, "Color", normal_node, "Color")
+        or not link_into(links, normal_node, "Normal", bsdf, "Normal")
+    ):
+        raise AssertionError("advanced normal map routing mismatch")
+    mix_nodes = [n for n in nodes if n.bl_idname == "ShaderNodeMix"]
+    if not mix_nodes:
+        raise AssertionError("advanced color_tint mix node missing")
+    if not any(
+        link.to_node == bsdf and link.to_socket == bsdf.inputs["Base Color"] for link in links
+    ):
+        raise AssertionError("advanced diffuse/tint not linked to Base Color")
+    if res.get("nodes_created") != len(nodes):
+        raise AssertionError(f"advanced nodes_created mismatch: {res}")
+    node_count = len(nodes)
+    material_count = len(bpy.data.materials)
+    image_count = len(bpy.data.images)
+    assert_ok(
+        call(
+            "setup_advanced_pbr_material",
+            {
+                "material_name": "AdvMat",
+                "diffuse_map": paths["diffuse"],
+                "normal_map": paths["normal"],
+                "roughness_map": paths["roughness"],
+                "metallic_map": paths["metallic"],
+                "normal_strength": 1.2,
+                "scale": [2.0, 3.0, 4.0],
+                "rotation": [0.1, 0.2, 0.3],
+                "translation": [1.0, 2.0, 3.0],
+                "blend": 0.35,
+                "color_tint": "#ffcc33",
+            },
+        ),
+        "repeat advanced pbr",
+    )
+    if (
+        len(material.node_tree.nodes) != node_count
+        or len(bpy.data.materials) != material_count
+        or len(bpy.data.images) != image_count
+    ):
+        raise AssertionError("repeated advanced setup duplicated data")
+    defaults = assert_ok(
+        call(
+            "setup_advanced_pbr_material",
+            {
+                "material_name": "AdvDefaults",
+                "metallic": 0.4,
+                "roughness": 0.3,
+                "color_tint": "#336699",
+            },
+        ),
+        "advanced defaults",
+    )
+    default_mat = bpy.data.materials["AdvDefaults"]
+    default_bsdf = principled_node(default_mat)
+    if default_bsdf is None:
+        raise AssertionError("advanced defaults Principled missing")
+    if abs(default_bsdf.inputs["Metallic"].default_value - 0.4) > 1e-4:
+        raise AssertionError("advanced fallback metallic mismatch")
+    if abs(default_bsdf.inputs["Roughness"].default_value - 0.3) > 1e-4:
+        raise AssertionError("advanced fallback roughness mismatch")
+    if not near(
+        default_bsdf.inputs["Base Color"].default_value[:3],
+        hex_rgb_linear("#336699"),
+        1e-2,
+    ):
+        raise AssertionError("advanced no-map color tint mismatch")
+    if defaults.get("nodes_created", 0) <= 0:
+        raise AssertionError(f"advanced defaults response mismatch: {defaults}")
+
+    atomic_mat = raw_material("AdvAtomic")
+    user_node = atomic_mat.node_tree.nodes.new("ShaderNodeValue")
+    user_node.name = "UserNode"
+    before_nodes = [n.name for n in atomic_mat.node_tree.nodes]
+    images_before = len(bpy.data.images)
+    assert_error(
+        call(
+            "setup_advanced_pbr_material",
+            {"material_name": "AdvAtomic", "diffuse_map": "/definitely/missing_adv.png"},
+        ),
+        "FileNotFound",
+        "advanced missing map",
+    )
+    if [n.name for n in atomic_mat.node_tree.nodes] != before_nodes:
+        raise AssertionError("failed advanced setup cleared/changed user nodes")
+    assert_error(
+        call(
+            "setup_advanced_pbr_material",
+            {"material_name": "AdvMissingNew", "diffuse_map": "/definitely/missing_adv.png"},
+        ),
+        "FileNotFound",
+        "advanced missing new",
+    )
+    if "AdvMissingNew" in bpy.data.materials or len(bpy.data.images) != images_before:
+        raise AssertionError("failed advanced setup left material/image")
+    assert_error(
+        call(
+            "setup_advanced_pbr_material",
+            {"material_name": "AdvDefaults", "diffuse_map": paths["diffuse"], "color_tint": "#12"},
+        ),
+        "InvalidColor",
+        "advanced bad tint",
+    )
+    assert_error(
+        call(
+            "setup_advanced_pbr_material",
+            {"material_name": "AdvDefaults", "diffuse_map": paths["diffuse"], "blend": 1.5},
+        ),
+        "InvalidParams",
+        "advanced bad blend",
+    )
+
+
+def case_mat_enable_nodes() -> None:
+    """enable_nodes honors reset_tree preserving or resetting user nodes."""
+    material = raw_material("EnableMat")
+    user_node = material.node_tree.nodes.new("ShaderNodeValue")
+    user_node.name = "UserNode"
+    nodes_before = len(material.node_tree.nodes)
+    res = assert_ok(
+        call(
+            "enable_nodes",
+            {"material_name": "EnableMat", "enable": True, "reset_tree": False},
+        ),
+        "enable keep tree",
+    )
+    if not material.use_nodes or material.node_tree.nodes.get("UserNode") is None:
+        raise AssertionError("reset_tree=False lost user node")
+    if len(material.node_tree.nodes) != nodes_before or res.get("reset_tree") is not False:
+        raise AssertionError(f"enable keep response mismatch: {res}")
+    res = assert_ok(
+        call(
+            "enable_nodes",
+            {"material_name": "EnableMat", "enable": True, "reset_tree": True},
+        ),
+        "enable reset tree",
+    )
+    node_names = sorted(node.name for node in material.node_tree.nodes)
+    if "UserNode" in node_names or node_names != ["Material Output", "Principled BSDF"]:
+        raise AssertionError(f"reset_tree did not reset nodes: {node_names}")
+    bsdf = principled_node(material)
+    output = material.node_tree.nodes.get("Material Output")
+    if not material.use_nodes or bsdf is None or output is None:
+        raise AssertionError("reset tree missing Principled/Output")
+    if not link_into(material.node_tree.links, bsdf, "BSDF", output, "Surface"):
+        raise AssertionError("reset tree not linked")
+    if res.get("reset_tree") is not True:
+        raise AssertionError(f"enable reset response mismatch: {res}")
+    assert_ok(
+        call(
+            "enable_nodes",
+            {"material_name": "EnableMat", "enable": True, "reset_tree": True},
+        ),
+        "repeat reset tree",
+    )
+    if len(material.node_tree.nodes) != 2:
+        raise AssertionError("repeated reset_tree duplicated nodes")
+    assert_ok(
+        call(
+            "enable_nodes",
+            {"material_name": "EnableMat", "enable": False, "reset_tree": False},
+        ),
+        "disable nodes",
+    )
+    if "Principled BSDF" not in material.node_tree.nodes:
+        raise AssertionError("disable nodes lost node tree")
+    assert_ok(
+        call(
+            "enable_nodes",
+            {"material_name": "EnableMat", "enable": True, "reset_tree": False},
+        ),
+        "re-enable nodes",
+    )
+    if not material.use_nodes or "Principled BSDF" not in material.node_tree.nodes:
+        raise AssertionError("re-enable failed")
+    no_prin = raw_material("EnableNoPrin")
+    no_prin.node_tree.nodes.clear()
+    custom = no_prin.node_tree.nodes.new("ShaderNodeValue")
+    custom.name = "OnlyNode"
+    assert_ok(
+        call(
+            "enable_nodes",
+            {"material_name": "EnableNoPrin", "enable": True, "reset_tree": False},
+        ),
+        "enable preserve no principled",
+    )
+    if no_prin.node_tree.nodes.get("OnlyNode") is None:
+        raise AssertionError("reset_tree=False created/lost nodes on no-principled material")
+    assert_error(
+        call("enable_nodes", {"material_name": "MissingEnable"}),
+        "MaterialNotFound",
+        "enable missing material",
+    )
+    assert_error(
+        call("enable_nodes", {"material_name": "EnableMat", "enable": True, "reset_tree": "yes"}),
+        "InvalidParams",
+        "enable bad reset_tree",
+    )
+
+
+def case_mat_get_material_info() -> None:
+    """get_material_info honors include_node_links/include_users and handles no Principled."""
+    material = raw_material("InfoMat")
+    bsdf = principled_node(material)
+    texture = material.node_tree.nodes.new("ShaderNodeTexImage")
+    texture.name = "InfoTex"
+    texture.image = bpy.data.images.new("InfoImg", 1, 1)
+    material.node_tree.links.new(texture.outputs["Color"], bsdf.inputs["Base Color"])
+    cube = create_cube("Cube")
+    other = create_cube("Other")
+    cube.data.materials.append(material)
+    other.data.materials.append(material)
+    info = assert_ok(
+        call("get_material_info", {"material_name": "InfoMat"}),
+        "get info default",
+    )
+    if info.get("name") != "InfoMat" or info.get("use_nodes") is not True:
+        raise AssertionError(f"material info basic mismatch: {info}")
+    if "Principled BSDF" not in info.get("nodes", []):
+        raise AssertionError(f"material info nodes missing: {info}")
+    links = info.get("links", [])
+    if not any(
+        link.get("from_node") == "InfoTex"
+        and link.get("to_node") == "Principled BSDF"
+        and link.get("to_socket") == "Base Color"
+        for link in links
+    ):
+        raise AssertionError(f"material info links missing: {links}")
+    users = info.get("users", info.get("used_by", []))
+    if sorted(users) != ["Cube", "Other"]:
+        raise AssertionError(f"material info users mismatch: {info}")
+    if not isinstance(info.get("principled"), dict) or "Base Color" not in info["principled"]:
+        raise AssertionError(f"material info principled values missing: {info}")
+    no_links = assert_ok(
+        call(
+            "get_material_info",
+            {"material_name": "InfoMat", "include_node_links": False, "include_users": False},
+        ),
+        "get info no links/users",
+    )
+    if "links" in no_links or "users" in no_links or "user_count" in no_links:
+        raise AssertionError(f"include flags false still returned links/users: {no_links}")
+    if "nodes" not in no_links:
+        raise AssertionError("get info nodes missing when flags false")
+    only_links = assert_ok(
+        call(
+            "get_material_info",
+            {"material_name": "InfoMat", "include_node_links": True, "include_users": False},
+        ),
+        "get info links only",
+    )
+    if "links" not in only_links or "users" in only_links:
+        raise AssertionError("get info links-only flag mismatch")
+    only_users = assert_ok(
+        call(
+            "get_material_info",
+            {"material_name": "InfoMat", "include_node_links": False, "include_users": True},
+        ),
+        "get info users only",
+    )
+    if "links" in only_users or "users" not in only_users:
+        raise AssertionError("get info users-only flag mismatch")
+    no_prin = raw_material("InfoNoPrin")
+    no_prin.node_tree.nodes.clear()
+    only = no_prin.node_tree.nodes.new("ShaderNodeValue")
+    only.name = "OnlyNode"
+    no_prin_info = assert_ok(
+        call("get_material_info", {"material_name": "InfoNoPrin"}),
+        "get info no principled",
+    )
+    if no_prin_info.get("nodes") != ["OnlyNode"]:
+        raise AssertionError(f"no-principled info nodes mismatch: {no_prin_info}")
+    if no_prin_info.get("principled") is not None:
+        raise AssertionError(f"no-principled info should not invent principled: {no_prin_info}")
+    assert_error(
+        call("get_material_info", {"material_name": "MissingInfoMat"}),
+        "MaterialNotFound",
+        "get info missing material",
+    )
+    assert_error(
+        call("get_material_info", {"material_name": "InfoMat", "include_users": "yes"}),
+        "InvalidParams",
+        "get info bad include_users",
+    )
+    assert_ok(call("enter_edit_mode", {"name": "Cube"}), "enter edit info")
+    active_before = bpy.context.view_layer.objects.active.name
+    selected_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    mode_before = bpy.context.object.mode
+    assert_ok(call("get_material_info", {"material_name": "InfoMat"}), "info while edit")
+    if (
+        bpy.context.object.mode != mode_before
+        or bpy.context.view_layer.objects.active.name != active_before
+        or sorted(obj.name for obj in bpy.context.selected_objects) != selected_before
+    ):
+        raise AssertionError("get_material_info changed query context")
+    if set(material.node_tree.nodes.keys()) != {"Principled BSDF", "Material Output", "InfoTex"}:
+        raise AssertionError("get_material_info mutated material nodes")
+
+
+def case_l6_fix_time_limit_slow_start() -> None:
+    """Watchdog must not leak or inject if timeout expires during slow Thread.start."""
+    original_start = threading.Thread.start
+    original_set = handlers._SET_ASYNC_EXC
+    failure = None
+    response = None
+    try:
+        try:
+
+            def slow_start(thread_self: Any, *args: Any, **kwargs: Any) -> None:
+                original_start(thread_self, *args, **kwargs)
+                deadline = time.monotonic() + 0.3
+                while time.monotonic() < deadline:
+                    pass
+
+            threading.Thread.start = slow_start
+            response = call("execute_python", {"code": "1 + 1", "timeout_seconds": 0.1})
+        except handlers._ExecutionTimeout as exc:
+            failure = f"_ExecutionTimeout escaped execute_python: {exc}"
+        finally:
+            threading.Thread.start = original_start
+        alive = [
+            thread
+            for thread in threading.enumerate()
+            if thread.name == "mcp-time-limit" and thread.is_alive()
+        ]
+        if alive:
+            failure = failure or f"watchdog thread still alive: {[t.name for t in alive]}"
+        if response is not None:
+            if response.get("success") is False and response.get("error") != "Timeout":
+                failure = failure or f"slow-start execute_python response mismatch: {response}"
+    except handlers._ExecutionTimeout as exc:
+        failure = failure or f"_ExecutionTimeout injected after execute_python: {exc}"
+    finally:
+        threading.Thread.start = original_start
+        if any(
+            thread.name == "mcp-time-limit" and thread.is_alive()
+            for thread in threading.enumerate()
+        ):
+
+            def killer(*_args: Any, **_kwargs: Any) -> Any:
+                raise SystemExit(0)
+
+            handlers._SET_ASYNC_EXC = killer
+            try:
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline and any(
+                    thread.name == "mcp-time-limit" and thread.is_alive()
+                    for thread in threading.enumerate()
+                ):
+                    time.sleep(0.02)
+            finally:
+                handlers._SET_ASYNC_EXC = original_set
+    if failure is None:
+        try:
+            finish = time.monotonic() + 1.0
+            while time.monotonic() < finish:
+                sum(range(1000))
+                time.sleep(0.005)
+        except handlers._ExecutionTimeout as exc:
+            failure = f"_ExecutionTimeout injected into foreign code: {exc}"
+    if failure is not None:
+        raise AssertionError(failure)
+
+
+def case_l6_fix_hex_srgb_linear() -> None:
+    """Hex colors convert sRGB->linear for materials, lights/world; tuples stay linear."""
+    fresh_scene()
+    gray = hex_rgb_linear("#808080")
+    hex_cases = (
+        ("#000000", (0.0, 0.0, 0.0)),
+        ("#808080", gray),
+        ("#ffffff", (1.0, 1.0, 1.0)),
+    )
+    for index, (hex_value, expected) in enumerate(hex_cases):
+        name = f"HexMat{index}"
+        assert_ok(
+            call("create_material", {"material_name": name, "base_color": hex_value}),
+            f"create {hex_value}",
+        )
+        material = bpy.data.materials[name]
+        bsdf = principled_node(material)
+        if not near(material.diffuse_color[:3], expected, 1e-4):
+            raise AssertionError(f"{hex_value} diffuse mismatch: {list(material.diffuse_color)}")
+        if not near(bsdf.inputs["Base Color"].default_value[:3], expected, 1e-4):
+            raise AssertionError(f"{hex_value} Base Color mismatch")
+    assert_ok(
+        call("create_material", {"material_name": "HexAlpha", "base_color": "#80808080"}),
+        "create hex alpha",
+    )
+    alpha_mat = bpy.data.materials["HexAlpha"]
+    if not near(alpha_mat.diffuse_color[:3], gray, 1e-4):
+        raise AssertionError("hex alpha RGB mismatch")
+    if abs(alpha_mat.diffuse_color[3] - 128 / 255) > 1e-4:
+        raise AssertionError("hex alpha should not be gamma-converted")
+    assert_ok(
+        call(
+            "create_material",
+            {"material_name": "NumericLinear", "base_color": [0.216, 0.216, 0.216]},
+        ),
+        "create numeric linear",
+    )
+    numeric_mat = bpy.data.materials["NumericLinear"]
+    if not near(numeric_mat.diffuse_color[:3], (0.216, 0.216, 0.216), 1e-4):
+        raise AssertionError("numeric RGB tuples must stay linear without conversion")
+    res = assert_ok(
+        call("create_material", {"material_name": "HexNoDouble", "base_color": "#808080"}),
+        "create no double",
+    )
+    linear = tuple(res["base_color"][:3])
+    assert_ok(
+        call(
+            "set_material_color",
+            {"material_name": "HexNoDouble", "color": list(linear)},
+        ),
+        "set linear tuple from response",
+    )
+    if not near(bpy.data.materials["HexNoDouble"].diffuse_color[:3], linear, 1e-4):
+        raise AssertionError("linear tuple was converted twice")
+    raw = raw_material("HexSetColor")
+    assert_ok(
+        call("set_material_color", {"material_name": "HexSetColor", "color": "#808080"}),
+        "set gray hex",
+    )
+    if not near(raw.diffuse_color[:3], gray, 1e-4):
+        raise AssertionError("set_material_color hex mismatch")
+    if not near(principled_node(raw).inputs["Base Color"].default_value[:3], gray, 1e-4):
+        raise AssertionError("set_material_color Base Color hex mismatch")
+    for index, (hex_value, expected) in enumerate(hex_cases):
+        name = f"HexLight{index}"
+        assert_ok(
+            call(
+                "create_light",
+                {"name": name, "light_type": "POINT", "color": hex_value},
+            ),
+            f"create light {hex_value}",
+        )
+        if not near(bpy.data.objects[name].data.color, expected, 1e-4):
+            raise AssertionError(f"light {hex_value} color mismatch")
+    assert_ok(
+        call(
+            "create_light",
+            {"name": "HexLightNumeric", "light_type": "POINT", "color": [0.5, 0.25, 0.1]},
+        ),
+        "create numeric light",
+    )
+    if not near(bpy.data.objects["HexLightNumeric"].data.color, (0.5, 0.25, 0.1), 1e-4):
+        raise AssertionError("numeric light color was converted")
+    for hex_value, expected in hex_cases:
+        assert_ok(
+            call("set_world_color", {"color": hex_value, "strength": 1.0}),
+            f"set world {hex_value}",
+        )
+        background = next(
+            node
+            for node in bpy.context.scene.world.node_tree.nodes
+            if node.bl_idname == "ShaderNodeBackground"
+        )
+        if not near(background.inputs["Color"].default_value[:3], expected, 1e-4):
+            raise AssertionError(f"world {hex_value} color mismatch")
+    assert_ok(
+        call("set_world_color", {"color": [0.5, 0.25, 0.1], "strength": 1.0}),
+        "set numeric world",
+    )
+    background = next(
+        node
+        for node in bpy.context.scene.world.node_tree.nodes
+        if node.bl_idname == "ShaderNodeBackground"
+    )
+    if not near(background.inputs["Color"].default_value[:3], (0.5, 0.25, 0.1), 1e-4):
+        raise AssertionError("numeric world color was converted")
+
+
+def case_l6_fix_user_node_warnings() -> None:
+    """Rebuilds warn about user nodes in glass/emission/advanced and not on new/repeat."""
+    fresh_scene()
+    glass = assert_ok(
+        call("create_glass_material", {"material_name": "FixGlass", "color": "#ffffff"}),
+        "glass new",
+    )
+    if glass.get("warnings"):
+        raise AssertionError(f"new glass should not warn: {glass}")
+    glass_mat = bpy.data.materials["FixGlass"]
+    glass_mat.node_tree.nodes.new("ShaderNodeValue").name = "GlassUser"
+    glass = assert_ok(
+        call("create_glass_material", {"material_name": "FixGlass", "color": "#ffffff"}),
+        "glass user",
+    )
+    if "GlassUser" not in glass.get("warnings", []):
+        raise AssertionError(f"glass user node warning missing: {glass}")
+    if glass_mat.node_tree.nodes.get("GlassUser") is not None:
+        raise AssertionError("glass rebuild kept user node")
+    glass = assert_ok(
+        call("create_glass_material", {"material_name": "FixGlass", "color": "#ffffff"}),
+        "glass repeat",
+    )
+    if glass.get("warnings"):
+        raise AssertionError(f"repeated glass should not warn: {glass}")
+    emission = assert_ok(
+        call(
+            "create_emission_material",
+            {"material_name": "FixEmit", "color": "#ffffff", "strength": 1.0},
+        ),
+        "emission new",
+    )
+    if emission.get("warnings"):
+        raise AssertionError(f"new emission should not warn: {emission}")
+    emit_mat = bpy.data.materials["FixEmit"]
+    emit_mat.node_tree.nodes.new("ShaderNodeValue").name = "EmitUser"
+    emission = assert_ok(
+        call(
+            "create_emission_material",
+            {"material_name": "FixEmit", "color": "#ffffff", "strength": 1.0},
+        ),
+        "emission user",
+    )
+    if "EmitUser" not in emission.get("warnings", []):
+        raise AssertionError(f"emission user node warning missing: {emission}")
+    if emit_mat.node_tree.nodes.get("EmitUser") is not None:
+        raise AssertionError("emission rebuild kept user node")
+    emission = assert_ok(
+        call(
+            "create_emission_material",
+            {"material_name": "FixEmit", "color": "#ffffff", "strength": 1.0},
+        ),
+        "emission repeat",
+    )
+    if emission.get("warnings"):
+        raise AssertionError(f"repeated emission should not warn: {emission}")
+    advanced = assert_ok(
+        call(
+            "setup_advanced_pbr_material",
+            {"material_name": "FixAdv", "metallic": 0.2, "roughness": 0.3},
+        ),
+        "advanced new",
+    )
+    if advanced.get("warnings"):
+        raise AssertionError(f"new advanced should not warn: {advanced}")
+    adv_mat = bpy.data.materials["FixAdv"]
+    adv_mat.node_tree.nodes.new("ShaderNodeValue").name = "AdvUser"
+    advanced = assert_ok(
+        call(
+            "setup_advanced_pbr_material",
+            {"material_name": "FixAdv", "metallic": 0.2, "roughness": 0.3},
+        ),
+        "advanced user",
+    )
+    if "AdvUser" not in advanced.get("warnings", []):
+        raise AssertionError(f"advanced user node warning missing: {advanced}")
+    if adv_mat.node_tree.nodes.get("AdvUser") is not None:
+        raise AssertionError("advanced rebuild kept user node")
+    advanced = assert_ok(
+        call(
+            "setup_advanced_pbr_material",
+            {"material_name": "FixAdv", "metallic": 0.2, "roughness": 0.3},
+        ),
+        "advanced repeat",
+    )
+    if advanced.get("warnings"):
+        raise AssertionError(f"repeated advanced should not warn: {advanced}")
+    raw = raw_material("FixGlassRaw")
+    raw.node_tree.nodes.new("ShaderNodeValue").name = "RawUser"
+    glass = assert_ok(
+        call("create_glass_material", {"material_name": "FixGlassRaw", "color": "#ffffff"}),
+        "glass existing raw",
+    )
+    if "RawUser" not in glass.get("warnings", []):
+        raise AssertionError(f"existing raw material user warning missing: {glass}")
+
+
+def case_l6_fix_slot_material_slots() -> None:
+    """create_slot_cut preserves exact target material slots with 0/2 mats hit or miss."""
+    for material_count, material_names in ((0, []), (2, ["SlotMatA", "SlotMatB"])):
+        for label, location, touching in (
+            ("hit", [0.0, 0.0, 0.0], True),
+            ("miss", [10.0, 0.0, 0.0], False),
+        ):
+            fresh_scene()
+            target_name = f"SlotCube{material_count}{label}"
+            target = create_primitive_object(target_name, "cube", (2.0, 2.0, 2.0))
+            target.data.materials.clear()
+            for mat_name in material_names:
+                target.data.materials.append(bpy.data.materials.new(mat_name))
+            if material_count == 2:
+                for index, polygon in enumerate(target.data.polygons):
+                    polygon.material_index = index % 2
+            before_slots = [
+                (mat.name if mat else None, mat.as_pointer() if mat else 0)
+                for mat in target.data.materials
+            ]
+            materials_before = set(bpy.data.materials.keys())
+            cutter_name = f"SlotCutter{material_count}{label}"
+            result = assert_ok(
+                call(
+                    "create_slot_cut",
+                    {
+                        "target": target_name,
+                        "name": cutter_name,
+                        "location": location,
+                        "size": [0.5, 0.5, 3.0],
+                        "apply": True,
+                        "keep_cutter": False,
+                    },
+                ),
+                f"slot materials {material_count} {label}",
+            )
+            after_slots = [
+                (mat.name if mat else None, mat.as_pointer() if mat else 0)
+                for mat in target.data.materials
+            ]
+            if after_slots != before_slots or len(target.material_slots) != len(before_slots):
+                raise AssertionError(
+                    f"slot layout changed for {material_count} mats {label}: "
+                    f"{before_slots} -> {after_slots}"
+                )
+            if material_count == 0:
+                if any(poly.material_index != 0 for poly in target.data.polygons):
+                    raise AssertionError("zero-material target gained face material indices")
+            elif any(poly.material_index >= len(before_slots) for poly in target.data.polygons):
+                raise AssertionError("face material index outside restored slots")
+            if cutter_name in bpy.data.objects:
+                raise AssertionError("slot cutter was not removed")
+            if set(bpy.data.materials.keys()) != materials_before:
+                raise AssertionError("slot cut left/removed unrelated materials")
+            warnings = result.get("warnings", [])
+            if touching and warnings:
+                raise AssertionError(f"touching slot unexpectedly warned: {warnings}")
+            if not touching and not warnings:
+                raise AssertionError("miss slot did not warn")
+
+
 CASES: list[tuple[str, Callable[[], None]]] = [
     ("A_mode_restore_and_keep_edit", case_mode_restore_and_keep_edit),
     ("A_mode_other_object_editing", case_mode_other_object_editing),
@@ -9066,6 +11126,25 @@ CASES: list[tuple[str, Callable[[], None]]] = [
     ("MD_list_modifiers", case_md_list_modifiers),
     ("MD_reorder_modifier", case_md_reorder_modifier),
     ("MD_apply_displacement_map", case_md_apply_displacement_map),
+    ("L6_A1_modifier_pointers", case_l6_a1_modifier_pointers),
+    ("L6_A2_slot_cut_miss", case_l6_a2_slot_cut_warning_and_material),
+    ("L6_create_material", case_mat_create_material),
+    ("L6_assign_material", case_mat_assign_material),
+    ("L6_list_materials", case_mat_list_materials),
+    ("L6_delete_material", case_mat_delete_material),
+    ("L6_set_material_color", case_mat_set_material_color),
+    ("L6_set_material_property", case_mat_set_material_property),
+    ("L6_create_emission_material", case_mat_create_emission_material),
+    ("L6_create_glass_material", case_mat_create_glass_material),
+    ("L6_add_texture", case_mat_add_texture),
+    ("L6_setup_pbr_material", case_mat_setup_pbr_material),
+    ("L6_setup_advanced_pbr_material", case_mat_setup_advanced_pbr_material),
+    ("L6_enable_nodes", case_mat_enable_nodes),
+    ("L6_get_material_info", case_mat_get_material_info),
+    ("L6_fix_time_limit_slow_start", case_l6_fix_time_limit_slow_start),
+    ("L6_fix_hex_srgb_linear", case_l6_fix_hex_srgb_linear),
+    ("L6_fix_user_node_warnings", case_l6_fix_user_node_warnings),
+    ("L6_fix_slot_material_slots", case_l6_fix_slot_material_slots),
 ]
 
 

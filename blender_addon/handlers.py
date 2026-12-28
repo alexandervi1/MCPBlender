@@ -12,10 +12,10 @@ import io
 import json
 import math
 import os
+import sys
 import threading
-import time
 import traceback
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import Any
 
 import bpy
@@ -67,44 +67,67 @@ _SET_ASYNC_EXC.argtypes = [ctypes.c_ulong, ctypes.py_object]
 _SET_ASYNC_EXC.restype = ctypes.c_int
 
 
-@contextlib.contextmanager
-def _time_limit(timeout_seconds: float, label: str) -> Iterator[None]:
-    """Stop Python execution with a watchdog thread and async exception."""
-    deadline = time.monotonic() + timeout_seconds
+_SCRIPT_FILENAMES = frozenset({"<mcp_execute_python>", "<mcp_evaluate_expression>"})
+
+
+def _frame_runs_script(frame: Any) -> bool:
+    """Return true if a Python frame stack belongs to execute_python/evaluate_expression."""
+    while frame is not None:
+        if frame.f_code.co_filename in _SCRIPT_FILENAMES:
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _run_with_time_limit(
+    function: Callable[[], Any], timeout_seconds: float, label: str
+) -> Any:
+    """Run function with a watchdog thread and async exception only in script frames."""
     thread_id = int(threading.get_ident())
-    state_lock = threading.Lock()
+    lock = threading.Lock()
     stop_event = threading.Event()
     finished = False
 
     def watchdog() -> None:
-        nonlocal finished
-        remaining = deadline - time.monotonic()
-        if remaining > 0 and stop_event.wait(remaining):
+        if stop_event.wait(timeout_seconds):
             return
         while not stop_event.is_set():
-            with state_lock:
+            with lock:
                 if finished:
                     return
-                _SET_ASYNC_EXC(thread_id, _ExecutionTimeout)
+                if _frame_runs_script(sys._current_frames().get(thread_id)):
+                    _SET_ASYNC_EXC(thread_id, _ExecutionTimeout)
             stop_event.wait(0.05)
 
     worker = threading.Thread(target=watchdog, name="mcp-time-limit", daemon=True)
-    worker.start()
-    try:
-        yield
-    finally:
-        while True:
-            try:
-                with state_lock:
-                    finished = True
-                    result = _SET_ASYNC_EXC(thread_id, ctypes.py_object())
-                    if result > 1:
-                        _SET_ASYNC_EXC(thread_id, ctypes.py_object())
-                    stop_event.set()
-                break
-            except _ExecutionTimeout:
-                continue
-        worker.join()
+    started = False
+    timed_out = False
+    result = None
+    error = None
+    while True:
+        try:
+            if not started:
+                started = True
+                worker.start()
+                try:
+                    result = function()
+                except _ExecutionTimeout:
+                    timed_out = True
+                except BaseException as exc:
+                    error = exc
+            with lock:
+                finished = True
+                _SET_ASYNC_EXC(thread_id, ctypes.py_object())
+            break
+        except _ExecutionTimeout:
+            timed_out = True
+    stop_event.set()
+    worker.join()
+    if error is not None:
+        raise error
+    if timed_out:
+        raise _ExecutionTimeout(f"{label} exceeded {timeout_seconds:.3g} seconds")
+    return result
 
 
 def _allowed_script_imports(value: Any) -> list[str]:
@@ -292,18 +315,63 @@ def _vec(value: Any, default: tuple[float, float, float]) -> tuple[float, float,
     return tuple(float(item) for item in value[:3])
 
 
-def _color(value: Any) -> tuple[float, float, float, float]:
+def _srgb_to_linear(channel: float) -> float:
+    """Convert one sRGB channel in 0..1 to linear RGB."""
+    if channel <= 0.04045:
+        return channel / 12.92
+    return ((channel + 0.055) / 1.055) ** 2.4
+
+
+def _parse_color(value: Any) -> tuple[tuple[float, float, float, float], bool]:
+    """Parse hex (sRGB->linear RGB) or linear RGB/RGBA tuples; alpha is never converted."""
     if isinstance(value, str):
-        hex_value = value.removeprefix("#")
-        if len(hex_value) not in {6, 8}:
-            raise CommandError("InvalidColor", "Use #RRGGBB or #RRGGBBAA.", 400)
-        channels = [int(hex_value[index : index + 2], 16) / 255 for index in range(0, len(hex_value), 2)]
+        text = value.strip()
+        hex_value = text[1:] if text.startswith("#") else text
+        if len(hex_value) not in {3, 4, 6, 8}:
+            raise CommandError(
+                "InvalidColor",
+                "Use #RGB, #RGBA, #RRGGBB, #RRGGBBAA or RGB/RGBA tuples in 0..1.",
+                400,
+            )
+        try:
+            if len(hex_value) in {3, 4}:
+                hex_value = "".join(char * 2 for char in hex_value)
+            raw_channels = [
+                int(hex_value[index : index + 2], 16) / 255.0
+                for index in range(0, len(hex_value), 2)
+            ]
+            channels = [_srgb_to_linear(channel) for channel in raw_channels[:3]]
+            if len(raw_channels) == 4:
+                channels.append(raw_channels[3])
+        except ValueError as exc:
+            raise CommandError("InvalidColor", f"Invalid hex color {value!r}.", 400) from exc
+        has_alpha = len(channels) == 4
         if len(channels) == 3:
             channels.append(1.0)
-        return tuple(channels)  # type: ignore[return-value]
-    if len(value) == 3:
-        return float(value[0]), float(value[1]), float(value[2]), 1.0
-    return tuple(float(item) for item in value[:4])  # type: ignore[return-value]
+        return (channels[0], channels[1], channels[2], channels[3]), has_alpha
+    if not isinstance(value, list | tuple) or len(value) not in {3, 4}:
+        raise CommandError(
+            "InvalidColor",
+            "Colors must be hex strings or RGB/RGBA tuples with 3 or 4 values in 0..1.",
+            400,
+        )
+    channels = []
+    for component in value:
+        if isinstance(component, bool) or not isinstance(component, int | float):
+            raise CommandError("InvalidColor", "Color components must be numbers in 0..1.", 400)
+        number = float(component)
+        if not math.isfinite(number) or number < 0.0 or number > 1.0:
+            raise CommandError("InvalidColor", "Color components must be finite and in 0..1.", 400)
+        channels.append(number)
+    has_alpha = len(channels) == 4
+    if len(channels) == 3:
+        channels.append(1.0)
+    return (channels[0], channels[1], channels[2], channels[3]), has_alpha
+
+
+def _color(value: Any) -> tuple[float, float, float, float]:
+    """Return an RGBA tuple validated from hex/tuple color input."""
+    return _parse_color(value)[0]
 
 
 def _is_close(v1: Any, v2: Any, tol: float = 0.001) -> bool:
@@ -1927,345 +1995,1134 @@ def _mesh_op(name: str, params: dict[str, Any]) -> dict[str, Any]:
     return result_payload
 
 
-def create_material(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a Principled BSDF material."""
-    name = params.get("material_name") or params.get("name")
-    if not name:
-        raise CommandError("InvalidParameters", "Material name is required.")
-    material = bpy.data.materials.new(name)
+def _principled_node(material: Any) -> Any:
+    """Find the Principled BSDF node by idname, independent of node name."""
+    if not getattr(material, "use_nodes", False) or material.node_tree is None:
+        return None
+    return next(
+        (
+            node
+            for node in material.node_tree.nodes
+            if node.bl_idname == "ShaderNodeBsdfPrincipled"
+        ),
+        None,
+    )
+
+
+def _ensure_principled(material: Any) -> Any:
+    """Enable nodes and return a Principled BSDF linked to Output when practical."""
     material.use_nodes = True
-    base_color = _color(params.get("base_color") or params.get("color") or "#ffffff")
-    alpha = float(params.get("alpha", 1.0))
-    material.diffuse_color = (base_color[0], base_color[1], base_color[2], alpha)
-    bsdf = material.node_tree.nodes.get("Principled BSDF")
-    if bsdf:
-        for socket, value in {
-            "Base Color": material.diffuse_color,
-            "Metallic": params.get("metallic", 0.0),
-            "Roughness": params.get("roughness", 0.5),
-            "Alpha": alpha,
-            "Specular IOR Level": params.get("specular", 0.5),
-            "Specular": params.get("specular", 0.5),
-        }.items():
-            if socket in bsdf.inputs:
-                bsdf.inputs[socket].default_value = value
-    return {"name": material.name, "base_color": list(material.diffuse_color)}
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    bsdf = _principled_node(material)
+    if bsdf is None:
+        bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+        bsdf.name = "Principled BSDF"
+    output = next(
+        (node for node in nodes if node.bl_idname == "ShaderNodeOutputMaterial"),
+        None,
+    )
+    if output is None:
+        output = nodes.new("ShaderNodeOutputMaterial")
+        output.name = "Material Output"
+    if not any(
+        link.from_node == bsdf
+        and link.from_socket.name == "BSDF"
+        and link.to_node == output
+        and link.to_socket.name == "Surface"
+        for link in links
+    ):
+        links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    return bsdf
+
+
+def _tool_node_names(material: Any, key: str) -> set[str]:
+    """Read node names previously generated by a material tool."""
+    raw = material.get(key, "") if material is not None else ""
+    if not isinstance(raw, str) or not raw:
+        return set()
+    try:
+        values = json.loads(raw)
+    except Exception:
+        return set()
+    if not isinstance(values, list):
+        return set()
+    return {str(item) for item in values}
+
+
+def _material_user_nodes(material: Any, key: str) -> list[str]:
+    """Return existing node names not created by this tool (baseline defaults excluded)."""
+    if material is None or material.node_tree is None:
+        return []
+    stored = _tool_node_names(material, key)
+    baseline = {"Principled BSDF", "Material Output"}
+    return [
+        node.name
+        for node in material.node_tree.nodes
+        if node.name not in stored and node.name not in baseline
+    ]
+
+
+def _store_tool_nodes(material: Any, key: str) -> None:
+    """Persist the deterministic node names created by a material tool."""
+    names = (
+        [node.name for node in material.node_tree.nodes]
+        if material is not None and material.use_nodes and material.node_tree is not None
+        else []
+    )
+    if material is not None:
+        material[key] = json.dumps(names)
+
+
+def _material_usage(material: Any) -> list[str]:
+    """Return sorted object names whose material slots reference material."""
+    return sorted(
+        {
+            obj.name
+            for obj in bpy.data.objects
+            if any(slot.material == material for slot in obj.material_slots)
+        }
+    )
+
+
+def _material_usage_fields(material: Any) -> dict[str, Any]:
+    """Build affected_objects/warning fields for a material response."""
+    used_by = _material_usage(material)
+    result: dict[str, Any] = {"affected_objects": used_by}
+    if len(used_by) > 1 or material.users > 1:
+        joined = ", ".join(used_by) if used_by else "multiple data users"
+        result["warning"] = (
+            f"Material '{material.name}' is shared by "
+            f"{max(len(used_by), material.users)} users ({joined}); "
+            "this change affects all of them."
+        )
+    return result
+
+
+_COLORSPACE_VALID: set[str] | None = None
+
+
+def _valid_colorspaces() -> set[str]:
+    """Return valid color-management colorspace names for images."""
+    global _COLORSPACE_VALID
+    if _COLORSPACE_VALID is None:
+        temp = bpy.data.images.new("__mcp_colorspace_probe__", 1, 1)
+        try:
+            prop = temp.colorspace_settings.bl_rna.properties["name"]
+            _COLORSPACE_VALID = {item.name for item in prop.enum_items}
+        finally:
+            current = bpy.data.images.get(temp.name)
+            if current is not None:
+                bpy.data.images.remove(current)
+    return _COLORSPACE_VALID or set()
+
+
+def _resolve_colorspace(requested: str) -> str:
+    """Validate a colorspace name, mapping Linear/Raw aliases when needed."""
+    valid = _valid_colorspaces()
+    if requested in valid:
+        return requested
+    if requested == "Linear":
+        candidates = sorted(
+            name for name in valid if name.startswith("Linear ") and "709" in name
+        )
+        if candidates:
+            return candidates[0]
+        if "Linear" in valid:
+            return "Linear"
+    if requested == "Raw" and "Non-Color" in valid:
+        return "Non-Color"
+    raise CommandError(
+        "InvalidParams",
+        f"Unsupported colorspace '{requested}'; use sRGB, Non-Color, Linear, Raw or a "
+        f"Blender colorspace from {sorted(valid)[:12]}.",
+        400,
+    )
+
+
+def _require_existing_file(path: Any, label: str) -> str:
+    """Validate that an image/file path exists and return its absolute path."""
+    if not isinstance(path, str) or not path.strip():
+        raise CommandError("InvalidParams", f"{label} must be a non-empty file path.", 400)
+    absolute = bpy.path.abspath(path)
+    if not os.path.isfile(absolute):
+        raise CommandError("FileNotFound", f"{label} file '{path}' does not exist.", 404)
+    return absolute
+
+
+def _load_image_checked(path: Any, label: str) -> Any:
+    """Load or reuse an image, with structured errors for missing/invalid files."""
+    absolute = _require_existing_file(path, label)
+    try:
+        return bpy.data.images.load(absolute, check_existing=True)
+    except Exception as exc:
+        raise CommandError("InvalidImage", f"Could not load {label} '{path}': {exc}", 400) from exc
+
+
+def _link_replace(links: Any, from_socket: Any, to_socket: Any) -> None:
+    """Replace all incoming links on to_socket with from_socket."""
+    for link in list(links):
+        if link.to_socket == to_socket:
+            links.remove(link)
+    links.new(from_socket, to_socket)
+
+
+def _validate_socket_value(socket: Any, value: Any) -> Any:
+    """Validate/convert a value for a Principled/node input socket."""
+    socket_type = getattr(socket, "type", "")
+    socket_name = socket.name
+    lowered = socket_name.lower()
+    if socket_type == "RGBA":
+        return _color(value)
+    if socket_type == "VECTOR":
+        if not isinstance(value, list | tuple):
+            raise CommandError(
+                "InvalidParams",
+                f"Socket '{socket_name}' expects a list of {len(socket.default_value)} numbers.",
+                400,
+            )
+        if len(value) != len(socket.default_value):
+            raise CommandError(
+                "InvalidParams",
+                f"Socket '{socket_name}' expects {len(socket.default_value)} numbers; "
+                f"got {len(value)}.",
+                400,
+            )
+        numbers = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, int | float):
+                raise CommandError(
+                    "InvalidParams", f"Socket '{socket_name}' expects numbers.", 400
+                )
+            number = float(item)
+            if not math.isfinite(number):
+                raise CommandError(
+                    "InvalidParams", f"Socket '{socket_name}' must be finite.", 400
+                )
+            numbers.append(number)
+        return tuple(numbers)
+    if socket_type == "VALUE":
+        normalized = {
+            "metallic",
+            "roughness",
+            "alpha",
+            "specular ior level",
+            "specular",
+            "transmission weight",
+            "transmission",
+            "coat weight",
+            "sheen weight",
+            "subsurface weight",
+            "subsurface scale",
+            "specular tint",
+        }
+        if lowered in normalized:
+            return _require_number(value, socket_name, minimum=0.0, maximum=1.0)
+        if lowered == "emission strength":
+            return _require_number(value, socket_name, minimum=0.0)
+        if lowered == "ior":
+            return _require_number(value, socket_name, minimum=0.001)
+        return _require_number(value, socket_name)
+    if socket_type == "INT":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise CommandError(
+                "InvalidParams", f"Socket '{socket_name}' expects an integer.", 400
+            )
+        return value
+    if socket_type == "BOOLEAN":
+        if not isinstance(value, bool):
+            raise CommandError(
+                "InvalidParams", f"Socket '{socket_name}' expects a boolean.", 400
+            )
+        return value
+    if socket_type == "STRING":
+        if not isinstance(value, str):
+            raise CommandError(
+                "InvalidParams", f"Socket '{socket_name}' expects a string.", 400
+            )
+        return value
+    raise CommandError(
+        "InvalidParams",
+        f"Unsupported shader input type '{socket_type}' for socket '{socket_name}'.",
+        400,
+    )
+
+
+def _set_material_property_target(
+    material: Any,
+    node: Any,
+    property_name: str,
+    value: Any,
+    allow_material_fallback: bool = False,
+) -> dict[str, Any]:
+    """Set a validated socket/node/material property and return old/new values."""
+    if node is not None:
+        socket = None
+        if hasattr(node, "inputs"):
+            socket = next(
+                (item for item in node.inputs if item.name.lower() == property_name.lower()),
+                None,
+            )
+        if socket is not None:
+            old_json = _modifier_property_json(socket.default_value)
+            converted = _validate_socket_value(socket, value)
+            try:
+                socket.default_value = converted
+            except Exception as exc:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Invalid value for input '{socket.name}': {exc}",
+                    400,
+                ) from exc
+            new_json = _modifier_property_json(socket.default_value)
+            return {
+                "node_name": node.name,
+                "property": socket.name,
+                "target": "shader_input",
+                "old_value": old_json,
+                "value": new_json,
+            }
+        prop = node.bl_rna.properties.get(property_name)
+        if prop is not None:
+            if getattr(prop, "is_readonly", False):
+                raise CommandError(
+                    "PropertyNotFound",
+                    f"Node property '{property_name}' on '{node.name}' is read-only.",
+                    404,
+                )
+            old_raw = getattr(node, property_name)
+            old_json = _modifier_property_json(old_raw)
+            converted = _convert_modifier_value(node, property_name, prop, value)
+            try:
+                setattr(node, property_name, converted)
+            except Exception as exc:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Invalid value for node property '{property_name}': {exc}",
+                    400,
+                ) from exc
+            new_json = _modifier_property_json(getattr(node, property_name))
+            return {
+                "node_name": node.name,
+                "property": property_name,
+                "target": "node_property",
+                "old_value": old_json,
+                "value": new_json,
+            }
+        if allow_material_fallback:
+            return _set_material_property_target(material, None, property_name, value, False)
+        valid_inputs = [item.name for item in node.inputs] if hasattr(node, "inputs") else []
+        raise CommandError(
+            "PropertyNotFound",
+            f"Property '{property_name}' does not exist on node '{node.name}'. "
+            f"Valid shader inputs: {valid_inputs}.",
+            404,
+        )
+    prop = material.bl_rna.properties.get(property_name)
+    if prop is None:
+        matches = [
+            key
+            for key in material.bl_rna.properties.keys()
+            if key.lower() == property_name.lower() and key != "rna_type"
+        ]
+        if matches:
+            property_name = matches[0]
+            prop = material.bl_rna.properties.get(property_name)
+    if prop is None or getattr(prop, "is_readonly", False):
+        raise CommandError(
+            "PropertyNotFound",
+            f"Material property '{property_name}' does not exist or is read-only.",
+            404,
+        )
+    old_raw = getattr(material, property_name)
+    old_json = _modifier_property_json(old_raw)
+    converted = _convert_modifier_value(material, property_name, prop, value)
+    try:
+        setattr(material, property_name, converted)
+    except Exception as exc:
+        raise CommandError(
+            "InvalidParams",
+            f"Invalid value for material property '{property_name}': {exc}",
+            400,
+        ) from exc
+    new_json = _modifier_property_json(getattr(material, property_name))
+    return {
+        "node_name": None,
+        "property": property_name,
+        "target": "material_property",
+        "old_value": old_json,
+        "value": new_json,
+    }
+
+
+def create_material(params: dict[str, Any]) -> dict[str, Any]:
+    """Create or update a Principled BSDF material without duplicating data."""
+    name = params.get("material_name") or params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParameters", "Material name is required.", 400)
+    base_color, has_alpha = _parse_color(
+        params.get("base_color") or params.get("color") or "#ffffff"
+    )
+    alpha = (
+        _require_number(params["alpha"], "alpha", minimum=0.0, maximum=1.0)
+        if "alpha" in params and params["alpha"] is not None
+        else (base_color[3] if has_alpha else 1.0)
+    )
+    metallic = _require_number(
+        params.get("metallic", 0.0), "metallic", minimum=0.0, maximum=1.0
+    )
+    roughness = _require_number(
+        params.get("roughness", 0.5), "roughness", minimum=0.0, maximum=1.0
+    )
+    specular = _require_number(
+        params.get("specular", 0.5), "specular", minimum=0.0, maximum=1.0
+    )
+    use_nodes = params.get("use_nodes", True)
+    if not isinstance(use_nodes, bool):
+        raise CommandError("InvalidParams", "use_nodes must be a boolean.", 400)
+    if not use_nodes:
+        raise CommandError(
+            "InvalidParams",
+            "use_nodes=False is not supported by Blender 5.3 (materials always use nodes); "
+            "omit use_nodes or keep it true and remove/disable node links instead.",
+            400,
+        )
+    rgba = (base_color[0], base_color[1], base_color[2], alpha)
+    material = bpy.data.materials.get(name)
+    reused = material is not None
+    if material is None:
+        material = bpy.data.materials.new(name)
+    material.diffuse_color = rgba
+    if use_nodes:
+        bsdf = _ensure_principled(material)
+        for socket_name, value in (
+            ("Base Color", rgba),
+            ("Metallic", metallic),
+            ("Roughness", roughness),
+            ("Alpha", alpha),
+            ("Specular IOR Level", specular),
+            ("Specular", specular),
+        ):
+            if socket_name in bsdf.inputs:
+                bsdf.inputs[socket_name].default_value = value
+    else:
+        material.use_nodes = False
+    response: dict[str, Any] = {
+        "name": material.name,
+        "material_name": material.name,
+        "base_color": list(rgba),
+        "diffuse_color": list(material.diffuse_color),
+        "use_nodes": material.use_nodes,
+        "metallic": metallic,
+        "roughness": roughness,
+        "specular": specular,
+        "alpha": alpha,
+        "reused": reused,
+        "node_count": len(material.node_tree.nodes)
+        if material.use_nodes and material.node_tree is not None
+        else 0,
+    }
+    response.update(_material_usage_fields(material))
+    return response
 
 
 def assign_material(params: dict[str, Any]) -> dict[str, Any]:
-    """Assign material to object, optionally only to selected face indices."""
-    obj = _object(params["object_name"])
-    material = _material(params["material_name"])
+    """Assign a material to an object and optionally specific face indices."""
+    object_name = params.get("object_name")
+    material_name = params.get("material_name")
+    if not isinstance(object_name, str) or not object_name.strip():
+        raise CommandError("InvalidParams", "object_name must be a non-empty string.", 400)
+    if not isinstance(material_name, str) or not material_name.strip():
+        raise CommandError("InvalidParams", "material_name must be a non-empty string.", 400)
+    obj = _object(object_name)
+    material = _material(material_name)
+    data = getattr(obj, "data", None)
+    if data is None or not hasattr(data, "materials"):
+        raise CommandError(
+            "InvalidObjectType",
+            f"Object '{obj.name}' ({obj.type}) does not support materials.",
+            400,
+        )
     face_indices = params.get("face_indices")
+    validated_faces = None
     if face_indices is not None:
         if obj.type != "MESH":
-            raise CommandError(
-                "InvalidObjectType", f"Object '{obj.name}' is not a mesh.", 400
-            )
+            raise CommandError("InvalidObjectType", f"Object '{obj.name}' is not a mesh.", 400)
+        if not isinstance(face_indices, list | tuple) or not face_indices:
+            raise CommandError("InvalidParams", "face_indices must be a non-empty list.", 400)
         face_count = len(obj.data.polygons)
+        validated_faces = []
         for index in face_indices:
+            if isinstance(index, bool) or not isinstance(index, int):
+                raise CommandError("InvalidParams", "face_indices must contain integers.", 400)
             if not 0 <= index < face_count:
                 raise CommandError(
                     "InvalidParams",
                     f"Face index {index} is out of range (0-{face_count - 1}).",
                     400,
                 )
-    if material.name not in [slot.material.name for slot in obj.material_slots if slot.material]:
-        obj.data.materials.append(material)
-    if face_indices is not None:
-        slot_index = next(
-            (
-                index
-                for index, slot in enumerate(obj.material_slots)
-                if slot.material == material
+            validated_faces.append(index)
+    shared_names = sorted(
+        [
+            obj.name,
+            *(
+                other.name
+                for other in bpy.data.objects
+                if other is not obj
+                and other.type == obj.type
+                and getattr(other, "data", None) is data
             ),
-            len(obj.material_slots) - 1,
+        ]
+    )
+    slot_index = next(
+        (
+            index
+            for index, slot in enumerate(obj.material_slots)
+            if slot.material == material
+        ),
+        None,
+    )
+    if slot_index is None:
+        data.materials.append(material)
+        slot_index = len(obj.material_slots) - 1
+    if obj.type == "MESH":
+        if validated_faces is None:
+            assigned = list(range(len(obj.data.polygons)))
+            for polygon in obj.data.polygons:
+                polygon.material_index = slot_index
+        else:
+            assigned = list(validated_faces)
+            for index in assigned:
+                obj.data.polygons[index].material_index = slot_index
+    else:
+        assigned = []
+    slots = [
+        {"index": index, "material": slot.material.name if slot.material else None}
+        for index, slot in enumerate(obj.material_slots)
+    ]
+    response: dict[str, Any] = {
+        "object_name": obj.name,
+        "material_name": material.name,
+        "slot_index": slot_index,
+        "material_index": slot_index,
+        "assigned_faces": assigned,
+        "assigned_face_count": len(assigned),
+        "slots": slots,
+        "shared_mesh": len(shared_names) > 1,
+        "affected_objects": shared_names,
+    }
+    if validated_faces is not None:
+        response["face_indices"] = list(validated_faces)
+    if len(shared_names) > 1:
+        response["warning"] = (
+            f"Mesh data '{data.name}' is shared with {', '.join(shared_names)}; "
+            "material slots and face assignments affect all of these objects."
         )
-        for index in face_indices:
-            obj.data.polygons[index].material_index = slot_index
-        return {
-            "object_name": obj.name,
-            "material_name": material.name,
-            "face_indices": list(face_indices),
-            "material_index": slot_index,
-        }
-    return {"object_name": obj.name, "material_name": material.name}
+    return response
 
 
 def list_materials(params: dict[str, Any]) -> list[dict[str, Any]]:
-    """List materials."""
-    return [{"name": mat.name, "use_nodes": mat.use_nodes, "diffuse_color": list(mat.diffuse_color)} for mat in bpy.data.materials]
-
-
-def delete_material(params: dict[str, Any]) -> dict[str, Any]:
-    """Delete a material."""
-    name = params.get("material_name") or params.get("name")
-    if not name:
-        raise CommandError("InvalidParameters", "Material name is required.")
-    material = _material(name)
-    bpy.data.materials.remove(material)
-    return {"deleted": name}
-
-
-def set_material_color(params: dict[str, Any]) -> dict[str, Any]:
-    """Set material base color."""
-    name = params.get("material_name") or params.get("name")
-    if not name:
-        raise CommandError("InvalidParameters", "Material name is required.")
-    material = _material(name)
-    color = params.get("base_color") or params.get("color")
-    if not color:
-        raise CommandError("InvalidParameters", "Color value is required.")
-
-    duplicate_if_shared = bool(params.get("duplicate_if_shared", False))
-    object_name = params.get("object_name")
-
-    users = material.users
-    warning = None
-
-    if users > 1:
-        if duplicate_if_shared and object_name:
-            obj = _object(object_name)
-            new_mat = material.copy()
-            new_mat.name = f"{material.name}_Unique"
-            replaced = False
-            for slot in obj.material_slots:
-                if slot.material == material:
-                    slot.material = new_mat
-                    replaced = True
-            if not replaced:
-                obj.data.materials.append(new_mat)
-            material = new_mat
-        else:
-            warning = f"This material is shared by {users} objects; the color change affects all of them."
-
-    material.diffuse_color = _color(color)
-    if material.use_nodes:
-        bsdf = material.node_tree.nodes.get("Principled BSDF")
-        if bsdf and "Base Color" in bsdf.inputs:
-            bsdf.inputs["Base Color"].default_value = material.diffuse_color
-
-    result_data = {"name": material.name, "base_color": list(material.diffuse_color)}
-    if warning:
-        result_data["warning"] = warning
-    return result_data
-
-
-def set_material_property(params: dict[str, Any]) -> dict[str, Any]:
-    """Set a node input or property by name, with case-insensitive socket matching."""
-    material_name = params.get("material_name") or params.get("name")
-    if not material_name:
-        raise CommandError("InvalidParameters", "Material name is required.", 400)
-    material = _material(material_name)
-    material.use_nodes = True
-    nodes = material.node_tree.nodes
-    node_name = params.get("node_name")
-    node = nodes.get(node_name) if node_name else nodes.get("Principled BSDF")
-    if node is None:
-        raise CommandError("NodeNotFound", f"Node '{node_name}' does not exist.", 404)
-    property_name = params.get("property_name") or params.get("property")
-    if not property_name:
-        raise CommandError("InvalidParameters", "Property name is required.", 400)
-    value = params["value"]
-    socket = None
-    if hasattr(node, "inputs"):
-        if property_name in node.inputs:
-            socket = node.inputs[property_name]
-        else:
-            lowered = str(property_name).lower()
-            for candidate in node.inputs:
-                if candidate.name.lower() == lowered:
-                    socket = candidate
-                    break
-    if socket is not None:
-        socket.default_value = value
-        return {
+    """List materials, optionally filtering unused ones and including nodes."""
+    include_nodes = params.get("include_nodes", False)
+    include_unused = params.get("include_unused", True)
+    if not isinstance(include_nodes, bool):
+        raise CommandError("InvalidParams", "include_nodes must be a boolean.", 400)
+    if not isinstance(include_unused, bool):
+        raise CommandError("InvalidParams", "include_unused must be a boolean.", 400)
+    result = []
+    for material in bpy.data.materials:
+        if not include_unused and material.users == 0:
+            continue
+        entry: dict[str, Any] = {
             "name": material.name,
-            "node_name": node.name,
-            "property": socket.name,
-            "value": socket.default_value,
+            "use_nodes": material.use_nodes,
+            "diffuse_color": list(material.diffuse_color),
+            "users": material.users,
+            "use_fake_user": bool(material.use_fake_user),
         }
-    if hasattr(node, property_name):
-        setattr(node, property_name, value)
-        return {
-            "name": material.name,
-            "node_name": node.name,
-            "property": property_name,
-            "value": getattr(node, property_name),
-        }
-    raise CommandError(
-        "PropertyNotFound",
-        f"Material property '{property_name}' does not exist on node '{node.name}'.",
-        404,
-    )
-
-
-def create_emission_material(params: dict[str, Any]) -> dict[str, Any]:
-    """Create emission material."""
-    name = params.get("material_name") or params.get("name")
-    if not name:
-        raise CommandError("InvalidParameters", "Material name is required.", 400)
-    material = bpy.data.materials.new(name)
-    material.use_nodes = True
-    nodes = material.node_tree.nodes
-    nodes.clear()
-    emission = nodes.new("ShaderNodeEmission")
-    emission.inputs["Color"].default_value = _color(params["color"])
-    emission.inputs["Strength"].default_value = params.get("strength", 1.0)
-    output = nodes.new("ShaderNodeOutputMaterial")
-    material.node_tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
-    return {"name": material.name}
-
-
-def create_glass_material(params: dict[str, Any]) -> dict[str, Any]:
-    """Create glass material with IOR and transmission."""
-    name = params.get("material_name") or params.get("name")
-    if not name:
-        raise CommandError("InvalidParameters", "Material name is required.", 400)
-    result = create_material(
-        {
-            "name": name,
-            "base_color": params.get("color", "#ffffff"),
-            "roughness": params.get("roughness", 0.0),
-            "metallic": 0.0,
-        }
-    )
-    material = _material(name)
-    if hasattr(material, "use_screen_refraction"):
-        material.use_screen_refraction = True
-    bsdf = material.node_tree.nodes.get("Principled BSDF")
-    if bsdf:
-        ior = float(params.get("ior", 1.45))
-        if "IOR" in bsdf.inputs:
-            bsdf.inputs["IOR"].default_value = ior
-        transmission = float(params.get("transmission", 1.0))
-        for socket_name in ("Transmission Weight", "Transmission"):
-            if socket_name in bsdf.inputs:
-                bsdf.inputs[socket_name].default_value = transmission
-                break
+        if include_nodes:
+            nodes = material.node_tree.nodes if material.use_nodes and material.node_tree else []
+            links = material.node_tree.links if material.use_nodes and material.node_tree else []
+            entry["nodes"] = [node.name for node in nodes]
+            entry["node_count"] = len(nodes)
+            entry["links"] = [
+                {
+                    "from_node": link.from_node.name,
+                    "from_socket": link.from_socket.name,
+                    "to_node": link.to_node.name,
+                    "to_socket": link.to_socket.name,
+                }
+                for link in links
+            ]
+        result.append(entry)
     return result
 
 
-def add_texture(params: dict[str, Any]) -> dict[str, Any]:
-    """Add image texture node to a material."""
-    material = _material(params["material_name"])
-    material.use_nodes = True
-    image = bpy.data.images.load(params["image_path"])
-    colorspace = params.get("colorspace")
-    if colorspace:
-        try:
-            image.colorspace_settings.name = str(colorspace)
-        except Exception as exc:
-            raise CommandError(
-                "InvalidParams", f"Unsupported colorspace '{colorspace}'.", 400
-            ) from exc
-    tex = material.node_tree.nodes.new("ShaderNodeTexImage")
-    if params.get("node_name"):
-        tex.name = str(params["node_name"])
-    tex.image = image
-    uv_map_name = params.get("uv_map")
-    if uv_map_name:
-        if hasattr(tex, "uv_map"):
-            tex.uv_map = str(uv_map_name)
-        else:
-            uv_node = material.node_tree.nodes.new("ShaderNodeUVMap")
-            uv_node.uv_map = str(uv_map_name)
-            material.node_tree.links.new(uv_node.outputs["UV"], tex.inputs["Vector"])
-    bsdf = material.node_tree.nodes.get("Principled BSDF")
-    socket_name = params.get("socket", "Base Color")
-    if bsdf and socket_name in bsdf.inputs:
-        material.node_tree.links.new(tex.outputs["Color"], bsdf.inputs[socket_name])
+def delete_material(params: dict[str, Any]) -> dict[str, Any]:
+    """Delete one material, reporting users and deleting nothing else."""
+    name = params.get("material_name") or params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParameters", "Material name is required.", 400)
+    material = _material(name)
+    used_by = _material_usage(material)
+    warning = None
+    if used_by:
+        warning = (
+            f"Material '{material.name}' was used by objects {', '.join(used_by)}; "
+            "only the material was deleted and those objects remain with cleared slots."
+        )
+    bpy.data.materials.remove(material)
     return {
-        "material_name": material.name,
-        "image": image.name,
-        "node_name": tex.name,
-        "colorspace": image.colorspace_settings.name,
-        "uv_map": str(uv_map_name) if uv_map_name else None,
+        "deleted": name,
+        "deleted_name": name,
+        "used_by": used_by,
+        "user_count": len(used_by),
+        "warning": warning,
     }
 
 
-def setup_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
-    """Create a PBR material and connect each texture map to its shader input."""
-    material_name = params.get("material_name") or params.get("name")
-    if not material_name:
+def set_material_color(params: dict[str, Any]) -> dict[str, Any]:
+    """Set material color, handling formats, shared users and unique copies."""
+    name = params.get("material_name") or params.get("name")
+    if not isinstance(name, str) or not name.strip():
         raise CommandError("InvalidParameters", "Material name is required.", 400)
-    create_material({"name": material_name, "base_color": "#ffffff"})
+    material = _material(name)
+    color_value = params.get("base_color") if "base_color" in params else params.get("color")
+    if color_value is None:
+        raise CommandError("InvalidParameters", "Color value is required.", 400)
+    rgba, has_alpha = _parse_color(color_value)
+    duplicate_if_shared = params.get("duplicate_if_shared", False)
+    if not isinstance(duplicate_if_shared, bool):
+        raise CommandError("InvalidParams", "duplicate_if_shared must be a boolean.", 400)
+    object_name = params.get("object_name")
+    if object_name is not None and (not isinstance(object_name, str) or not object_name.strip()):
+        raise CommandError("InvalidParams", "object_name must be non-empty when provided.", 400)
+    if duplicate_if_shared and not object_name:
+        raise CommandError(
+            "InvalidParams",
+            "object_name is required when duplicate_if_shared is true.",
+            400,
+        )
+    target_material = material
+    duplicated = False
+    reused_unique = False
+    if duplicate_if_shared and object_name:
+        target_object = _object(object_name)
+        original_users = _material_usage(material)
+        target_uses_original = any(
+            slot.material == material for slot in target_object.material_slots
+        )
+        if target_uses_original and (len(original_users) > 1 or material.users > 1):
+            target_material = material.copy()
+            target_material.name = f"{material.name}_Unique"
+            for slot in target_object.material_slots:
+                if slot.material == material:
+                    slot.material = target_material
+            duplicated = True
+        elif target_uses_original:
+            target_material = material
+        else:
+            unique_slot = next(
+                (
+                    slot.material
+                    for slot in target_object.material_slots
+                    if slot.material is not None
+                    and slot.material.name.startswith(f"{material.name}_Unique")
+                ),
+                None,
+            )
+            if unique_slot is None:
+                raise CommandError(
+                    "InvalidParams",
+                    f"Object '{target_object.name}' does not use material '{material.name}' "
+                    "and has no existing unique copy.",
+                    400,
+                )
+            target_material = unique_slot
+            reused_unique = True
+    warnings: list[str] = []
+    current_alpha = target_material.diffuse_color[3]
+    new_alpha = rgba[3] if has_alpha else current_alpha
+    new_color = (rgba[0], rgba[1], rgba[2], new_alpha)
+    target_material.diffuse_color = new_color
+    bsdf = _principled_node(target_material)
+    if target_material.use_nodes and bsdf is not None:
+        bsdf.inputs["Base Color"].default_value = new_color
+        if has_alpha and "Alpha" in bsdf.inputs:
+            bsdf.inputs["Alpha"].default_value = new_alpha
+    elif target_material.use_nodes:
+        warnings.append(
+            f"Material '{target_material.name}' has no Principled BSDF; only diffuse_color "
+            "was updated."
+        )
+    usage = _material_usage_fields(target_material)
+    if usage.get("warning"):
+        warnings.append(str(usage["warning"]))
+    response: dict[str, Any] = {
+        "name": target_material.name,
+        "material_name": target_material.name,
+        "base_color": list(new_color),
+        "diffuse_color": list(target_material.diffuse_color),
+        "duplicated": duplicated,
+        "reused_unique": reused_unique,
+        "affected_objects": usage.get("affected_objects", []),
+    }
+    if warnings:
+        response["warning"] = "; ".join(warnings)
+        response["warnings"] = warnings
+    return response
+
+
+def set_material_property(params: dict[str, Any]) -> dict[str, Any]:
+    """Set a validated Principled input, node property or material property."""
+    material_name = params.get("material_name") or params.get("name")
+    if not isinstance(material_name, str) or not material_name.strip():
+        raise CommandError("InvalidParameters", "Material name is required.", 400)
     material = _material(material_name)
+    property_name = params.get("property_name") or params.get("property")
+    if not isinstance(property_name, str) or not property_name.strip():
+        raise CommandError("InvalidParameters", "Property name is required.", 400)
+    if "value" not in params:
+        raise CommandError("InvalidParams", "value is required.", 400)
+    node_name = params.get("node_name")
+    if node_name is not None and (not isinstance(node_name, str) or not node_name.strip()):
+        raise CommandError("InvalidParams", "node_name must be non-empty when provided.", 400)
+    node = None
+    if node_name is not None:
+        if not material.use_nodes or material.node_tree is None:
+            raise CommandError(
+                "NodeNotFound",
+                f"Material '{material.name}' has no node tree/node '{node_name}'.",
+                404,
+            )
+        node = material.node_tree.nodes.get(node_name)
+        if node is None:
+            raise CommandError("NodeNotFound", f"Node '{node_name}' does not exist.", 404)
+    elif material.use_nodes and material.node_tree is not None:
+        node = _principled_node(material)
+        if node is None:
+            allowed_fallback = {"diffuse_color", "use_fake_user", "use_backface_culling"}
+            if property_name.lower() not in allowed_fallback:
+                raise CommandError(
+                    "NodeNotFound",
+                    f"Material '{material.name}' has no Principled BSDF node; create one or "
+                    "set node_name explicitly.",
+                    404,
+                )
+    result = _set_material_property_target(
+        material,
+        node,
+        property_name,
+        params["value"],
+        allow_material_fallback=node_name is None,
+    )
+    response: dict[str, Any] = {
+        "name": material.name,
+        "material_name": material.name,
+        **result,
+    }
+    response.update(_material_usage_fields(material))
+    return response
+
+
+def create_emission_material(params: dict[str, Any]) -> dict[str, Any]:
+    """Create/update an emissive material using Blender 5.3 Principled socket names."""
+    name = params.get("material_name") or params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParameters", "Material name is required.", 400)
+    rgba, _ = _parse_color(params.get("color", "#ffffff"))
+    strength = _require_number(params.get("strength", 1.0), "strength", minimum=0.0)
+    tool_key = "mcp_tool_nodes_create_emission_material"
+    existing_material = bpy.data.materials.get(name)
+    warnings = (
+        _material_user_nodes(existing_material, tool_key)
+        if existing_material is not None
+        else []
+    )
+    material = existing_material or bpy.data.materials.new(name)
+    material.use_nodes = True
+    material.diffuse_color = rgba
     nodes = material.node_tree.nodes
     links = material.node_tree.links
-    bsdf = nodes.get("Principled BSDF")
-    if bsdf is None:
-        raise CommandError("ShaderNodeError", "Principled BSDF node not found in material.")
-    output = nodes.get("Material Output") or next(
-        (node for node in nodes if node.bl_idname == "ShaderNodeOutputMaterial"), None
-    )
+    nodes.clear()
+    output = nodes.new("ShaderNodeOutputMaterial")
+    output.name = "Material Output"
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.name = "Principled BSDF"
+    links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    bsdf.inputs["Emission Color"].default_value = rgba
+    bsdf.inputs["Emission Strength"].default_value = strength
+    emission = nodes.new("ShaderNodeEmission")
+    emission.name = "Emission"
+    emission.inputs["Color"].default_value = rgba
+    emission.inputs["Strength"].default_value = strength
+    _store_tool_nodes(material, tool_key)
+    response: dict[str, Any] = {
+        "name": material.name,
+        "material_name": material.name,
+        "color": list(rgba),
+        "strength": strength,
+        "use_nodes": material.use_nodes,
+        "nodes": [node.name for node in nodes],
+        "emission_node": emission.name,
+        "principled_node": bsdf.name,
+        "warnings": warnings,
+    }
+    response.update(_material_usage_fields(material))
+    return response
 
-    def add_map(path: str, node_name: str) -> Any:
-        image = bpy.data.images.load(path, check_existing=True)
+
+def create_glass_material(params: dict[str, Any]) -> dict[str, Any]:
+    """Create/update a glass material with Blender 5.3 Principled transmission/IOR."""
+    name = params.get("material_name") or params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParameters", "Material name is required.", 400)
+    rgba, _ = _parse_color(params.get("color", "#ffffff"))
+    ior = _require_number(params.get("ior", 1.45), "ior")
+    if ior <= 1.0 or ior > 3.0:
+        raise CommandError("InvalidParams", "ior must be greater than 1.0 and at most 3.0.", 400)
+    roughness = _require_number(
+        params.get("roughness", 0.0), "roughness", minimum=0.0, maximum=1.0
+    )
+    transmission = _require_number(
+        params.get("transmission", 1.0), "transmission", minimum=0.0, maximum=1.0
+    )
+    tool_key = "mcp_tool_nodes_create_glass_material"
+    existing_material = bpy.data.materials.get(name)
+    warnings = (
+        _material_user_nodes(existing_material, tool_key)
+        if existing_material is not None
+        else []
+    )
+    material = existing_material or bpy.data.materials.new(name)
+    material.use_nodes = True
+    material.diffuse_color = rgba
+    if hasattr(material, "use_screen_refraction"):
+        material.use_screen_refraction = True
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    nodes.clear()
+    output = nodes.new("ShaderNodeOutputMaterial")
+    output.name = "Material Output"
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.name = "Principled BSDF"
+    links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    bsdf.inputs["Base Color"].default_value = rgba
+    bsdf.inputs["Alpha"].default_value = rgba[3]
+    bsdf.inputs["Metallic"].default_value = 0.0
+    bsdf.inputs["Roughness"].default_value = roughness
+    bsdf.inputs["IOR"].default_value = ior
+    for socket_name in ("Transmission Weight", "Transmission"):
+        if socket_name in bsdf.inputs:
+            bsdf.inputs[socket_name].default_value = transmission
+            break
+    _store_tool_nodes(material, tool_key)
+    response: dict[str, Any] = {
+        "name": material.name,
+        "material_name": material.name,
+        "base_color": list(rgba),
+        "ior": ior,
+        "roughness": roughness,
+        "transmission": transmission,
+        "use_nodes": material.use_nodes,
+        "nodes": [node.name for node in nodes],
+        "warnings": warnings,
+    }
+    response.update(_material_usage_fields(material))
+    return response
+
+
+def add_texture(params: dict[str, Any]) -> dict[str, Any]:
+    """Add/reuse an image texture node, colorspace, UV link and optional Normal Map."""
+    material_name = params.get("material_name") or params.get("name")
+    if not isinstance(material_name, str) or not material_name.strip():
+        raise CommandError("InvalidParameters", "Material name is required.", 400)
+    material = _material(material_name)
+    image_path = params.get("image_path")
+    _require_existing_file(image_path, "Texture image")
+    socket_name = params.get("socket", "Base Color")
+    if not isinstance(socket_name, str) or not socket_name.strip():
+        raise CommandError("InvalidParams", "socket must be a non-empty string.", 400)
+    node_name_param = params.get("node_name")
+    if node_name_param is not None and (
+        not isinstance(node_name_param, str) or not node_name_param.strip()
+    ):
+        raise CommandError("InvalidParams", "node_name must be non-empty when provided.", 400)
+    uv_map_name = params.get("uv_map")
+    if uv_map_name is not None and (not isinstance(uv_map_name, str) or not uv_map_name.strip()):
+        raise CommandError("InvalidParams", "uv_map must be non-empty when provided.", 400)
+    lowered_socket = socket_name.lower()
+    data_sockets = {"normal", "roughness", "metallic"}
+    default_colorspace = "Non-Color" if lowered_socket in data_sockets else "sRGB"
+    requested_colorspace = params.get("colorspace", default_colorspace)
+    if not isinstance(requested_colorspace, str) or not requested_colorspace.strip():
+        raise CommandError("InvalidParams", "colorspace must be a non-empty string.", 400)
+    resolved_colorspace = _resolve_colorspace(requested_colorspace)
+    if not material.use_nodes or material.node_tree is None:
+        material.use_nodes = True
+    bsdf = _principled_node(material)
+    if bsdf is None:
+        raise CommandError(
+            "NodeNotFound",
+            f"Material '{material.name}' has no Principled BSDF node; create one first.",
+            404,
+        )
+    target_socket = next(
+        (item for item in bsdf.inputs if item.name.lower() == lowered_socket),
+        None,
+    )
+    if target_socket is None:
+        valid_inputs = [item.name for item in bsdf.inputs]
+        raise CommandError(
+            "InvalidParams",
+            f"Shader input '{socket_name}' does not exist on Principled BSDF; valid inputs: "
+            f"{valid_inputs}.",
+            400,
+        )
+    image = _load_image_checked(image_path, "Texture image")
+    image.colorspace_settings.name = resolved_colorspace
+    node_name = node_name_param or f"{target_socket.name} Texture"
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    existing = nodes.get(node_name)
+    if existing is not None and existing.bl_idname != "ShaderNodeTexImage":
+        raise CommandError(
+            "InvalidParams",
+            f"Node '{node_name}' exists but is not an Image Texture node.",
+            400,
+        )
+    texture = existing or nodes.new("ShaderNodeTexImage")
+    texture.name = node_name
+    texture.image = image
+    if uv_map_name:
+        if hasattr(texture, "uv_map"):
+            texture.uv_map = uv_map_name
+        else:
+            uv_node_name = f"UVMap {uv_map_name}"
+            uv_node = nodes.get(uv_node_name)
+            if uv_node is not None and uv_node.bl_idname != "ShaderNodeUVMap":
+                raise CommandError(
+                    "InvalidParams",
+                    f"Node '{uv_node_name}' exists but is not a UV Map node.",
+                    400,
+                )
+            if uv_node is None:
+                uv_node = nodes.new("ShaderNodeUVMap")
+                uv_node.name = uv_node_name
+            uv_node.uv_map = uv_map_name
+            _link_replace(links, uv_node.outputs["UV"], texture.inputs["Vector"])
+    normal_map_name = None
+    if lowered_socket == "normal":
+        normal_map_name = f"{node_name} Normal Map"
+        normal_node = nodes.get(normal_map_name)
+        if normal_node is not None and normal_node.bl_idname != "ShaderNodeNormalMap":
+            raise CommandError(
+                "InvalidParams",
+                f"Node '{normal_map_name}' exists but is not a Normal Map node.",
+                400,
+            )
+        if normal_node is None:
+            normal_node = nodes.new("ShaderNodeNormalMap")
+            normal_node.name = normal_map_name
+        _link_replace(links, texture.outputs["Color"], normal_node.inputs["Color"])
+        _link_replace(links, normal_node.outputs["Normal"], target_socket)
+    else:
+        _link_replace(links, texture.outputs["Color"], target_socket)
+    response: dict[str, Any] = {
+        "material_name": material.name,
+        "image": image.name,
+        "image_path": image_path,
+        "node_name": texture.name,
+        "colorspace": image.colorspace_settings.name,
+        "socket": target_socket.name,
+        "uv_map": uv_map_name,
+        "normal_map_node": normal_map_name,
+        "node_count": len(nodes),
+    }
+    response.update(_material_usage_fields(material))
+    return response
+
+
+def setup_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
+    """Build/replace a PBR material node graph atomically and idempotently."""
+    material_name = params.get("material_name") or params.get("name")
+    if not isinstance(material_name, str) or not material_name.strip():
+        raise CommandError("InvalidParameters", "Material name is required.", 400)
+    map_keys = ("diffuse_map", "roughness_map", "metallic_map", "normal_map", "displacement_map")
+    provided_maps = {key: params.get(key) for key in map_keys if params.get(key) is not None}
+    if not provided_maps:
+        raise CommandError(
+            "InvalidParams",
+            "Provide at least one PBR map: diffuse_map, roughness_map, metallic_map, "
+            "normal_map, or displacement_map.",
+            400,
+        )
+    normal_strength = _require_number(
+        params.get("normal_strength", 1.0), "normal_strength", minimum=0.0
+    )
+    displacement_scale = _require_number(
+        params.get("displacement_scale", 0.1), "displacement_scale", minimum=0.0
+    )
+    validated_paths = {
+        key: _require_existing_file(path, key.replace("_", " ").capitalize())
+        for key, path in provided_maps.items()
+    }
+    loaded_images: dict[str, Any] = {}
+    for key, absolute in validated_paths.items():
+        try:
+            loaded_images[key] = bpy.data.images.load(absolute, check_existing=True)
+        except Exception as exc:
+            label = key.replace("_", " ").capitalize()
+            raise CommandError(
+                "InvalidImage", f"Could not load {label} '{provided_maps[key]}': {exc}", 400
+            ) from exc
+    material = bpy.data.materials.get(material_name) or bpy.data.materials.new(material_name)
+    material.use_nodes = True
+    bsdf = _ensure_principled(material)
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    output = next(
+        (node for node in nodes if node.bl_idname == "ShaderNodeOutputMaterial"),
+        None,
+    )
+    generated_names = {
+        "Diffuse Map",
+        "Roughness Map",
+        "Metallic Map",
+        "Normal Map Texture",
+        "Normal Map",
+        "Displacement Map",
+        "Displacement",
+    }
+    for node in list(nodes):
+        if node.name in generated_names:
+            nodes.remove(node)
+
+    def bind_map(key: str, node_name: str, colorspace: str) -> Any:
         texture = nodes.new("ShaderNodeTexImage")
         texture.name = node_name
-        texture.image = image
+        texture.image = loaded_images[key]
+        texture.image.colorspace_settings.name = colorspace
         return texture
 
-    diffuse_map = params.get("diffuse_map")
-    if diffuse_map:
-        texture = add_map(str(diffuse_map), "Diffuse Map")
-        texture.image.colorspace_settings.name = "sRGB"
-        links.new(texture.outputs["Color"], bsdf.inputs["Base Color"])
-    roughness_map = params.get("roughness_map")
-    if roughness_map:
-        texture = add_map(str(roughness_map), "Roughness Map")
-        texture.image.colorspace_settings.name = "Non-Color"
-        links.new(texture.outputs["Color"], bsdf.inputs["Roughness"])
-    metallic_map = params.get("metallic_map")
-    if metallic_map:
-        texture = add_map(str(metallic_map), "Metallic Map")
-        texture.image.colorspace_settings.name = "Non-Color"
-        links.new(texture.outputs["Color"], bsdf.inputs["Metallic"])
-    normal_map = params.get("normal_map")
-    if normal_map:
-        texture = add_map(str(normal_map), "Normal Map Texture")
-        texture.image.colorspace_settings.name = "Non-Color"
+    if "diffuse_map" in loaded_images:
+        texture = bind_map("diffuse_map", "Diffuse Map", "sRGB")
+        _link_replace(links, texture.outputs["Color"], bsdf.inputs["Base Color"])
+    if "roughness_map" in loaded_images:
+        texture = bind_map("roughness_map", "Roughness Map", "Non-Color")
+        _link_replace(links, texture.outputs["Color"], bsdf.inputs["Roughness"])
+    if "metallic_map" in loaded_images:
+        texture = bind_map("metallic_map", "Metallic Map", "Non-Color")
+        _link_replace(links, texture.outputs["Color"], bsdf.inputs["Metallic"])
+    if "normal_map" in loaded_images:
+        texture = bind_map("normal_map", "Normal Map Texture", "Non-Color")
         normal_node = nodes.new("ShaderNodeNormalMap")
         normal_node.name = "Normal Map"
-        normal_node.inputs["Strength"].default_value = float(params.get("normal_strength", 1.0))
-        links.new(texture.outputs["Color"], normal_node.inputs["Color"])
-        links.new(normal_node.outputs["Normal"], bsdf.inputs["Normal"])
-    displacement_map = params.get("displacement_map")
-    if displacement_map:
-        texture = add_map(str(displacement_map), "Displacement Map")
-        texture.image.colorspace_settings.name = "Non-Color"
+        normal_node.inputs["Strength"].default_value = normal_strength
+        _link_replace(links, texture.outputs["Color"], normal_node.inputs["Color"])
+        _link_replace(links, normal_node.outputs["Normal"], bsdf.inputs["Normal"])
+    if "displacement_map" in loaded_images:
+        texture = bind_map("displacement_map", "Displacement Map", "Non-Color")
         displacement_node = nodes.new("ShaderNodeDisplacement")
-        displacement_node.inputs["Scale"].default_value = float(
-            params.get("displacement_scale", 0.1)
-        )
-        links.new(texture.outputs["Color"], displacement_node.inputs["Height"])
+        displacement_node.name = "Displacement"
+        displacement_node.inputs["Scale"].default_value = displacement_scale
+        _link_replace(links, texture.outputs["Color"], displacement_node.inputs["Height"])
         if output is not None and "Displacement" in output.inputs:
-            links.new(displacement_node.outputs["Displacement"], output.inputs["Displacement"])
+            _link_replace(
+                links,
+                displacement_node.outputs["Displacement"],
+                output.inputs["Displacement"],
+            )
     return get_material_info({"material_name": material_name})
 
 
 def enable_nodes(params: dict[str, Any]) -> dict[str, Any]:
-    """Enable material nodes."""
+    """Enable/disable nodes and optionally reset the tree to Principled+Output."""
     name = params.get("material_name") or params.get("name")
-    if not name:
-        raise CommandError("InvalidParameters", "Material name is required.")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParameters", "Material name is required.", 400)
     material = _material(name)
-    material.use_nodes = bool(params.get("enable") if params.get("enable") is not None else params.get("enabled", True))
-    return {"name": material.name, "use_nodes": material.use_nodes}
+    enable = params.get("enable", params.get("enabled", True))
+    reset_tree = params.get("reset_tree", False)
+    if not isinstance(enable, bool):
+        raise CommandError("InvalidParams", "enable must be a boolean.", 400)
+    if not isinstance(reset_tree, bool):
+        raise CommandError("InvalidParams", "reset_tree must be a boolean.", 400)
+    if reset_tree:
+        material.use_nodes = True
+        nodes = material.node_tree.nodes
+        links = material.node_tree.links
+        nodes.clear()
+        output = nodes.new("ShaderNodeOutputMaterial")
+        output.name = "Material Output"
+        bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+        bsdf.name = "Principled BSDF"
+        links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    material.use_nodes = enable
+    nodes_list = (
+        [node.name for node in material.node_tree.nodes]
+        if material.node_tree is not None
+        else []
+    )
+    response: dict[str, Any] = {
+        "name": material.name,
+        "use_nodes": material.use_nodes,
+        "reset_tree": reset_tree,
+        "nodes": nodes_list,
+    }
+    response.update(_material_usage_fields(material))
+    return response
 
 
 def get_material_info(params: dict[str, Any]) -> dict[str, Any]:
-    """Inspect material node tree."""
+    """Return read-only material node, link and user information."""
     name = params.get("material_name") or params.get("name")
-    if not name:
-        raise CommandError("InvalidParameters", "Material name is required.")
+    if not isinstance(name, str) or not name.strip():
+        raise CommandError("InvalidParameters", "Material name is required.", 400)
     material = _material(name)
-    return {
+    include_node_links = params.get("include_node_links", True)
+    include_users = params.get("include_users", True)
+    if not isinstance(include_node_links, bool):
+        raise CommandError("InvalidParams", "include_node_links must be a boolean.", 400)
+    if not isinstance(include_users, bool):
+        raise CommandError("InvalidParams", "include_users must be a boolean.", 400)
+    has_nodes = material.use_nodes and material.node_tree is not None
+    nodes = material.node_tree.nodes if has_nodes else []
+    links = material.node_tree.links if has_nodes else []
+    bsdf = _principled_node(material)
+    principled_values = None
+    if bsdf is not None:
+        principled_values = {}
+        for socket in bsdf.inputs:
+            if hasattr(socket, "default_value"):
+                principled_values[socket.name] = _modifier_property_json(
+                    socket.default_value
+                )
+    info: dict[str, Any] = {
         "name": material.name,
         "use_nodes": material.use_nodes,
-        "nodes": [node.name for node in material.node_tree.nodes] if material.use_nodes else [],
+        "nodes": [node.name for node in nodes],
+        "node_count": len(nodes),
+        "has_principled": bsdf is not None,
+        "principled": principled_values,
     }
+    if include_node_links:
+        info["links"] = [
+            {
+                "from_node": link.from_node.name,
+                "from_socket": link.from_socket.name,
+                "to_node": link.to_node.name,
+                "to_socket": link.to_socket.name,
+            }
+            for link in links
+        ]
+    if include_users:
+        used_by = _material_usage(material)
+        info["users"] = used_by
+        info["used_by"] = used_by
+        info["user_count"] = len(used_by)
+        info["material_users"] = material.users
+    return info
 
 
 def passthrough_scene(tool: str, params: dict[str, Any]) -> Any:
@@ -2519,14 +3376,22 @@ def execute_python(params: dict[str, Any]) -> dict[str, Any]:
         "json": json,
     }
     code_object = compile(tree, "<mcp_execute_python>", "exec")
-    result: Any = None
+    eval_code = (
+        compile(last_expression, "<mcp_execute_python>", "eval")
+        if last_expression is not None
+        else None
+    )
+
+    def run_script() -> Any:
+        exec(code_object, globals_dict)
+        if eval_code is not None:
+            return eval(eval_code, globals_dict)
+        return None
+
+    previous_stdout = sys.stdout
+    sys.stdout = stdout
     try:
-        with contextlib.redirect_stdout(stdout), _time_limit(timeout, "Python execution"):
-            exec(code_object, globals_dict)
-            if last_expression is not None:
-                result = eval(
-                    compile(last_expression, "<mcp_execute_python>", "eval"), globals_dict
-                )
+        result = _run_with_time_limit(run_script, timeout, "Python execution")
         return {"stdout": stdout.getvalue(), "result": result, "errors": None}
     except _ExecutionTimeout as exc:
         raise CommandError(
@@ -2540,6 +3405,8 @@ def execute_python(params: dict[str, Any]) -> dict[str, Any]:
         if stdout.getvalue():
             parts.append(f"stdout before the error:\n{stdout.getvalue()[-4000:]}")
         raise CommandError("PythonExecutionError", "\n\n".join(parts), 500) from exc
+    finally:
+        sys.stdout = previous_stdout
 
 
 def evaluate_expression(params: dict[str, Any]) -> dict[str, Any]:
@@ -2548,9 +3415,13 @@ def evaluate_expression(params: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(expression, str) or not expression:
         raise CommandError("InvalidParams", "expression must be a non-empty string.", 400)
     timeout = _script_timeout(params, 5.0, 60.0)
+    expression_code = compile(expression, "<mcp_evaluate_expression>", "eval")
+
+    def run_expression() -> Any:
+        return eval(expression_code, {"bpy": bpy, "math": math, "json": json}, {})
+
     try:
-        with _time_limit(timeout, "Expression evaluation"):
-            value = eval(expression, {"bpy": bpy, "math": math, "json": json}, {})
+        value = _run_with_time_limit(run_expression, timeout, "Expression evaluation")
         return {"result": repr(value)}
     except _ExecutionTimeout as exc:
         raise CommandError(
@@ -2771,32 +3642,56 @@ def _convert_modifier_value(
                 modifier, prop_name, value, "object/data-block name string or null", None, prop_name
             )
         fixed = getattr(prop, "fixed_type", None)
-        collections: list[Any] = []
-        if fixed == bpy.types.Object:
-            collections = [bpy.data.objects]
-        elif fixed == bpy.types.Texture:
-            collections = [bpy.data.textures]
-        elif fixed == bpy.types.Material:
-            collections = [bpy.data.materials]
-        elif fixed == bpy.types.Collection:
-            collections = [bpy.data.collections]
-        elif fixed == bpy.types.Image:
-            collections = [bpy.data.images]
-        else:
-            collections = [
-                bpy.data.objects,
-                bpy.data.textures,
-                bpy.data.materials,
-                bpy.data.collections,
-                bpy.data.images,
-            ]
-        for collection in collections:
-            candidate = collection.get(value)
-            if candidate is not None and (fixed is None or isinstance(candidate, fixed)):
-                return candidate
-        raise _modifier_value_error(
-            modifier, prop_name, value,
-            f"existing {getattr(fixed, '__name__', 'data-block')} name", None, prop_name
+        fixed_names: set[str] = set()
+        for attr in ("identifier", "name", "__name__"):
+            candidate_name = getattr(fixed, attr, None)
+            if isinstance(candidate_name, str) and candidate_name:
+                fixed_names.add(candidate_name)
+        if fixed is not None:
+            fixed_names.add(type(fixed).__name__)
+        pointer_targets: list[tuple[set[str], Any, str]] = [
+            ({"Object"}, bpy.data.objects, "Object"),
+            ({"Collection"}, bpy.data.collections, "Collection"),
+            ({"Texture"}, bpy.data.textures, "Texture"),
+            ({"NodeTree"}, bpy.data.node_groups, "NodeTree"),
+            ({"Material"}, bpy.data.materials, "Material"),
+            ({"Image"}, bpy.data.images, "Image"),
+            ({"Mesh"}, bpy.data.meshes, "Mesh"),
+            ({"Curve"}, bpy.data.curves, "Curve"),
+            ({"Scene"}, bpy.data.scenes, "Scene"),
+            ({"World"}, bpy.data.worlds, "World"),
+            ({"Camera"}, bpy.data.cameras, "Camera"),
+            ({"Light"}, bpy.data.lights, "Light"),
+            ({"Armature"}, bpy.data.armatures, "Armature"),
+            ({"Action"}, bpy.data.actions, "Action"),
+            ({"Text"}, bpy.data.texts, "Text"),
+            ({"Lattice"}, bpy.data.lattices, "Lattice"),
+            ({"MetaBall"}, bpy.data.metaballs, "MetaBall"),
+            ({"PointCloud"}, bpy.data.pointclouds, "PointCloud"),
+            ({"Volume"}, bpy.data.volumes, "Volume"),
+        ]
+        target = next(
+            (item for item in pointer_targets if item[0] & fixed_names),
+            None,
+        )
+        if target is None:
+            raise CommandError(
+                "InvalidParams",
+                f"Unsupported pointer target type for modifier '{modifier.name}' property "
+                f"'{prop_name}' (RNA type {sorted(fixed_names)}). Valid writable properties: "
+                f"{_modifier_valid_properties(modifier)}.",
+                400,
+            )
+        _, collection, kind = target
+        candidate = collection.get(value)
+        if candidate is not None:
+            return candidate
+        existing = sorted(collection.keys())[:20]
+        raise CommandError(
+            "InvalidParams",
+            f"{kind} '{value}' does not exist for modifier '{modifier.name}' property "
+            f"'{prop_name}'. Existing {kind}s include: {existing}.",
+            400,
         )
     return convert_scalar(value)
 
@@ -5221,14 +6116,54 @@ def create_slot_cut(params: dict[str, Any]) -> dict[str, Any]:
         raise CommandError("InvalidParams", "keep_cutter must be a boolean.", 400)
     if apply_value:
         _raise_if_shared_data(target, "cut a slot in")
-    cutter = _cube(
-        name,
-        location,
-        size,
-        bpy.data.materials.new(f"{name}_Material"),
-    )
+    original_materials = list(target.data.materials) if apply_value else []
+    cutter_material = bpy.data.materials.new(f"{name}_Material")
+    cutter = _cube(name, location, size, cutter_material)
+    cutter_name = cutter.name
     cutter.display_type = "WIRE"
     cutter.hide_render = True
+
+    def restore_target_materials() -> None:
+        if target.type != "MESH" or target.data is None:
+            return
+        current_materials = list(target.data.materials)
+        remapped_indices: list[int] = []
+        for polygon in target.data.polygons:
+            current_index = polygon.material_index
+            current_material = (
+                current_materials[current_index]
+                if 0 <= current_index < len(current_materials)
+                else None
+            )
+            target_index = 0
+            if current_material is not None:
+                for original_index, original_material in enumerate(original_materials):
+                    if original_material is current_material:
+                        target_index = original_index
+                        break
+            elif (
+                0 <= current_index < len(original_materials)
+                and original_materials[current_index] is None
+            ):
+                target_index = current_index
+            remapped_indices.append(target_index if original_materials else 0)
+        target.data.materials.clear()
+        for original_material in original_materials:
+            if original_material is None:
+                with contextlib.suppress(Exception):
+                    target.data.materials.append(None)
+            else:
+                target.data.materials.append(original_material)
+        for polygon, material_index in zip(
+            target.data.polygons, remapped_indices, strict=True
+        ):
+            polygon.material_index = material_index if original_materials else 0
+
+    def cleanup_cutter_material() -> None:
+        if cutter_material is not None and cutter_material.users == 0:
+            with contextlib.suppress(Exception):
+                bpy.data.materials.remove(cutter_material)
+
     if not apply_value:
         bpy.context.view_layer.update()
         return {
@@ -5238,6 +6173,13 @@ def create_slot_cut(params: dict[str, Any]) -> dict[str, Any]:
             "cutter_removed": False,
             "bounds": _bounds_for(cutter),
         }
+    before_signature = (
+        len(target.data.vertices),
+        len(target.data.edges),
+        len(target.data.polygons),
+        tuple(tuple(round(value, 5) for value in vertex.co) for vertex in target.data.vertices),
+        tuple(tuple(polygon.vertices) for polygon in target.data.polygons),
+    )
     try:
         result = boolean_operation(
             {
@@ -5249,12 +6191,30 @@ def create_slot_cut(params: dict[str, Any]) -> dict[str, Any]:
             }
         )
     except Exception:
-        if cutter.name in bpy.data.objects:
+        if cutter_name in bpy.data.objects:
             cutter_data = cutter.data
             bpy.data.objects.remove(cutter, do_unlink=True)
             if cutter_data is not None and cutter_data.users == 0:
                 bpy.data.meshes.remove(cutter_data)
+        restore_target_materials()
+        cleanup_cutter_material()
         raise
+    after_signature = (
+        len(target.data.vertices),
+        len(target.data.edges),
+        len(target.data.polygons),
+        tuple(tuple(round(value, 5) for value in vertex.co) for vertex in target.data.vertices),
+        tuple(tuple(polygon.vertices) for polygon in target.data.polygons),
+    )
+    restore_target_materials()
+    warnings: list[str] = []
+    if after_signature == before_signature:
+        warnings.append(
+            f"Slot cutter '{cutter_name}' did not touch target '{target.name}'; no geometry was cut."
+        )
+    if cutter_name not in bpy.data.objects:
+        cleanup_cutter_material()
+    result["warnings"] = warnings
     return result
 
 
@@ -6994,80 +7954,110 @@ def set_interpolation(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def setup_advanced_pbr_material(params: dict[str, Any]) -> dict[str, Any]:
-    material_name = params["material_name"]
-    material = bpy.data.materials.get(material_name) or bpy.data.materials.new(material_name)
+    """Build an atomic, idempotent triplanar PBR material node tree."""
+    material_name = params.get("material_name") or params.get("name")
+    if not isinstance(material_name, str) or not material_name.strip():
+        raise CommandError("InvalidParameters", "Material name is required.", 400)
+    scale = _parse_vector3(params.get("scale", (1.0, 1.0, 1.0)), "scale")
+    rotation = _parse_vector3(params.get("rotation", (0.0, 0.0, 0.0)), "rotation")
+    translation = _parse_vector3(params.get("translation", (0.0, 0.0, 0.0)), "translation")
+    blend = _require_number(params.get("blend", 0.2), "blend", minimum=0.0, maximum=1.0)
+    normal_strength = _require_number(
+        params.get("normal_strength", 1.0), "normal_strength", minimum=0.0
+    )
+    metallic = _require_number(
+        params.get("metallic", 0.0), "metallic", minimum=0.0, maximum=1.0
+    )
+    roughness = _require_number(
+        params.get("roughness", 0.5), "roughness", minimum=0.0, maximum=1.0
+    )
+    color_tint_raw = params.get("color_tint")
+    color_tint = _parse_color(color_tint_raw)[0] if color_tint_raw is not None else None
+    tool_key = "mcp_tool_nodes_setup_advanced_pbr_material"
+    map_keys = ("diffuse_map", "roughness_map", "metallic_map", "normal_map")
+    provided_maps = {key: params.get(key) for key in map_keys if params.get(key) is not None}
+    validated_paths = {
+        key: _require_existing_file(path, key.replace("_", " ").capitalize())
+        for key, path in provided_maps.items()
+    }
+    loaded_images: dict[str, Any] = {}
+    for key, absolute in validated_paths.items():
+        try:
+            loaded_images[key] = bpy.data.images.load(absolute, check_existing=True)
+        except Exception as exc:
+            label = key.replace("_", " ").capitalize()
+            raise CommandError(
+                "InvalidImage", f"Could not load {label} '{provided_maps[key]}': {exc}", 400
+            ) from exc
+    existing_material = bpy.data.materials.get(material_name)
+    warnings = (
+        _material_user_nodes(existing_material, tool_key)
+        if existing_material is not None
+        else []
+    )
+    material = existing_material or bpy.data.materials.new(material_name)
     material.use_nodes = True
-    
     nodes = material.node_tree.nodes
     links = material.node_tree.links
     nodes.clear()
-    
     output = nodes.new("ShaderNodeOutputMaterial")
+    output.name = "Material Output"
     bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.name = "Principled BSDF"
     links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
-    
     tex_coord = nodes.new("ShaderNodeTexCoord")
     mapping = nodes.new("ShaderNodeMapping")
     links.new(tex_coord.outputs["Object"], mapping.inputs["Vector"])
-    
-    scale = params.get("scale", (1.0, 1.0, 1.0))
-    rotation = params.get("rotation", (0.0, 0.0, 0.0))
-    translation = params.get("translation", (0.0, 0.0, 0.0))
-    
     mapping.inputs["Scale"].default_value = scale
     mapping.inputs["Rotation"].default_value = rotation
     mapping.inputs["Location"].default_value = translation
-    
-    blend = params.get("blend", 0.2)
-    color_tint = params.get("color_tint")
-    
-    def create_map(filepath, socket_name, colorspace="sRGB", is_normal=False):
-        if not filepath:
-            return None
-        tex_node = nodes.new("ShaderNodeTexImage")
-        try:
-            tex_node.image = bpy.data.images.load(filepath)
-        except Exception as e:
-            raise CommandError("TextureLoadFailed", f"Failed to load texture {filepath}: {str(e)}")
-        
-        tex_node.projection = "BOX"
-        tex_node.projection_blend = blend
-        tex_node.image.colorspace_settings.name = colorspace
-        links.new(mapping.outputs["Vector"], tex_node.inputs["Vector"])
-        
-        if is_normal:
-            normal_map_node = nodes.new("ShaderNodeNormalMap")
-            normal_map_node.inputs["Strength"].default_value = params.get("normal_strength", 1.0)
-            links.new(tex_node.outputs["Color"], normal_map_node.inputs["Color"])
-            links.new(normal_map_node.outputs["Normal"], bsdf.inputs[socket_name])
-        else:
-            if socket_name == "Base Color" and color_tint:
-                mix = nodes.new("ShaderNodeMix")
-                mix.data_type = 'RGBA'
-                mix.blend_type = 'MULTIPLY'
-                mix.inputs["Factor"].default_value = 1.0
-                if "A" in mix.inputs:
-                    links.new(tex_node.outputs["Color"], mix.inputs["A"])
-                    mix.inputs["B"].default_value = _color(color_tint)
-                else:
-                    links.new(tex_node.outputs["Color"], mix.inputs[6])
-                    mix.inputs[7].default_value = _color(color_tint)
-                links.new(mix.outputs["Result"] if "Result" in mix.outputs else mix.outputs[2], bsdf.inputs[socket_name])
-            else:
-                links.new(tex_node.outputs["Color"], bsdf.inputs[socket_name])
-        return tex_node
 
-    create_map(params.get("diffuse_map"), "Base Color", "sRGB")
-    create_map(params.get("roughness_map"), "Roughness", "Non-Color")
-    create_map(params.get("metallic_map"), "Metallic", "Non-Color")
-    create_map(params.get("normal_map"), "Normal", "Non-Color", is_normal=True)
-    
-    if not params.get("metallic_map") and "metallic" in params:
-        bsdf.inputs["Metallic"].default_value = float(params["metallic"])
-    if not params.get("roughness_map") and "roughness" in params:
-        bsdf.inputs["Roughness"].default_value = float(params["roughness"])
-        
-    return {"material_name": material.name, "nodes_created": len(nodes)}
+    def create_map(key: str, socket_name: str, colorspace: str, is_normal: bool = False) -> Any:
+        if key not in loaded_images:
+            return None
+        texture = nodes.new("ShaderNodeTexImage")
+        texture.image = loaded_images[key]
+        texture.image.colorspace_settings.name = colorspace
+        texture.projection = "BOX"
+        texture.projection_blend = blend
+        links.new(mapping.outputs["Vector"], texture.inputs["Vector"])
+        if is_normal:
+            normal_node = nodes.new("ShaderNodeNormalMap")
+            normal_node.name = "Normal Map"
+            normal_node.inputs["Strength"].default_value = normal_strength
+            links.new(texture.outputs["Color"], normal_node.inputs["Color"])
+            links.new(normal_node.outputs["Normal"], bsdf.inputs[socket_name])
+        elif socket_name == "Base Color" and color_tint is not None:
+            mix = nodes.new("ShaderNodeMix")
+            mix.data_type = "RGBA"
+            mix.blend_type = "MULTIPLY"
+            mix.inputs[0].default_value = 1.0
+            links.new(texture.outputs["Color"], mix.inputs[6])
+            mix.inputs[7].default_value = color_tint
+            links.new(mix.outputs[2], bsdf.inputs[socket_name])
+        else:
+            links.new(texture.outputs["Color"], bsdf.inputs[socket_name])
+        return texture
+
+    create_map("diffuse_map", "Base Color", "sRGB")
+    create_map("roughness_map", "Roughness", "Non-Color")
+    create_map("metallic_map", "Metallic", "Non-Color")
+    create_map("normal_map", "Normal", "Non-Color", is_normal=True)
+    if "diffuse_map" not in loaded_images and color_tint is not None:
+        bsdf.inputs["Base Color"].default_value = color_tint
+    if "metallic_map" not in loaded_images:
+        bsdf.inputs["Metallic"].default_value = metallic
+    if "roughness_map" not in loaded_images:
+        bsdf.inputs["Roughness"].default_value = roughness
+    _store_tool_nodes(material, tool_key)
+    response: dict[str, Any] = {
+        "material_name": material.name,
+        "nodes_created": len(nodes),
+        "nodes": [node.name for node in nodes],
+        "warnings": warnings,
+    }
+    response.update(_material_usage_fields(material))
+    return response
 
 
 def setup_studio_backdrop_and_lighting(params: dict[str, Any]) -> dict[str, Any]:

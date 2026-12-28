@@ -20,7 +20,11 @@ class CreateLightParams(ToolModel):
     rotation: Vector3 = Field((0.0, 0.0, 0.0), description="Euler XYZ rotation in radians.")
     energy: float = Field(500.0, ge=0, description="Light energy.")
     color: str | tuple[float, float, float] | tuple[float, float, float, float] = Field(
-        (1.0, 1.0, 1.0), description="Hex, RGB, or RGBA light color."
+        (1.0, 1.0, 1.0),
+        description=(
+            "Light color: hex is sRGB converted to linear RGB (alpha ignored), RGB/RGBA tuples "
+            "are linear in 0..1."
+        ),
     )
     size: float | None = Field(None, gt=0.0, description="Area size or point radius when supported.")
 
@@ -72,7 +76,10 @@ class SetupStudioBackdropAndLightingParams(ToolModel):
     backdrop_name: str = Field("Studio_Backdrop", min_length=1, description="Cyclorama object name.")
     backdrop_size: float = Field(20.0, gt=0, description="Cyclorama dimension scale.")
     backdrop_curve_radius: float = Field(4.0, ge=0, description="Bevel radius of the corner curve.")
-    backdrop_color: str = Field("#e2e2e2", description="Hex or color tuple of cyclorama backdrop.")
+    backdrop_color: str = Field(
+        "#e2e2e2",
+        description="Cyclorama backdrop sRGB hex color converted to linear RGB, or color tuple.",
+    )
     target_object: str | None = Field(None, description="Focus target object for camera and lights orientation.")
     light_distance: float = Field(8.0, gt=0, description="Distance from target object.")
     key_size: float = Field(4.0, gt=0)

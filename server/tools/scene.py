@@ -108,7 +108,12 @@ class MoveToCollectionParams(StrictModel):
 class SetWorldColorParams(StrictModel):
     """Input model for ``set_world_color``."""
 
-    color: ColorValue | None = Field(None, description="World color as hex or RGB/RGBA tuple.")
+    color: ColorValue | None = Field(
+        None,
+        description=(
+            "World color: sRGB hex converted to linear RGB, or linear RGB/RGBA tuple in 0..1."
+        ),
+    )
     hdri_path: str | None = Field(None, min_length=1, description="HDRI image path for world lighting.")
     strength: float = Field(1.0, ge=0.0, description="World background strength.")
 
