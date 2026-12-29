@@ -311,7 +311,7 @@ Import/export:
 Si no hay conexión:
 
 ```text
-No puedo conectar con Blender. Abre Blender, activa el addon AI MCP Bridge, inicia el servidor en el panel AI MCP y confirma que usa localhost:9876.
+No puedo conectar con Blender. Abre Blender, activa el addon AI MCP Bridge, inicia el servidor en el panel AI MCP y confirma que usa 127.0.0.1:9876.
 ```
 
 Si falta un objeto:

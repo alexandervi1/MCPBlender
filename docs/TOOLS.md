@@ -27,10 +27,6 @@ Tool inputs are validated with Pydantic v2 before commands are sent to Blender. 
 
 This reference covers the 168 tools published by blender-ai-mcp 1.1.0. Parameters match the live Pydantic input schemas from `build_registry(strict=True)`. The project is tested on Blender 5.3.1 only; other Blender versions are not tested. See [TOOL_PROGRESS.md](TOOL_PROGRESS.md) for known limits.
 
-This reference covers the 168 tools published by blender-ai-mcp 1.1.0. Parameters match the live Pydantic input schemas from `build_registry(strict=True)`. The project is tested on Blender 5.3.1 only; other Blender versions are not tested. See [TOOL_PROGRESS.md](TOOL_PROGRESS.md) for known limits.
-
-This reference covers the 168 tools published by blender-ai-mcp 1.1.0. Parameters match the live Pydantic input schemas from `build_registry(strict=True)`. The project is tested on Blender 5.3.1 only; other Blender versions are not tested. See [TOOL_PROGRESS.md](TOOL_PROGRESS.md) for known limits.
-
 ## Objects and Mesh Editing (29 tools)
 
 | Tool | Parameters | Result / description |

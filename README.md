@@ -9,18 +9,18 @@
 ## Requirements
 
 - **Blender 5.3.1** (the only tested version; other versions are untested).
-- Python 3.10 or newer for the MCP server.
+- Python 3.10 or newer (Python 3.10 o posterior) for the MCP server.
 - An MCP-compatible client (Claude Desktop or another MCP client).
 - Network access to check out the `v1.1.0` source tag and install Python packages.
 - Git and a local shell/PowerShell for source installation.
 
 ## Install the Blender addon (release ZIP)
 
-1. Download `ai_mcp_bridge.zip` from the **v1.1.0 release**.
+1. Download [`ai_mcp_bridge.zip`](https://github.com/alexandervi1/MCPBlender/releases/tag/v1.1.0) from the **v1.1.0 release**.
 2. In Blender open **Edit > Preferences > Add-ons**, open the install dropdown, and choose **Install from Disk...**.
 3. Select **`ai_mcp_bridge.zip`**. Do **not** select `blender_addon/__init__.py` as the addon file.
 4. Enable **AI MCP Bridge**. If you are updating an existing installation, restart Blender after installing the new ZIP.
-5. Open the 3D Viewport sidebar (`N`), open the **AI MCP** tab, confirm **Host `127.0.0.1`** and **Port `9876`**, and click **Start Server**.
+5. Open the 3D Viewport sidebar (`N`), open the **AI MCP** tab, confirm **Host `127.0.0.1`** and **Port `9876`**, and click **Start AI MCP Server**.
 
 ## Install the MCP server from tag `v1.1.0`
 
@@ -29,9 +29,9 @@ Install the server into a dedicated virtual environment from the source code of 
 ### Windows (PowerShell)
 
 ```powershell
-git clone --branch v1.1.0 --depth 1 <repository-url> blender-ai-mcp
+git clone --branch v1.1.0 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
 cd blender-ai-mcp
-py -3.10 -m venv .venv
+py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install .
 ```
@@ -45,9 +45,9 @@ C:\path\to\blender-ai-mcp\.venv\Scripts\blender-ai-mcp.exe
 ### macOS / Linux
 
 ```bash
-git clone --branch v1.1.0 --depth 1 <repository-url> blender-ai-mcp
+git clone --branch v1.1.0 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
 cd blender-ai-mcp
-python3.10 -m venv .venv
+python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
 .venv/bin/python -m pip install .
 ```
@@ -92,6 +92,7 @@ Main limits for this release:
 - Import/export formats depend on the Blender operators available in the running version. DXF is unsupported; SVG is import-only when its operator exists and has no built-in exporter.
 - `polish_topology` preserves shape keys and custom normals by skipping destructive topology merge/loose cleanup on those meshes and reporting it.
 - Geometry Nodes input validation and some legacy compatibility branches are limited; polygons with extremely large coordinates or non-Blender 5.3 edge cases are untested.
+- `knife_cut` is limited: `points` do not define a plane normal; it returns `UnsupportedOperation` and proposes alternatives such as `loop_cut`, `subdivide`, `inset_faces`, or `execute_python` with `bmesh.ops.bisect_plane`.
 - `render_viewport_to_base64` is unavailable in background Blender (no OpenGL context); use `render_image` instead.
 
 The full consolidated list is in the **Límites conocidos** section of [docs/TOOL_PROGRESS.md](docs/TOOL_PROGRESS.md).
@@ -102,7 +103,7 @@ The full consolidated list is in the **Límites conocidos** section of [docs/TOO
 
 - Keep the addon listening on `127.0.0.1` (loopback) and port `9876`.
 - Never expose the port to the network, bind it to `0.0.0.0`, or forward it through a firewall or proxy.
-- Stop the bridge with **Stop Server** in the AI MCP panel when you finish, and disable the addon server when not in use.
+- Stop the bridge with **Stop AI MCP Server** in the AI MCP panel when you finish, and disable the addon server when not in use.
 - Run Blender and the MCP client only in a trusted local session.
 
 ## For skill authors

@@ -5,7 +5,7 @@ This guide installs the **blender-ai-mcp 1.1.0** local MCP server and Blender ad
 ## Requirements
 
 - **Blender 5.3.1** (only tested version; other versions are untested).
-- Python 3.10 or newer for the MCP server.
+- Python 3.10 or newer (Python 3.10 o posterior) for the MCP server.
 - Git and a local shell or PowerShell.
 - Network access to check out tag `v1.1.0` and install Python packages.
 - An MCP-compatible client such as Claude Desktop.
@@ -14,7 +14,7 @@ The addon and MCP server must use the same loopback host and port. The examples 
 
 ## 1. Download and install the Blender addon
 
-1. Download **`ai_mcp_bridge.zip`** from the **v1.1.0 release**.
+1. Download [`ai_mcp_bridge.zip`](https://github.com/alexandervi1/MCPBlender/releases/tag/v1.1.0) from the **v1.1.0 release**.
 2. Open Blender and go to **Edit > Preferences > Add-ons**.
 3. Use the addon install menu and choose **Install from Disk...**.
 4. Select **`ai_mcp_bridge.zip`**. Do **not** select `blender_addon/__init__.py`.
@@ -30,9 +30,9 @@ Use a dedicated virtual environment created from the source of tag `v1.1.0`. The
 ### Windows (PowerShell)
 
 ```powershell
-git clone --branch v1.1.0 --depth 1 <repository-url> blender-ai-mcp
+git clone --branch v1.1.0 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
 cd blender-ai-mcp
-py -3.10 -m venv .venv
+py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install .
 ```
@@ -46,9 +46,9 @@ C:\path\to\blender-ai-mcp\.venv\Scripts\blender-ai-mcp.exe
 ### macOS
 
 ```bash
-git clone --branch v1.1.0 --depth 1 <repository-url> blender-ai-mcp
+git clone --branch v1.1.0 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
 cd blender-ai-mcp
-python3.10 -m venv .venv
+python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
 .venv/bin/python -m pip install .
 ```
@@ -62,9 +62,9 @@ Installed executable:
 ### Linux
 
 ```bash
-git clone --branch v1.1.0 --depth 1 <repository-url> blender-ai-mcp
+git clone --branch v1.1.0 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
 cd blender-ai-mcp
-python3.10 -m venv .venv
+python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
 .venv/bin/python -m pip install .
 ```
@@ -82,8 +82,8 @@ Installed executable:
 1. Open the 3D Viewport in Blender and press `N` to open the sidebar.
 2. Open the **AI MCP** tab.
 3. Set **Host** to `127.0.0.1` and **Port** to `9876`.
-4. Click **Start Server**.
-5. Click **Stop Server** when you finish working.
+4. Click **Start AI MCP Server**.
+5. Click **Stop AI MCP Server** when you finish working.
 
 ## 4. Configure the MCP client
 
@@ -146,6 +146,7 @@ Key limits:
 - Only Blender **5.3.1** is tested; 3.6 LTS and 4.x are untested.
 - Import/export formats depend on installed Blender operators; DXF is unsupported, and SVG has no built-in exporter (import only when `import_curve.svg` exists).
 - `polish_topology` skips destructive topology cleanup on meshes with shape keys or custom normals to preserve them, and reports this in its response.
+- `knife_cut` is limited: `points` do not define a plane normal; it returns `UnsupportedOperation` and proposes alternatives such as `loop_cut`, `subdivide`, `inset_faces`, or `execute_python` with `bmesh.ops.bisect_plane`.
 - `render_viewport_to_base64` cannot run in `--background` Blender without an OpenGL context; use `render_image`.
 - See [TOOL_PROGRESS.md](TOOL_PROGRESS.md) for all limits.
 
@@ -178,7 +179,7 @@ Any local program can connect to port **9876** and execute code in Blender throu
 ### The server starts but cannot connect to Blender
 
 - Confirm Blender 5.3.1 is open.
-- Confirm **AI MCP Bridge** is enabled and **Start Server** was clicked.
+- Confirm **AI MCP Bridge** is enabled and **Start AI MCP Server** was clicked.
 - Confirm both sides use host `127.0.0.1` and port `9876`.
 - Check that another local process is not already using port `9876`.
 
@@ -189,7 +190,7 @@ Any local program can connect to port **9876** and execute code in Blender throu
 
 ### Python version issues
 
-Use Python 3.10 or newer for the MCP server. Blender's embedded Python is used only inside Blender by the addon.
+Use Python 3.10 or newer (Python 3.10 o posterior) for the MCP server. Blender's embedded Python is used only inside Blender by the addon.
 
 ## Running Tests
 

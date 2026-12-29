@@ -9,27 +9,27 @@
 ## Requirements
 
 - **Blender 5.3.1** (tested version; other versions are untested).
-- Python 3.10 or newer for the MCP server.
+- Python 3.10 or newer (Python 3.10 o posterior) for the MCP server.
 - An MCP-compatible client.
 - Network access to obtain the `v1.1.0` tag source and install Python dependencies.
 - Git and a local shell/PowerShell.
 
 ## Install the Blender addon
 
-1. Download **`ai_mcp_bridge.zip`** from the **v1.1.0 release**.
+1. Download [`ai_mcp_bridge.zip`](https://github.com/alexandervi1/MCPBlender/releases/tag/v1.1.0) from the **v1.1.0 release**.
 2. In Blender open **Edit > Preferences > Add-ons** and use **Install from Disk...**.
 3. Select **`ai_mcp_bridge.zip`**, not `blender_addon/__init__.py`.
 4. Enable **AI MCP Bridge**. When updating the addon, **restart Blender** after installing the new ZIP.
-5. Open the 3D Viewport sidebar (`N`), open the **AI MCP** tab, set **Host `127.0.0.1`** and **Port `9876`**, and click **Start Server**.
+5. Open the 3D Viewport sidebar (`N`), open the **AI MCP** tab, set **Host `127.0.0.1`** and **Port `9876`**, and click **Start AI MCP Server**.
 
 ## Install the server from tag `v1.1.0`
 
 Create a dedicated virtual environment and install from the `v1.1.0` source tag:
 
 ```powershell
-git clone --branch v1.1.0 --depth 1 <repository-url> blender-ai-mcp
+git clone --branch v1.1.0 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
 cd blender-ai-mcp
-py -3.10 -m venv .venv
+py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install .
 ```
@@ -37,9 +37,9 @@ py -3.10 -m venv .venv
 macOS/Linux:
 
 ```bash
-git clone --branch v1.1.0 --depth 1 <repository-url> blender-ai-mcp
+git clone --branch v1.1.0 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
 cd blender-ai-mcp
-python3.10 -m venv .venv
+python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
 .venv/bin/python -m pip install .
 ```
@@ -79,6 +79,7 @@ Main limits:
 - Only **Blender 5.3.1** was tested; 3.6 LTS and 4.x are untested.
 - Import/export formats depend on real Blender operators; DXF is unsupported, and SVG is import-only when available (no built-in SVG exporter).
 - `polish_topology` skips topology merge/loose cleanup on shape-key and custom-normal meshes to preserve those data and reports it.
+- `knife_cut` is limited: `points` do not define a plane normal; it returns `UnsupportedOperation` and proposes alternatives such as `loop_cut`, `subdivide`, `inset_faces`, or `execute_python` with `bmesh.ops.bisect_plane`.
 - `render_viewport_to_base64` is unavailable in `--background` Blender (no OpenGL context); use `render_image`.
 - Geometry Nodes validation and legacy Blender compatibility branches are limited; see [TOOL_PROGRESS.md](TOOL_PROGRESS.md).
 
