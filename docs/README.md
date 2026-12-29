@@ -1,135 +1,109 @@
-# blender-ai-mcp
+# blender-ai-mcp 1.1.0
 
-`blender-ai-mcp` is a Model Context Protocol server that connects an AI assistant to Blender through a local Blender addon. It lets an assistant create and modify objects, materials, cameras, lights, render settings, animations, UVs, Geometry Nodes, imports, exports, and controlled Python execution from natural-language requests.
+![Narval Errante al atardecer](images/narval-errante.png)
 
-The server runs outside Blender and communicates with the addon over a localhost newline-delimited JSON socket. Blender does not need to expose any network service beyond the local machine.
+`blender-ai-mcp` is a local Model Context Protocol server and Blender addon bridge for AI-assisted 3D workflows. It exposes **168 tools** across objects/mesh editing, asset pipeline, modeling core, reference modeling, hard-surface modeling, material pro, quality validation, materials, scene, camera, lighting, modifiers, animation, rendering, UV, Geometry Nodes, scripting, and import/export.
 
-The project also includes professional modeling layers for free-form high-quality assets:
+**Tested only on Blender 5.3.1.** Blender 3.6 LTS and 4.x are not tested.
 
-- `modeling_core`: flexible primitives, curves, pipes, booleans, bevels, bounding boxes, snapping, alignment, distribution, component grouping, metadata, object search, and model validation.
-- `asset_pipeline`: curated multi-stage asset generation with named components, lowpoly materials, metadata, and quality validation.
-- `reference_modeling`: reference images, front/side/top planes, landmarks, scale calibration, orthographic review cameras, and silhouette-bound comparison.
-- `hard_surface_modeling`: rounded boxes, tapered cylinders, capsules, panel seams, ring joints, slot cuts, screw arrays, vent grilles, weighted normals, and support-loop bevels.
-- `material_pro`: PBR, toon, procedural materials, decals, outlines, edge-wear markers, material assignment, and material variations.
-- `quality_validation`: overlap detection, symmetry checks, scale consistency, broad scene quality reports, and improvement suggestions.
+## Requirements
 
-## Prerequisites
+- **Blender 5.3.1** (tested version; other versions are untested).
+- Python 3.10 or newer for the MCP server.
+- An MCP-compatible client.
+- Network access to obtain the `v1.1.0` tag source and install Python dependencies.
+- Git and a local shell/PowerShell.
 
-- Blender 3.6 LTS or newer, including Blender 4.0 and 4.1+
-- Python 3.10 or newer
-- Claude Desktop or another MCP-compatible client
-- Local shell access to install Python dependencies
+## Install the Blender addon
 
-## Installation
+1. Download **`ai_mcp_bridge.zip`** from the **v1.1.0 release**.
+2. In Blender open **Edit > Preferences > Add-ons** and use **Install from Disk...**.
+3. Select **`ai_mcp_bridge.zip`**, not `blender_addon/__init__.py`.
+4. Enable **AI MCP Bridge**. When updating the addon, **restart Blender** after installing the new ZIP.
+5. Open the 3D Viewport sidebar (`N`), open the **AI MCP** tab, set **Host `127.0.0.1`** and **Port `9876`**, and click **Start Server**.
 
-1. Create and activate a virtual environment.
+## Install the server from tag `v1.1.0`
 
-   ```powershell
-   cd blender-ai-mcp
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   pip install -r requirements.txt
-   ```
+Create a dedicated virtual environment and install from the `v1.1.0` source tag:
 
-2. Install the Blender addon from the `blender_addon/` directory.
+```powershell
+git clone --branch v1.1.0 --depth 1 <repository-url> blender-ai-mcp
+cd blender-ai-mcp
+py -3.10 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install .
+```
 
-   In Blender, open `Edit > Preferences > Add-ons > Install...`, select the addon package or `blender_addon/__init__.py`, then enable **AI MCP Bridge**.
+macOS/Linux:
 
-3. Start the addon server in Blender.
+```bash
+git clone --branch v1.1.0 --depth 1 <repository-url> blender-ai-mcp
+cd blender-ai-mcp
+python3.10 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install .
+```
 
-   Open the 3D Viewport sidebar with `N`, select the **AI MCP** panel, confirm the port is `9876`, and click **Start Server**.
+This creates the console executable `blender-ai-mcp`:
 
-4. Configure Claude Desktop.
+- Windows: `C:\path\to\blender-ai-mcp\.venv\Scripts\blender-ai-mcp.exe`
+- macOS/Linux: `/path/to/blender-ai-mcp/.venv/bin/blender-ai-mcp`
 
-   Copy the contents of `mcp_config_example.json` into your Claude Desktop MCP configuration and adjust paths if needed.
+Configure the MCP client with that **absolute executable path** (not `python`, not `cwd`, and not `python -m`). The installed executable works from any working directory.
 
-5. Restart Claude Desktop and confirm the `blender` MCP server is available.
-
-## Claude Desktop Config
-
-Example configuration:
+## MCP configuration example
 
 ```json
 {
   "mcpServers": {
     "blender": {
-      "command": "python",
-      "args": ["-m", "blender_ai_mcp.server.main"],
+      "command": "C:\\path\\to\\blender-ai-mcp\\.venv\\Scripts\\blender-ai-mcp.exe",
+      "args": [],
       "env": {
-        "BLENDER_MCP_PORT": "9876",
-        "BLENDER_MCP_HOST": "localhost"
+        "BLENDER_MCP_HOST": "127.0.0.1",
+        "BLENDER_MCP_PORT": "9876"
       }
     }
   }
 }
 ```
 
-If you use a project virtual environment, set `command` to the absolute path of that environment's Python executable.
+The host in the examples is `127.0.0.1`. See [SETUP.md](SETUP.md) for Windows, macOS, Linux, and troubleshooting. The root project example is [../mcp_config_example.json](../mcp_config_example.json).
 
-## Quick Start
+## Tool reference and known limits
 
-1. Launch Blender.
-2. Start the **AI MCP Bridge** addon server.
-3. Open Claude Desktop.
-4. Ask Claude to inspect the scene:
+The complete current reference for all **168 tools** and their parameters is [TOOLS.md](TOOLS.md). The consolidated known-limits list for every batch is the **Límites conocidos** section in [TOOL_PROGRESS.md](TOOL_PROGRESS.md).
 
-   ```text
-   List every object in my Blender scene and summarize the active camera and render engine.
-   ```
+Main limits:
 
-5. Create a first object:
+- Only **Blender 5.3.1** was tested; 3.6 LTS and 4.x are untested.
+- Import/export formats depend on real Blender operators; DXF is unsupported, and SVG is import-only when available (no built-in SVG exporter).
+- `polish_topology` skips topology merge/loose cleanup on shape-key and custom-normal meshes to preserve those data and reports it.
+- `render_viewport_to_base64` is unavailable in `--background` Blender (no OpenGL context); use `render_image`.
+- Geometry Nodes validation and legacy Blender compatibility branches are limited; see [TOOL_PROGRESS.md](TOOL_PROGRESS.md).
 
-   ```text
-   Create a matte red cube named HeroCube at the origin, add a bevel modifier, and place a camera looking at it.
-   ```
+## Security
 
-## Example Prompts
+**Any local program can connect to the Blender addon port `9876` and execute code inside Blender**, including `execute_python` and `evaluate_expression`. The bridge is a local code-execution surface.
 
-1. Create a low-poly island with a plane ocean, three rocks, and a warm sunset lighting setup.
-2. Build a product turntable scene for a glass perfume bottle with realistic materials and three-point lighting.
-3. Add a camera named CloseupCam, aim it at the active object, and set it as the render camera.
-4. Create a metallic blue cylinder, bevel the top edges, and assign a rough brushed-metal material.
-5. Make a simple solar system animation with orbiting planets over 250 frames.
-6. Import `assets/chair.glb`, scale it to real-world units, and place it in a collection named Furniture.
-7. Create a Geometry Nodes scatter setup that places small stones across a ground plane.
-8. Set the render engine to Cycles, resolution to 1920x1080, 128 samples, and Filmic color management.
-9. Unwrap the selected mesh with smart UV projection and export the UV layout as a PNG.
-10. Clear the scene except cameras and lights, then create a studio cyclorama with soft area lighting.
+- Keep it on loopback (`127.0.0.1`) and never expose or forward the port to a network.
+- Stop the bridge from the AI MCP panel when finished and do not leave it running unattended.
+- Use only trusted local MCP clients and Blender sessions.
 
-## How It Works
+## For skill authors
 
-- The MCP client launches the Python MCP server.
-- The MCP server validates tool inputs with Pydantic models.
-- The bridge sends newline-delimited JSON commands to the Blender addon on `localhost:9876`.
-- The addon executes Blender Python operations on Blender's main thread and returns structured JSON responses.
-- Every tool returns either a success envelope or a structured error:
+Requirements:
 
-```json
-{
-  "success": false,
-  "error": "ObjectNotFound",
-  "message": "Object 'Cube' does not exist",
-  "code": 404
-}
-```
+- Blender **5.3.1** with **AI MCP Bridge 1.1.0** installed from `ai_mcp_bridge.zip`, enabled, and its server started on `127.0.0.1:9876`.
+- MCP server **1.1.0** installed in a virtual environment and configured through the absolute path to its `blender-ai-mcp` executable.
+- Compatible release version: **1.1.0** (tested with Blender 5.3.1).
 
-## Configuration
-
-Environment variables:
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `BLENDER_MCP_HOST` | `localhost` | Hostname used by the MCP server to reach Blender. |
-| `BLENDER_MCP_PORT` | `9876` | Local socket port exposed by the Blender addon. |
-
-Logs are written to `~/.blender-ai-mcp/logs/`.
-
-## Safety Notes
-
-The `execute_python` and `evaluate_expression` tools are intended for trusted local workflows. They must use strict validation, an import whitelist, and structured error handling. Do not expose the Blender addon socket to a public network.
+Verify the connection before doing work by calling `get_scene_info` through the MCP server and checking for a success envelope with the scene name, frame range, active camera, render engine, and object/collection information. Use the current parameter reference in [TOOLS.md](TOOLS.md) and honor the limits in [TOOL_PROGRESS.md](TOOL_PROGRESS.md).
 
 ## More Documentation
 
-- [AI_README.md](AI_README.md): first-use operating guide for an AI assistant using this MCP.
-- [SETUP.md](SETUP.md): detailed Windows, macOS, and Linux setup.
-- [TOOLS.md](TOOLS.md): complete MCP tool reference.
+- [SETUP.md](SETUP.md): installation and configuration for Windows, macOS, and Linux.
+- [TOOLS.md](TOOLS.md): all 168 tools and current parameters.
+- [TOOL_PROGRESS.md](TOOL_PROGRESS.md): batch history, verification figures, and known limits.
+- [AI_README.md](AI_README.md): first-use operating guide for an AI assistant.
+- [../CHANGELOG.md](../CHANGELOG.md): release history.

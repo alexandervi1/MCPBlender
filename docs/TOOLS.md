@@ -25,514 +25,276 @@ Error:
 
 Tool inputs are validated with Pydantic v2 before commands are sent to Blender. Vector fields use `[x, y, z]` unless noted. Color fields accept hex strings such as `"#ffcc33"` or RGBA arrays such as `[1.0, 0.8, 0.2, 1.0]`.
 
-## Asset Pipeline
+This reference covers the 168 tools published by blender-ai-mcp 1.1.0. Parameters match the live Pydantic input schemas from `build_registry(strict=True)`. The project is tested on Blender 5.3.1 only; other Blender versions are not tested. See [TOOL_PROGRESS.md](TOOL_PROGRESS.md) for known limits.
 
-These tools generate complete assets through curated, repeatable stages instead of issuing one primitive command at a time. They are the first layer for Tripo-style workflows: preset-driven generation, component metadata, materials, and automatic quality checks.
+This reference covers the 168 tools published by blender-ai-mcp 1.1.0. Parameters match the live Pydantic input schemas from `build_registry(strict=True)`. The project is tested on Blender 5.3.1 only; other Blender versions are not tested. See [TOOL_PROGRESS.md](TOOL_PROGRESS.md) for known limits.
 
-| Tool | Parameters | Result |
+This reference covers the 168 tools published by blender-ai-mcp 1.1.0. Parameters match the live Pydantic input schemas from `build_registry(strict=True)`. The project is tested on Blender 5.3.1 only; other Blender versions are not tested. See [TOOL_PROGRESS.md](TOOL_PROGRESS.md) for known limits.
+
+## Objects and Mesh Editing (29 tools)
+
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `create_lowpoly_asset` | `asset_type`, optional `name`, `collection`, `scale`, `quality_target`, `container_rows`, `container_tiers`, `include_crane`, `include_metadata`, `replace_existing` | Complete lowpoly asset, created objects, parent, pipeline stages, and quality report. |
+| `create_object` | `object_type` (required, string), `name` (optional, string or null, default=null), `location` (optional, array, default=[0.0, 0.0, 0.0]), `rotation` (optional, array, default=[0.0, 0.0, 0.0]), `scale` (optional, array, default=[1.0, 1.0, 1.0]) | Create a mesh primitive for new geometry when no specialized generator fits. Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `delete_object` | `name` (optional, string or null, default=null), `names` (optional, array or null, default=null), `selected` (optional, boolean, default=false) | Delete objects by name, names, or current selection; use exactly one target mode. Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `duplicate_object` | `name` (required, string), `new_name` (optional, string or null, default=null), `offset` (optional, array, default=[0.0, 0.0, 0.0]) | Duplicate an object and its data with a world-space offset. Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `move_object` | `name` (required, string), `location` (optional, array or null, default=null), `offset` (optional, array or null, default=null), `relative` (optional, boolean, default=false) | Move an object to an absolute or relative world-space location. Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `rotate_object` | `name` (required, string), `rotation` (required, array or array), `mode` (optional, string, default="euler"), `relative` (optional, boolean, default=false) | Rotate an object using Euler XYZ radians or quaternion (w, x, y, z), absolute or relative. Euler mode always applies XYZ order; relative rotations compose with the object's real orientation regardless of its prior rotation mode (XYZ, ZYX, QUATERNION, AXIS_ANGLE). Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `scale_object` | `name` (required, string), `scale` (required, array), `relative` (optional, boolean, default=false) | Scale an object on local axes, absolute or relative. Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `rename_object` | `name` (required, string), `new_name` (required, string) | Rename one object in the current file. Object transforms use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `list_objects` | (no parameters) | List all objects with transforms, visibility, and bounds; read-only query. Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `get_object_info` | `name` (required, string) | Inspect one object's mesh counts, modifiers, materials, and transforms; read-only query. Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `select_object` | `name` (required, string), `selected` (optional, boolean, default=true), `active` (optional, boolean, default=false) | Select or deselect one object and optionally make it active. Object transforms use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `join_objects` | `names` (required, array), `new_name` (optional, string or null, default=null) | Join two or more mesh objects into the first named object for combined geometry. Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `separate_object` | `name` (required, string), `method` (required, string) | Separate one mesh by loose parts, material, or selected elements. Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `set_object_visibility` | `name` (required, string), `viewport` (optional, boolean or null, default=null), `render` (optional, boolean or null, default=null) | Set viewport and/or render visibility for one object without deleting geometry. Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `parent_object` | `child` (required, string), `parent` (optional, string or null, default=null), `keep_transform` (optional, boolean, default=true) | Parent or unparent an object while preserving world or local transform; avoid cycles. Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `apply_transform` | `name` (required, string), `location` (optional, boolean, default=false), `rotation` (optional, boolean, default=false), `scale` (optional, boolean, default=true) | Bake location, rotation, and/or scale into one object's data; default applies scale only. Coordinates use X/Y/Z axes with Z up; distances are meters (Blender units) and rotations are radians. |
+| `enter_edit_mode` | `name` (optional, string or null, default=null) | Enter mesh edit mode on a named mesh object or the active mesh for manual topology work. Mesh coordinates and distances use local object-space meters (Blender units) on X/Y/Z axes with Z up; the object's world transform is not baked. |
+| `exit_edit_mode` | (no parameters) | Exit mesh edit mode back to OBJECT mode, committing edit-mode changes. Mesh coordinates and distances use local object-space meters (Blender units) on X/Y/Z axes with Z up; the object's world transform is not changed. |
+| `select_mesh_elements` | `name` (required, string), `element_type` (optional, string or null, default=null), `mode` (optional, string, default="indices"), `indices` (optional, array or null, default=null) | Select local mesh vertices, edges, or faces by explicit index list or all/none/invert before other mesh tools. Indices refer to local object-space data (meters; X/Y/Z axes with Z up); world transforms are not applied to indices or coordinates. |
+| `extrude` | `name` (required, string), `axis` (optional, array or null, default=null), `distance` (optional, number, default=1.0) | Extrude selected faces, edges, or vertices; use select_mesh_elements first. axis and distance are in local object-space meters along local X/Y/Z axes with Z up (world transforms are not applied to geometry), defaulting to local +Z by 1 m. |
+| `loop_cut` | `name` (required, string), `edge_index` (required, integer), `cuts` (optional, integer, default=1), `slide` (optional, number, default=0.0) | Insert cuts around a local mesh edge ring, optionally slid along ring edges. edge_index is a local mesh edge index, cuts is per-edge, and slide (-1..1) places new vertices in local object-space meters (X/Y/Z axes, Z up); world transforms are unchanged. |
+| `bevel` | `name` (required, string), `width` (required, number), `segments` (optional, integer, default=1), `affect` (optional, string, default="edges") | Bevel selected edges or vertices of one mesh; use select_mesh_elements first. width is a local object-space distance in meters (X/Y/Z axes with Z up), segments controls roundness, and affect chooses edges or vertices; the object's world transform is untouched. |
+| `subdivide` | `name` (required, string), `cuts` (optional, integer, default=1) | Subdivide selected faces/edges of one mesh; use select_mesh_elements first. cuts is the number of cuts per selected element; all geometry stays in local object-space meters (X/Y/Z axes with Z up) and the object transform is unchanged. |
+| `merge_vertices` | `name` (required, string), `method` (required, string), `distance` (optional, number or null, default=null) | Merge selected vertices of one mesh by local distance (meters, X/Y/Z axes with Z up) or to their center; select vertices first. distance applies only to by_distance and must be omitted for center; world transforms are not baked. |
+| `set_vertex_position` | `name` (required, string), `index` (required, integer), `position` (required, array) | Move one vertex by local mesh index to an explicit position in local object-space meters (X/Y/Z axes with Z up); the object's world transform is not modified. No selection is required. |
+| `knife_cut` | `name` (required, string), `points` (required, array) | Limited operation: freehand point-list knife cuts are not supported reliably in this background addon and return UnsupportedOperation. points are interpreted as local object-space XYZ meters (X/Y/Z axes, Z up); use loop_cut, subdivide, inset_faces, or execute_python with bmesh.ops.bisect_plane(plane_co=..., plane_no=...) instead. |
+| `inset_faces` | `name` (required, string), `thickness` (required, number), `depth` (optional, number, default=0.0) | Inset selected faces of one mesh; use select_mesh_elements first. thickness and depth are local object-space distances in meters (X/Y/Z axes with Z up) with depth along selected face normals; the object's world transform is untouched. |
+| `bridge_edge_loops` | `name` (required, string), `loop_a` (required, array), `loop_b` (required, array) | Bridge two explicit closed edge loops on one mesh; loop_a and loop_b are lists of local mesh edge indices (at least two each, matching edge counts). New faces use local object-space meters (X/Y/Z axes with Z up); no selection is required and world transforms are unchanged. |
+| `flip_normals` | `name` (required, string) | Reverse the normals of selected faces on one mesh; select faces with select_mesh_elements first. Normals are local mesh-space vectors on X/Y/Z axes with Z up; coordinates remain in local object-space meters and the object transform is unchanged. |
+| `recalculate_normals` | `name` (required, string), `outside` (optional, boolean, default=true) | Recalculate selected face normals consistently for one mesh; select faces first. outside=true points normals outward and false inward in local mesh space (X/Y/Z axes with Z up); mesh coordinates stay in local object-space meters and transforms are unchanged. |
 
-Supported `create_lowpoly_asset.asset_type` values:
+## Asset Pipeline (1 tools)
 
-```text
-cargo_ship, industrial_cargo_ship
-```
-
-## Modeling Core
-
-These tools are the recommended low-level layer for free-form modeling. Use them when the user asks for an object that is not covered by a predefined workflow.
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `create_primitive` | `type`, optional `name`, `location`, `rotation`, `size`, `radius`, `depth`, `bevel`, `segments`, `metadata` | Created primitive, bounds, and metadata. |
-| `create_curve_path` | `name`, `points`, optional `bevel_depth`, `cyclic`, `metadata` | Editable curve path. |
-| `create_pipe_along_path` | `name`, `points`, `radius`, optional `fill_caps`, `material_name`, `metadata` | Curve-based pipe/tube. |
-| `boolean_operation` | `target`, `cutter`, optional `operation`, `apply`, `keep_cutter`, `modifier_name` | Boolean modifier result. |
-| `bevel_edges` | `object_name`, `width`, optional `segments`, `affect`, `angle_limit`, `apply` | Bevel modifier result. |
-| `set_origin` | `object_name`, optional `mode`, `location` | Updated origin/pivot. |
-| `get_bounding_box` | `objects`, optional `include_children` | Per-object and combined bounds. |
-| `snap_to_ground` | `objects`, optional `ground_z`, `use_origin` | Objects moved to ground plane. |
-| `align_objects` | `objects`, `axis`, optional `mode`, `target` | Aligned object positions. |
-| `distribute_objects` | `objects`, `axis`, `spacing` or `start`/`end` | Evenly distributed objects. |
-| `duplicate_along_axis` | `object_name`, `count`, `offset`, optional `name_prefix`, `linked` | Created duplicate names. |
-| `create_component_group` | `name`, optional `children`, `collection`, `metadata` | Empty parent group with attached children. |
-| `set_object_metadata` | `objects`, `metadata`, optional `namespace`, `merge` | Stored semantic metadata. |
-| `find_objects` | Optional name/type/material/metadata/bounds filters | Matching objects. |
-| `validate_model` | Optional `objects`, overlap/floating/material checks | Quality issues and validity flag. |
+| `create_lowpoly_asset` | `asset_type` (optional, string, default="cargo_ship"), `name` (optional, string, default="CargoShip"), `collection` (optional, string or null, default=null), `scale` (optional, number, default=1.0), `quality_target` (optional, string, default="clean"), `container_rows` (optional, integer, default=2), `container_tiers` (optional, integer, default=2), `include_crane` (optional, boolean, default=true), `include_metadata` (optional, boolean, default=true), `replace_existing` (optional, boolean, default=true) | Create a complete lowpoly cargo_ship or industrial_cargo_ship preset with parent, components, materials, metadata and quality report. Asset scale and placement use world-space meters on X/Y/Z axes with Z up; generated mesh geometry is local to each object and components are parented in one collection. |
 
-Supported `create_primitive.type` values:
+## Modeling Core (17 tools)
 
-```text
-cube, box, beveled_box, plane, cylinder, cone, sphere, uv_sphere, icosphere,
-torus, wedge, capsule, pipe, column, panel, slab
-```
-
-Example:
-
-```json
-{
-  "tool": "create_primitive",
-  "params": {
-    "type": "beveled_box",
-    "name": "SciFi_Crate.Body",
-    "location": [0, 0, 0.6],
-    "size": [2.0, 1.2, 1.2],
-    "bevel": 0.06,
-    "metadata": {
-      "asset": "SciFi_Crate",
-      "role": "body",
-      "editable": true
-    }
-  }
-}
-```
-
-Example validation pass:
-
-```json
-{
-  "tool": "validate_model",
-  "params": {
-    "objects": ["SciFi_Crate.Body"],
-    "check_overlaps": true,
-    "check_floating": true,
-    "check_missing_materials": true
-  }
-}
-```
-
-## Reference Modeling
-
-Use this layer when accuracy matters. It lets the AI work against images, landmarks, orthographic views, and silhouette bounds instead of guessing proportions.
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `import_reference_image` | `image_path`, optional `name`, `view`, `location`, `scale`, `opacity`, `locked` | Reference image plane. |
-| `setup_reference_planes` | optional `front`, `side`, `top`, `scale`, `opacity`, `collection` | Front/side/top reference setup. |
-| `lock_reference` | `objects`, optional `locked`, `hide_select` | Locked reference state. |
-| `set_landmark` | `name`, `location`, optional `target_object`, `category`, `metadata` | Stored landmark empty. |
-| `get_landmarks` | optional `names`, `category`, `target_object` | Landmark list. |
-| `measure_between_landmarks` | `a`, `b` | Distance and vector. |
-| `align_object_to_landmarks` | `object_name`, `source_landmark`, `target_landmark`, optional `scale_to_distance` | Object moved/scaled by landmarks. |
-| `calibrate_reference_scale` | `landmark_a`, `landmark_b`, `real_distance`, optional `objects` | Reference scale factor. |
-| `render_orthographic_view` | `view`, optional `camera_name`, `output_path`, `resolution`, `ortho_scale`, `render` | Review camera/render output. |
-| `compare_silhouette_bounds` | `objects`, `expected_min`, `expected_max`, optional `tolerance` | Bounds match score. |
+| `create_primitive` | `type` (required, string), `name` (optional, string or null, default=null), `location` (optional, array, default=[0.0, 0.0, 0.0]), `rotation` (optional, array, default=[0.0, 0.0, 0.0]), `size` (optional, array, default=[1.0, 1.0, 1.0]), `radius` (optional, number or null, default=null), `depth` (optional, number or null, default=null), `bevel` (optional, number, default=0.0), `segments` (optional, integer, default=24), `metadata` (optional, object) | Create a configurable primitive (cube, box, plane, cylinder, cone, sphere, torus, wedge, capsule, pipe, panel, slab) with transform, optional bevel and metadata. Coordinates are world-space meters on X/Y/Z axes with Z up; rotations are radians and the mesh origin is centered on its local bounds. Torus matches size by default; explicit radius overrides radial dimensions (outer radius) and explicit depth overrides vertical size. |
+| `create_curve_path` | `name` (required, string), `points` (required, array), `bevel_depth` (optional, number, default=0.0), `cyclic` (optional, boolean, default=false), `metadata` (optional, object) | Create an editable polyline curve path from points for cables, roads, or guides. Points are world-space XYZ coordinates in meters (X/Y/Z axes, Z up), bevel_depth is a radius in meters, and cyclic closes the path. |
+| `create_pipe_along_path` | `name` (required, string), `points` (required, array), `radius` (required, number), `fill_caps` (optional, boolean, default=true), `material_name` (optional, string or null, default=null), `metadata` (optional, object) | Create a pipe or tube curve along a point path with radius, optional filled caps and material. Points use world-space meters on X/Y/Z axes with Z up; radius and bevel_depth are in meters and local origin is at world origin. |
+| `boolean_operation` | `target` (required, string), `cutter` (required, string), `operation` (optional, string, default="DIFFERENCE"), `apply` (optional, boolean, default=true), `keep_cutter` (optional, boolean, default=false), `modifier_name` (optional, string, default="MCP_Boolean") | Run a Boolean UNION, DIFFERENCE, or INTERSECT between two mesh objects, optionally applying it and removing the cutter. Objects use local mesh space with transforms in world-space meters on X/Y/Z axes with Z up. |
+| `bevel_edges` | `object_name` (required, string), `width` (required, number), `segments` (optional, integer, default=2), `affect` (optional, string, default="EDGES"), `angle_limit` (optional, number or null, default=null), `apply` (optional, boolean, default=false), `modifier_name` (optional, string, default="MCP_Bevel") | Add an editable Bevel modifier or apply a bevel to one mesh's selected edges/vertices. Width is in local object-space meters, angle_limit is radians, coordinates use X/Y/Z axes with Z up and the object transform is world-space. |
+| `set_origin` | `object_name` (required, string), `mode` (optional, string, default="GEOMETRY"), `location` (optional, array or null, default=null) | Change an object's origin/pivot without moving visible geometry; modes target world-space bounds center, center of mass, cursor, or world origin in meters on X/Y/Z axes with Z up and isolate the target selection. |
+| `get_bounding_box` | `objects` (required, array), `include_children` (optional, boolean, default=true) | Return world-space AABB bounds for one or more objects, optionally including children. Results are global coordinates in meters on X/Y/Z axes with Z up; this read-only query preserves mode and selection. |
+| `snap_to_ground` | `objects` (required, array), `ground_z` (optional, number, default=0.0), `use_origin` (optional, boolean, default=false) | Snap one or more objects so their world-space lowest bounds or origins rest on ground_z. Positions are global meters on X/Y/Z axes with Z up; transforms are updated in world space while preserving rotation and scale. |
+| `align_objects` | `objects` (required, array), `axis` (optional, string, default="Z"), `mode` (optional, string, default="MIN"), `target` (optional, number or null, default=null) | Align two or more objects by world-space bounds MIN, CENTER, MAX or ORIGIN along one axis; target is a global coordinate in meters on X/Y/Z axes with Z up and parented children are handled in world space. |
+| `distribute_objects` | `objects` (required, array), `axis` (optional, string, default="X"), `spacing` (optional, number or null, default=null), `start` (optional, number or null, default=null), `end` (optional, number or null, default=null) | Distribute objects evenly along one axis using world-space bounding-box gaps (spacing) or origin positions from start to end. Distances are global meters on X/Y/Z axes with Z up. |
+| `duplicate_along_axis` | `object_name` (required, string), `count` (required, integer), `offset` (required, array), `name_prefix` (optional, string or null, default=null), `linked` (optional, boolean, default=false) | Duplicate an object count times with a world-space offset in meters along X/Y/Z axes with Z up; copies preserve source transform, collections and parenting, with linked or independent mesh data. |
+| `create_component_group` | `name` (required, string), `children` (optional, array), `collection` (optional, string or null, default=null), `metadata` (optional, object) | Create an EMPTY parent group and attach child objects while preserving their world transforms. Positions are global meters on X/Y/Z axes with Z up; the group can live in a named collection with metadata. |
+| `set_object_metadata` | `objects` (required, array), `metadata` (required, object), `namespace` (optional, string, default="mcp"), `merge` (optional, boolean, default=true) | Attach or replace JSON-like semantic metadata under a namespace on objects for later find_objects/validate queries. Metadata is unitless and object transforms remain in world-space meters on X/Y/Z axes with Z up. |
+| `find_objects` | `name_contains` (optional, string or null, default=null), `object_type` (optional, string or null, default=null), `material_name` (optional, string or null, default=null), `metadata` (optional, object or null, default=null), `within_bounds` (optional, array or null, default=null), `limit` (optional, integer, default=100) | Find objects by name substring, type, material, metadata, or center within world bounds. Bounds are global meters on X/Y/Z axes with Z up; this read-only query preserves mode, selection and active object. |
+| `validate_model` | `objects` (optional, array or null, default=null), `check_overlaps` (optional, boolean, default=true), `check_floating` (optional, boolean, default=true), `check_missing_materials` (optional, boolean, default=true), `ground_z` (optional, number, default=0.0), `tolerance` (optional, number, default=0.001) | Check mesh objects for world-space bounds overlap, floating above ground_z, and missing materials. Distances use global meters on X/Y/Z axes with Z up; the read-only report preserves mode and selection. |
+| `setup_subdivision_modeling` | `object_name` (required, string), `levels` (optional, integer, default=2), `render_levels` (optional, integer, default=3), `angle_limit` (optional, number, default=40.0), `crease_weight` (optional, number, default=1.0) | Set up an editable non-destructive Subdivision Surface modifier on a mesh and crease sharp edges. Angle_limit is degrees, crease weight is unitless, coordinates are local meters on X/Y/Z axes with Z up, and the object's world transform is preserved without applying the modifier. |
+| `remesh_for_sculpting` | `object_name` (required, string), `remesh_type` (optional, string, default="VOXEL"), `voxel_size` (optional, number, default=0.05), `target_faces` (optional, integer, default=3000), `use_symmetry` (optional, boolean, default=true), `preserve_sharp` (optional, boolean, default=true) | Destructively remesh one mesh with VOXEL or QUADRIFLOW and leave the applied result editable for sculpting (no modifier retained). Voxel_size uses local object-space meters, target_faces is a count, axes are X/Y/Z with Z up, and object transforms remain world-space meters. |
 
-## Hard-Surface Modeling
+## Reference Modeling (10 tools)
 
-Use these for robots, vehicles, props, weapons, machines, devices, furniture, and architectural details.
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `create_rounded_box` | `name`, optional `location`, `size`, `bevel`, `segments`, `material_name`, `metadata` | Rounded box object. |
-| `create_tapered_cylinder` | `name`, `radius_bottom`, `radius_top`, `depth`, optional `location`, `vertices`, `bevel`, `material_name` | Tapered cylinder. |
-| `create_capsule_segment` | `name`, `radius`, `length`, optional `axis`, `location`, `material_name` | Capsule parts. |
-| `create_panel_seam` | `name`, `location`, `size`, optional `target_name`, `orientation`, `material_name` | Panel seam strip. |
-| `create_ring_joint` | `name`, `location`, `major_radius`, `minor_radius`, optional `orientation`, `material_name` | Ring/torus joint. |
-| `create_slot_cut` | `target`, `location`, `size`, optional `name`, `apply`, `keep_cutter` | Boolean slot cut. |
-| `add_screw_array` | `points`, optional `name_prefix`, `radius`, `depth`, `material_name` | Screw/bolt head objects. |
-| `add_vent_grille` | `name`, `location`, `slat_count`, `slat_size`, `spacing`, optional `axis`, `material_name` | Vent slats. |
-| `apply_weighted_normals` | `objects`, optional `keep_sharp`, `weight` | Weighted normals modifiers. |
-| `add_support_loops` | `object_name`, `width`, optional `segments`, `apply` | Support-loop style bevel. |
+| `import_reference_image` | `image_path` (required, string), `name` (optional, string or null, default=null), `view` (optional, string, default="FRONT"), `location` (optional, array, default=[0.0, 0.0, 0.0]), `scale` (optional, number, default=1.0), `opacity` (optional, number, default=0.45), `locked` (optional, boolean, default=true) | Import or reuse a marked image reference plane in world coordinates (location in meters). Preserves image aspect ratio in the plane dimensions, applies opacity to the material, supports FRONT/SIDE/TOP/BACK/CUSTOM axes, validates existing image files before touching the scene, honors locked (false makes it selectable), never overwrites same-named user objects and reuses marked objects/materials/images on repeat. |
+| `setup_reference_planes` | `front` (optional, string or null, default=null), `side` (optional, string or null, default=null), `top` (optional, string or null, default=null), `scale` (optional, number, default=5.0), `opacity` (optional, number, default=0.45), `collection` (optional, string, default="References") | Create/reuse marked front, side and top image reference planes in a marked collection. Validates that all provided files exist before creating any plane (transactional: a missing file leaves zero planes/data), preserves per-image aspect ratio and opacity in meters, avoids overwriting user collections/objects and reuses planes on repeat. |
+| `lock_reference` | `objects` (required, array), `locked` (optional, boolean, default=true), `hide_select` (optional, boolean, default=true) | Lock or unlock reference objects: validates all names before changing any object so a missing name leaves every object untouched; locked=true applies transform locks and hide_select, locked=false unlocks all and makes objects selectable. Null uses defaults. |
+| `set_landmark` | `name` (required, string), `location` (required, array), `target_object` (optional, string or null, default=null), `category` (optional, string, default="default"), `metadata` (optional, object), `create_empty` (optional, boolean, default=true) | Create or reuse a marked logical landmark stored in world coordinates (meters), even when the marker object has a parent. Validates target_object exists before changes, never overwrites same-named user objects, reuses marked landmarks on repeat, stores category/metadata/target and honors create_empty=true to unhide a previously hidden marker (false hides it). |
+| `get_landmarks` | `names` (optional, array or null, default=null), `category` (optional, string or null, default=null), `target_object` (optional, string or null, default=null) | Query marked landmarks with optional name/category/target_object filters, returning world-space locations in meters even for parented markers. This is a read-only query: it changes nothing in the scene, selection, active object, frame or edit mode. |
+| `measure_between_landmarks` | `a` (required, string), `b` (required, string) | Measure the world-space distance in meters and vector between two marked landmarks using matrix_world, including when landmarks or parents are rotated/scaled. Missing landmarks give LandmarkNotFound; the query changes nothing in the scene. |
+| `align_object_to_landmarks` | `object_name` (required, string), `source_landmark` (required, string), `target_landmark` (required, string), `scale_to_distance` (optional, array or null, default=null) | Move an object in world space by target_landmark_world - source_landmark_world (works under rotated/scaled parents without adding a world delta to local location) and optionally uniformly scale around its moved world origin so its largest evaluated world dimension equals the scale_to_distance landmark distance in meters. Same/zero distance pairs error without changing transforms or leaving zero scale. |
+| `calibrate_reference_scale` | `landmark_a` (required, string), `landmark_b` (required, string), `real_distance` (required, number), `objects` (optional, array or null, default=null) | Scale marked references (or an explicit non-empty objects list) by real_distance / measured world landmark distance in meters. Zero measured distance and explicit empty objects error without scaling; landmarks are anchors and do not move (response states landmarks_moved=false and that measured landmark distance is unchanged). Repeating the same calibration skips rescaling with applied=false and a warning; null objects calibrates all marked references. |
+| `render_orthographic_view` | `view` (optional, string, default="FRONT"), `camera_name` (optional, string, default="Reference_Ortho_Camera"), `output_path` (optional, string or null, default=null), `resolution` (optional, array, default=[1024.0, 1024.0]), `ortho_scale` (optional, number or null, default=null), `render` (optional, boolean, default=false) | Create/reuse a marked orthographic review camera for FRONT/SIDE/TOP/BACK views, centered and clipped around evaluated world model bounds (far or >10m models remain visible). ortho_scale omitted/null auto-fits visible bounds with a 6% margin per side for the view and resolution aspect and returns the used value plus clip_start/clip_end; an explicit ortho_scale is respected and warns if projected corners crop the model. Never converts or overwrites a user camera with the same name. render=true uses batch 9 render helpers, verifies the output file/resolution and restores active camera, resolution, output path/settings, selection, active object and frame; render=false documents persistent changes in persistent_changes (active camera, resolution_x/y and optional output_path). |
+| `compare_silhouette_bounds` | `objects` (required, array), `expected_min` (required, array), `expected_max` (required, array), `tolerance` (optional, number, default=0.05) | Compare combined world-space evaluated mesh/modifier bounds (matrix_world, not raw local bounds) against expected_min/expected_max in meters with a non-negative tolerance. Inverted min/max and negative tolerance error with InvalidParams; this is a pure validation and changes nothing. |
 
-## Material Pro
+## Hard-Surface Modeling (10 tools)
 
-Use this layer for stronger look development than flat colors.
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `create_pbr_material` | `name`, optional `base_color`, `metallic`, `roughness`, `specular`, `alpha`, `texture_paths` | Principled PBR material. |
-| `create_toon_material` | `name`, `base_color`, optional `shadow_color`, `levels`, `roughness` | Toon material. |
-| `create_procedural_material` | `name`, `base_color`, `secondary_color`, optional `pattern`, `scale`, `strength` | Noise/procedural material. |
-| `add_edge_wear` | `material_name`, optional `amount`, `color` | Edge-wear metadata/node marker. |
-| `assign_material_by_name` | `objects`, `material_name` | Material assignment. |
-| `create_decal` | `name`, optional `target_object`, `image_path`, `text`, `location`, `size`, `color` | Decal plane or text. |
-| `add_outline_modifier` | `objects`, optional `thickness`, `edge_color` | Toon outline helper. |
-| `apply_material_variation` | `objects`, `source_material`, optional `variation_prefix`, `hue_shift`, `roughness_jitter` | Material variants. |
+| `create_rounded_box` | `name` (required, string), `location` (optional, array, default=[0.0, 0.0, 0.0]), `size` (optional, array, default=[1.0, 1.0, 1.0]), `bevel` (optional, number, default=0.05), `segments` (optional, integer, default=3), `material_name` (optional, string or null, default=null), `metadata` (optional, object) | Create a rounded hard-surface box with editable Bevel and Weighted Normal modifiers. Location and size are world-space meters on X/Y/Z axes with Z up; bevel width and segments use local object space and material is resolved before geometry changes. |
+| `create_tapered_cylinder` | `name` (required, string), `location` (optional, array, default=[0.0, 0.0, 0.0]), `radius_bottom` (required, number), `radius_top` (required, number), `depth` (required, number), `vertices` (optional, integer, default=48), `bevel` (optional, number, default=0.0), `material_name` (optional, string or null, default=null) | Create a tapered cylinder/frustum with bottom/top radii, depth and vertices. Center location is world-space meters on X/Y/Z axes with Z up; radii/depth are local meters, optional bevel is editable, and material is validated before creation. |
+| `create_capsule_segment` | `name` (required, string), `location` (optional, array, default=[0.0, 0.0, 0.0]), `radius` (required, number), `length` (required, number), `axis` (optional, string, default="Z"), `material_name` (optional, string or null, default=null) | Create a capsule body plus two cap objects centered at a world-space location in meters along the selected X/Y/Z axis with Z up. Radius and length are world meters; each part has local mesh coordinates and the optional material is validated first. |
+| `create_panel_seam` | `target_name` (optional, string or null, default=null), `name` (required, string), `location` (required, array), `size` (required, array), `orientation` (optional, array, default=[0.0, 0.0, 0.0]), `seam_width` (optional, number, default=0.02), `material_name` (optional, string or null, default=null) | Create a thin raised/inset panel seam strip with optional parent target. Location, size and orientation are world-space meters/radians on X/Y/Z axes with Z up; seam_width adjusts local Y thickness in meters and the parent keeps the seam world position. |
+| `create_ring_joint` | `name` (required, string), `location` (required, array), `major_radius` (required, number), `minor_radius` (required, number), `orientation` (optional, array, default=[0.0, 0.0, 0.0]), `material_name` (optional, string or null, default=null) | Create an editable torus ring joint at a world-space location in meters on X/Y/Z axes with Z up. Major/minor radii and mesh coordinates are local meters, orientation is in Euler radians, and the optional material is validated before creation. |
+| `create_slot_cut` | `target` (required, string), `name` (optional, string, default="Slot_Cutter"), `location` (required, array), `size` (required, array), `apply` (optional, boolean, default=true), `keep_cutter` (optional, boolean, default=false) | Cut a rectangular slot in a mesh target using a Boolean DIFFERENCE with a temporary cutter centered in world-space meters on X/Y/Z axes with Z up. Apply=true performs a real volume cut and removes the cutter unless keep_cutter; apply=false only creates the cutter helper without modifying the target. |
+| `add_screw_array` | `name_prefix` (optional, string, default="Screw"), `points` (required, array), `radius` (optional, number, default=0.08), `depth` (optional, number, default=0.035), `material_name` (optional, string or null, default=null) | Place screw/bolt heads (cylinder plus slot) at world-space XYZ points in meters on X/Y/Z axes with Z up; heads are world-Z aligned with radius/depth in meters, and material is validated before any object is created. |
+| `add_vent_grille` | `name` (required, string), `location` (required, array), `slat_count` (required, integer), `slat_size` (required, array), `spacing` (required, number), `axis` (optional, string, default="X"), `material_name` (optional, string or null, default=null) | Create repeated world-aligned vent slats centered at a world-space location in meters on X/Y/Z axes with Z up. slat_count/spacing/slat_size control the local boxes and distribution axis (X/Y/Z); optional material is validated before creation. |
+| `apply_weighted_normals` | `objects` (required, array), `keep_sharp` (optional, boolean, default=true), `weight` (optional, integer, default=50) | Add editable Weighted Normal modifiers to named geometry objects for clean hard-surface shading. keep_sharp and weight tune each modifier; object transforms stay in world-space meters on X/Y/Z axes with Z up and mesh coordinates stay local. |
+| `add_support_loops` | `object_name` (required, string), `width` (required, number), `segments` (optional, integer, default=1), `apply` (optional, boolean, default=false) | Add a support-loop style Bevel modifier to one mesh (or apply the bevel into local mesh data). width is local meters, segments 1-8, axes follow X/Y/Z with Z up, and the object world transform is preserved in meters. |
 
-## Quality Validation
+## Material Pro (8 tools)
 
-Use these tools after blockout, after detailing, and before final render/export.
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `validate_scene_quality` | optional `objects`, `checks`, `ground_z`, `tolerance`, `max_vertices` | Quality issue list. |
-| `detect_overlaps` | optional `objects`, `ignore_touching`, `tolerance`, `limit` | Bounds overlaps. |
-| `validate_symmetry` | `left_objects`, `right_objects`, optional `axis`, `tolerance` | Symmetry score/issues. |
-| `check_scale_consistency` | `objects`, `min_dimensions` and/or `max_dimensions` | Scale issues. |
-| `generate_quality_report` | optional `objects`, `include_counts`, `include_materials`, `include_collections`, `include_issues` | Scene report. |
-| `suggest_model_improvements` | optional `objects`, `target_quality` | Suggested next actions. |
+| `create_pbr_material` | `name` (required, string), `base_color` (optional, string or array or array, default="#ffffff"), `metallic` (optional, number, default=0.0), `roughness` (optional, number, default=0.5), `specular` (optional, number, default=0.5), `alpha` (optional, number, default=1.0), `normal_strength` (optional, number, default=1.0), `texture_paths` (optional, object) | Create or update a PBR material with Principled values and optional texture_paths channel maps (base_color, diffuse, normal/normal_map, roughness, metallic, emission, displacement, alpha) in meters/local units. Color maps are sRGB, normal/roughness/metallic/displacement/alpha maps are Non-Color; normal uses a Normal Map node and emission/displacement/alpha connect to their Principled/Output sockets. Use create_material for a plain shader or setup_pbr_material for a legacy channel-map helper; unknown texture_paths keys are rejected listing valid keys. |
+| `create_toon_material` | `name` (required, string), `base_color` (required, string or array or array), `shadow_color` (optional, string or array or array or null, default=null), `levels` (optional, integer, default=3), `roughness` (optional, number, default=0.55) | Create or update a toon/cel-shaded material with a Diffuse->ShaderToRGB->color ramp chain feeding Principled Base Color. levels (2..8) sets the color ramp step count and shadow_color sets the shadow ramp color; sRGB hex converts to linear RGB. Use create_pbr_material for realistic PBR surfaces or create_material for a simple shader. |
+| `create_procedural_material` | `name` (required, string), `base_color` (required, string or array or array), `secondary_color` (optional, string or array or array, default="#222222"), `pattern` (optional, string, default="noise"), `scale` (optional, number, default=18.0), `strength` (optional, number, default=0.25) | Create or update a procedural material whose pattern (noise, marble, brushed_metal, concrete, plastic) builds a distinct tree: noise is isotropic Noise Texture detail 8 roughness 0.65; marble is diagonal Wave BANDS distortion 4; brushed_metal is anisotropic stretched Noise mapping (metallic 0.85, roughness 0.3); concrete is Voronoi F1 roughness 0.85; plastic is Layer Weight Fresnel blend 0.35 roughness 0.2. scale sets Mapping feature size (meters per unit), strength sets Bump strength, base_color and secondary_color drive ColorRamp (sRGB hex converts to linear RGB). Use create_pbr_material for image-map PBR materials instead. |
+| `add_edge_wear` | `material_name` (required, string), `amount` (optional, number, default=0.2), `color` (optional, string or array or array, default="#d8d0b8") | Add or replace an edge wear node setup in an existing Principled material using Geometry Pointiness -> ColorRamp -> Mix on Base Color, controlled by amount (0..1) and wear color in meters/local material space (sRGB hex converts to linear RGB). Repeating the call is idempotent (does not chain wear), preserves user nodes, and errors clearly without changes if the material has no Principled BSDF. |
+| `assign_material_by_name` | `objects` (required, array), `material_name` (required, string) | Assign one existing material to multiple objects by replacing each object's material slots with that material and resetting mesh face material indices to slot 0 (material/local slot indices); validates every object before changing any, and reports shared mesh objects affected by the shared data. Use assign_material for per-face partial assignment. |
+| `create_decal` | `name` (required, string), `target_object` (optional, string or null, default=null), `image_path` (optional, string or null, default=null), `text` (optional, string or null, default=null), `location` (optional, array, default=[0.0, 0.0, 0.0]), `size` (optional, array, default=[1.0, 0.35]), `color` (optional, string or array or array, default="#ffffff") | Create or update a decal plane, text decal, or image decal with material at a world-space location in meters (X/Y/Z axes, Z up); image_path creates an sRGB texture material, text creates a FONT object, and with neither a colored plane is made. target_object parents the decal while preserving world location and orientation (even on a rotated target). Repeating updates the same decal/material without duplicates. |
+| `add_outline_modifier` | `objects` (required, array), `thickness` (optional, number, default=0.025), `edge_color` (optional, string or array or array, default="#000000") | Add or replace an inverted-hull Solidify outline modifier on mesh objects: thickness in meters (local Solidify units, >0), flip normals (use_flip_normals), and a dedicated outline material slot for edge_color (sRGB hex converts to linear RGB). The main material and face indices remain unchanged; shared mesh material slots affect all linked objects and are reported. Use apply_weighted_normals or add_support_loops for surface shading instead. |
+| `apply_material_variation` | `objects` (required, array), `source_material` (required, string), `variation_prefix` (optional, string, default="Var"), `hue_shift` (optional, number, default=0.0), `roughness_jitter` (optional, number, default=0.05) | Create or reuse deterministic per-object material variations copied from source_material, applying hue_shift (turns) to the linear color and roughness_jitter (0..1) around the source Principled Roughness, named with variation_prefix. The original material is never changed, repeated calls reuse the same variation materials, and shared mesh data effects are reported. |
 
-## Objects
+## Quality Validation (7 tools)
 
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `create_object` | `object_type`, optional `name`, `location`, `rotation`, `scale` | Created object summary with name, Blender type, transform, dimensions. |
-| `delete_object` | `name` or `names`, optional `selection` | Deleted object names. |
-| `duplicate_object` | `name`, optional `new_name`, `offset` | New duplicate object summary. |
-| `move_object` | `name`, `location`, optional `relative` | Updated location. |
-| `rotate_object` | `name`, `rotation`, optional `mode`, `relative` | Updated rotation. |
-| `scale_object` | `name`, `scale`, optional `relative` | Updated scale. |
-| `rename_object` | `name`, `new_name` | Old and new names. |
-| `list_objects` | Optional filters such as `type`, `visible_only` | Objects with type, location, visibility, collection. |
-| `get_object_info` | `name` | Vertices, faces, modifiers, materials, dimensions, transform. |
-| `select_object` | `name` or `names`, optional `selected`, `active` | Selection state. |
-| `join_objects` | `names`, optional `new_name` | Joined object summary. |
-| `separate_object` | `name`, `method` (`loose_parts`, `material`, `selection`) | Created object names. |
-| `set_object_visibility` | `name`, optional `viewport`, `render` | Visibility state. |
-| `parent_object` | `child`, `parent`, optional `keep_transform` | Parent relationship summary. |
-| `apply_transform` | `name`, booleans `location`, `rotation`, `scale` | Applied transform flags. |
+| `validate_scene_quality` | `objects` (optional, array or null, default=null), `checks` (optional, array or null), `ground_z` (optional, number, default=0.0), `tolerance` (optional, number, default=0.001), `max_vertices` (optional, integer, default=100000) | Run read-only quality checks over all mesh objects or an explicit non-empty objects list. Null/omitted checks runs ALL valid checks (overlaps, floating, missing_materials, missing_metadata, bad_names, unapplied_scale, high_poly, no_parent, thin_geometry); unknown checks error listing valid names. World-space bounds include matrix_world and modifiers; the validation changes nothing in the scene. |
+| `detect_overlaps` | `objects` (optional, array or null, default=null), `ignore_touching` (optional, boolean, default=true), `tolerance` (optional, number, default=0.001), `limit` (optional, integer, default=200) | Detect world-space axis-aligned bounding box overlaps using evaluated bounds (matrix_world and modifiers). This compares bounding boxes, NOT meshes/triangles (conservative; explained in the response). limit is exact and truncated is true only when more results exist; ignore_touching and tolerance are validated; read-only query. |
+| `validate_symmetry` | `left_objects` (required, array), `right_objects` (required, array), `axis` (optional, string, default="X"), `tolerance` (optional, number, default=0.05) | Validate left/right object pairs using world-space evaluated bounds. Requires left_objects and right_objects to have the same length (errors otherwise). axis X/Y/Z selects the mirror plane X=0/Y=0/Z=0 and also checks the other two center axes and dimensions; the response documents axis and symmetry_plane. Read-only validation changes nothing. |
+| `check_scale_consistency` | `objects` (optional, array or null, default=null), `min_dimensions` (optional, array or null, default=null), `max_dimensions` (optional, array or null, default=null) | Check world-space evaluated dimensions (parent transforms and modifiers included) of selected objects against optional min_dimensions/max_dimensions ranges in meters. Empty object lists, invalid vectors and min > max error; read-only validation changes nothing in the scene. |
+| `generate_quality_report` | `objects` (optional, array or null, default=null), `include_counts` (optional, boolean, default=true), `include_materials` (optional, boolean, default=true), `include_collections` (optional, boolean, default=true), `include_issues` (optional, boolean, default=true) | Generate a read-only quality report; each include_* flag adds or removes its section (type_counts, materials, collections, quality). The objects list is respected in every section including collection object counts. Null flags use true; empty objects lists error; validation changes nothing in the scene. |
+| `suggest_model_improvements` | `objects` (optional, array or null, default=null), `target_quality` (optional, string, default="production") | Run validate_scene_quality with all checks and return suggestions: each suggestion is either 'Detected issue <Type>: ...' tied to an actual detected problem or 'General: ...'. target_quality (draft/clean/production) genuinely changes general advice. Read-only query over all meshes or an explicit non-empty objects list; changes nothing. |
+| `polish_topology` | `objects` (optional, array or null, default=null), `merge_distance` (optional, number, default=0.0001), `remove_loose_edges` (optional, boolean, default=true), `keep_sharp` (optional, boolean, default=true), `auto_smooth_angle` (optional, number, default=30.0) | Validate ALL target mesh objects before touching any, then merge doubles by merge_distance (local meters) and optionally remove loose edges/vertices only when remove_loose_edges=true (false preserves loose vertices/edges). Preserves object transforms/origin/visual position, UVs, materials, vertex groups, modifiers, children, hidden state, shape keys and custom normals: topology cleanup is skipped and reported with warnings when shape keys or custom normals must be preserved. Adds/reuses a marked Weighted Normal modifier with keep_sharp; auto_smooth_angle in degrees marks sharp edges. Shared meshes report all other affected objects. Returns vertices and faces before/after; executor wraps the whole operation in one undo step. |
 
-Supported `create_object.object_type` values: `cube`, `sphere`, `cylinder`, `cone`, `torus`, `plane`, `monkey`, `icosphere`, `uv_sphere`.
+## Materials (13 tools)
 
-Example:
-
-```json
-{
-  "tool": "create_object",
-  "params": {
-    "object_type": "cube",
-    "name": "HeroCube",
-    "location": [0, 0, 1],
-    "rotation": [0, 0, 0],
-    "scale": [2, 2, 2]
-  }
-}
-```
-
-## Mesh Editing
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `enter_edit_mode` | `name` | Active object and mode. |
-| `exit_edit_mode` | Optional `name` | Active object and mode. |
-| `select_mesh_elements` | `name`, `element_type`, `mode`, optional `indices` | Selection count. |
-| `extrude` | `name`, optional `axis`, `distance`, `along_normal` | New element summary. |
-| `loop_cut` | `name`, `edge_index`, optional `cuts`, `slide` | Added loop count. |
-| `bevel` | `name`, `width`, optional `segments`, `affect` | Modified element count. |
-| `subdivide` | `name`, optional `cuts` | Modified face count. |
-| `merge_vertices` | `name`, `method`, optional `distance` | Merged vertex count. |
-| `set_vertex_position` | `name`, `index`, `position` | Updated vertex coordinates. |
-| `knife_cut` | `name`, `points` | Cut summary. |
-| `inset_faces` | `name`, `thickness`, optional `depth` | Inset face count. |
-| `bridge_edge_loops` | `name`, `loop_a`, `loop_b` | Created face count. |
-| `flip_normals` | `name` | Affected face count. |
-| `recalculate_normals` | `name`, optional `outside` | Affected face count. |
+| `create_material` | `material_name` (required, string), `base_color` (optional, string or array or array, default="#ffffff"), `metallic` (optional, number, default=0.0), `roughness` (optional, number, default=0.5), `specular` (optional, number, default=0.5), `alpha` (optional, number, default=1.0), `use_nodes` (optional, boolean, default=true) | Create or update a Principled BSDF material with metallic, roughness, specular and alpha; use for a new simple material. Colors accept #RGB/#RGBA/#RRGGBB/#RRGGBBAA or RGB/RGBA tuples in 0..1; hex is sRGB converted to linear RGB (alpha unchanged) while tuples are linear already. Unlike create_glass_material or setup_pbr_material, this only creates the base shader. |
+| `assign_material` | `material_name` (required, string), `object_name` (required, string), `face_indices` (optional, array or null, default=null) | Assign a material to an object's material slot, or to specific face indices on a mesh; reports slots and shared mesh impact. Use after create_material to apply colors/shading, not to edit shader values. Shared mesh data warns and lists affected objects. |
+| `list_materials` | `include_nodes` (optional, boolean, default=false), `include_unused` (optional, boolean, default=true) | Read-only list of scene materials with users and optional node summaries; filter unused materials with include_unused=false and request nodes/links with include_nodes=true. Use get_material_info for one material's Principled values, links and users. |
+| `delete_material` | `material_name` (required, string) | Delete one material by name; when in use, returns the list of object users in used_by and a warning, and removes nothing else (objects and meshes remain). Use set_material_color or assign_material to modify instead of deleting. |
+| `set_material_color` | `material_name` (required, string), `color` (required, string or array or array), `duplicate_if_shared` (optional, boolean, default=false), `object_name` (optional, string or null, default=null) | Set a material's Base Color using #RGB/#RGBA/#RRGGBB/#RRGGBBAA or RGB/RGBA tuples in 0..1; hex is sRGB converted to linear RGB (alpha unchanged) while numeric tuples are linear already. Reports affected objects for shared materials and can duplicate_if_shared into a unique copy for object_name. |
+| `set_material_property` | `material_name` (required, string), `property_name` (required, string), `value` (required, string or integer or number or boolean or array or object or null), `node_name` (optional, string or null, default=null) | Set one validated Principled BSDF input socket, node property or material property by name and return old/new values; validates color formats, 0..1 ranges and enum options. Use for shader values after creation, not for assigning materials to objects. |
+| `create_emission_material` | `material_name` (required, string), `color` (optional, string or array or array, default="#ffffff"), `strength` (optional, number, default=1.0) | Create or update an emissive material with Principled BSDF Emission Color and Emission Strength (Blender 5.3 socket names), passing color/strength and keeping a legacy Emission node for compatibility. Rebuilding an existing material warns in warnings with any user node names it replaces. Use create_material for non-emissive surfaces. |
+| `create_glass_material` | `material_name` (required, string), `color` (optional, string or array or array, default="#ffffff"), `ior` (optional, number, default=1.45), `roughness` (optional, number, default=0.0), `transmission` (optional, number, default=1.0) | Create or update a glass material using Blender 5.3 Principled IOR, Transmission Weight and Glass Roughness with optional RGBA tint/alpha. Rebuilding an existing material warns in warnings with any user node names it replaces. Use create_material for opaque surfaces; for image-driven surfaces use setup_pbr_material or setup_advanced_pbr_material. |
+| `add_texture` | `material_name` (required, string), `image_path` (required, string), `socket` (optional, string, default="Base Color"), `colorspace` (optional, string, default="sRGB"), `node_name` (optional, string or null, default=null), `uv_map` (optional, string or null, default=null) | Add or reuse one image texture node on an existing material, with image colorspace (sRGB for color maps, Non-Color for normal/roughness/metallic data maps), optional UV map and Normal Map node routing; use setup_pbr_material to build a complete multi-map PBR graph. |
+| `setup_pbr_material` | `material_name` (required, string), `diffuse_map` (optional, string or null, default=null), `normal_map` (optional, string or null, default=null), `roughness_map` (optional, string or null, default=null), `metallic_map` (optional, string or null, default=null), `displacement_map` (optional, string or null, default=null), `normal_strength` (optional, number, default=1.0), `displacement_scale` (optional, number, default=0.1) | Build or replace a complete PBR material node graph from image maps: diffuse sRGB to Base Color, roughness/metallic/displacement Non-Color, and normal Non-Color through a Normal Map node. Prevalidates files and preserves user nodes; use add_texture for a single map. |
+| `setup_advanced_pbr_material` | `material_name` (required, string), `diffuse_map` (optional, string or null, default=null), `normal_map` (optional, string or null, default=null), `roughness_map` (optional, string or null, default=null), `metallic_map` (optional, string or null, default=null), `normal_strength` (optional, number, default=1.0), `scale` (optional, array, default=[1.0, 1.0, 1.0]), `rotation` (optional, array, default=[0.0, 0.0, 0.0]), `translation` (optional, array, default=[0.0, 0.0, 0.0]), `blend` (optional, number, default=0.2), `color_tint` (optional, string or array or array or null, default=null), `metallic` (optional, number, default=0.0), `roughness` (optional, number, default=0.5) | Build an advanced PBR material with triplanar BOX mapping, Mapping scale/rotation/translation, sRGB diffuse tint/Mix and Non-Color normal/roughness/metallic maps with Normal Map node. Rebuilding an existing material warns in warnings with any user node names it replaces. Use setup_pbr_material for simple UV-mapped PBR graphs. |
+| `enable_nodes` | `material_name` (required, string), `enable` (optional, boolean, default=true), `reset_tree` (optional, boolean, default=false) | Enable material nodes and optionally reset_tree to the default Principled BSDF + Material Output setup; reset_tree=false preserves user nodes. Blender 5.3 node materials stay active even when enable=false; use get_material_info to inspect nodes. |
+| `get_material_info` | `material_name` (required, string), `include_node_links` (optional, boolean, default=true), `include_users` (optional, boolean, default=true) | Read-only inspection of one material: node names, optional link graph, Principled input values, and optional material users object list/counts. Use list_materials for the whole scene; this query preserves mode, selection and active object. |
 
-Example:
+## Scene (10 tools)
 
-```json
-{
-  "tool": "bevel",
-  "params": {
-    "name": "HeroCube",
-    "width": 0.08,
-    "segments": 3,
-    "affect": "edges"
-  }
-}
-```
-
-## Materials
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `create_material` | `material_name`, `base_color`, optional `metallic`, `roughness`, `specular`, `alpha`, `use_nodes` | Material summary. |
-| `assign_material` | `object_name`, `material_name`, optional `face_indices` | Assignment summary. |
-| `list_materials` | Optional `include_nodes`, `include_unused` | Materials with users and node status. |
-| `delete_material` | `material_name` | Deleted material name. |
-| `set_material_color` | `material_name`, `color` | Updated material color. |
-| `set_material_property` | `material_name`, `property_name`, `value`, optional `node_name` | Updated shader input. |
-| `create_emission_material` | `material_name`, `color`, `strength` | Material summary. |
-| `create_glass_material` | `material_name`, optional `color`, `ior`, `roughness`, `transmission` | Material summary. |
-| `add_texture` | `material_name`, `image_path`, `socket` | Node and link summary. |
-| `setup_pbr_material` | `material_name`, optional `diffuse_map`, `normal_map`, `roughness_map`, `metallic_map`, `displacement_map` | Created node tree summary. |
-| `enable_nodes` | `material_name`, `enable`, optional `reset_tree` | Node state. |
-| `get_material_info` | `material_name`, optional `include_node_links`, `include_users` | Node tree, sockets, links, users. |
+| `get_scene_info` | `include_collections` (optional, boolean, default=true), `include_render_settings` (optional, boolean, default=true) | Read-only inspect current scene units, frame range/current frame, active render camera, render settings, and collection hierarchy. Never changes mode, selection, active object, or frame; units are display units and axes are X/Y/Z. |
+| `set_scene_property` | `property_path` (required, string), `value` (required, string or integer or number or boolean or array or object or null) | Set a nested dotted scene property such as render.fps or render.resolution_x with RNA type/range/enum validation. Rejects private '__' paths, calls, read-only and unknown properties without partial changes; units/axes follow the target property. |
+| `set_unit_system` | `system` (required, string), `scale` (optional, number, default=1.0), `length_unit` (optional, string or null, default=null) | Configure scene display units (METRIC meters/millimeters, IMPERIAL feet/inches, NONE) via system, display scale, and compatible length_unit. Changes display units only, not object dimensions; incompatible length_unit errors clearly without changes. |
+| `set_frame` | `current` (optional, integer or null, default=null), `start` (optional, integer or null, default=null), `end` (optional, integer or null, default=null) | Set current frame and/or scene start/end frame range as non-negative integer frames. Rejects start greater than end or negative values with clear errors and no changes; does not modify geometry or object transforms. |
+| `set_frame_range` | `start` (required, integer), `end` (required, integer), `preview_start` (optional, integer or null, default=null), `preview_end` (optional, integer or null, default=null) | Set scene animation start/end and optional preview_start/preview_end frame range; enables use_preview_range when preview bounds are supplied. Rejects end < start, negative frames, or inverted preview bounds atomically. |
+| `clear_scene` | `keep_types` (optional, array), `include_collections` (optional, boolean, default=false) | Dangerously delete current-scene objects (undoable in one undo step) while preserving keep_types, hidden objects, and objects used by other scenes; optionally removes empty collections. Unknown keep_types error before deleting anything; reports deleted and kept object counts/names. Uses scene X/Y/Z axes. |
+| `list_collections` | `include_objects` (optional, boolean, default=true), `recursive` (optional, boolean, default=true) | Read-only list collections in the current scene with optional object names; recursive true traverses nested children, false lists scene-level roots. Preserves edit mode, selection, active object, and frame; excludes other-scene collections. |
+| `create_collection` | `name` (required, string), `parent` (optional, string or null, default=null) | Create a uniquely named collection linked to the scene or an existing parent collection. Duplicate names and missing parents error clearly without orphan collections; scene X/Y/Z axes and display units apply. |
+| `move_to_collection` | `object_names` (required, array), `collection_name` (required, string), `unlink_from_others` (optional, boolean, default=true), `create_if_missing` (optional, boolean, default=true) | Atomically validate all object names then link/move them to target collection. unlink_from_others=true leaves objects only in target; false keeps multiple collection links; objects never remain without a collection. Can create a missing target. |
+| `set_world_color` | `color` (optional, string or array or array or null, default=null), `hdri_path` (optional, string or null, default=null), `strength` (optional, number, default=1.0) | Set world background color (sRGB hex converted to linear RGB, or linear RGB/RGBA 0..1) and/or HDRI image path with strength multiplier. Missing/invalid HDRI leaves world and nodes unchanged and creates no orphan data; rebuilding warns about removed user node names in warnings. |
 
-Example:
+## Camera (6 tools)
 
-```json
-{
-  "tool": "create_material",
-  "params": {
-    "material_name": "BrushedBlueMetal",
-    "base_color": "#3366ff",
-    "metallic": 1.0,
-    "roughness": 0.32,
-    "specular": 0.5
-  }
-}
-```
-
-## Scene
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `get_scene_info` | None | Name, unit scale, frame range, active camera, render engine. |
-| `set_scene_property` | `property_path`, `value` | Updated property path and value. |
-| `set_unit_system` | `system`, optional `scale` | Unit settings. |
-| `set_frame` | Optional `current`, `start`, `end` | Frame settings. |
-| `set_frame_range` | `start`, `end` | Frame range. |
-| `clear_scene` | Optional `keep_types` | Removed object count. |
-| `list_collections` | None | Collections with objects and children. |
-| `create_collection` | `name`, optional `parent` | Collection summary. |
-| `move_to_collection` | `object_names`, `collection_name` | Moved object names. |
-| `set_world_color` | `color` or `hdri_path`, optional `strength` | World lighting summary. |
+| `create_camera` | `name` (optional, string or null, default=null), `camera_type` (optional, string, default="PERSP"), `location` (optional, array, default=[0.0, -5.0, 3.0]), `rotation` (optional, array, default=[1.109319, 0.0, 0.0]), `focal_length` (optional, number or null, default=null), `ortho_scale` (optional, number or null, default=null) | Create or update a camera object with projection PERSP, ORTHO, or PANO. location is world-space meters on X/Y/Z with Z up; rotation is Euler radians; focal_length is in millimeters (mm) and ortho_scale in meters. Reuses same-name cameras without duplication. |
+| `set_active_camera` | `name` (required, string) | Set the scene active render camera by object name; requires an existing CAMERA object and reports active/previous camera. Uses scene XYZ axes without moving objects. |
+| `set_camera_property` | `name` (required, string), `property_name` (required, string), `value` (required, JSON) | Set a camera data property or nested path such as lens (mm), clip_start (meters), dof.use_dof, dof.focus_object (object name or null). Rejects read-only, missing, or out-of-range values without partial changes; units/axes follow the target property. |
+| `point_camera_at` | `name` (required, string), `target_object` (optional, string or null, default=null), `target_location` (optional, array or null, default=null), `track_axis` (optional, string, default="TRACK_NEGATIVE_Z"), `up_axis` (optional, string, default="UP_Y") | Aim an existing camera in world space at target_object or target_location (meters, X/Y/Z Z up) using track_axis/up_axis, preserving world position even with rotated/scaled parents. Errors clearly if target is at the same position as the camera. |
+| `camera_from_view` | `name` (required, string) | Copy an existing camera to the active interactive 3D viewport orientation; requires a 3D viewport and is unavailable in --background (returns No3DView without creating a camera). Not tested with a GUI window here. |
+| `add_camera_constraint` | `name` (required, string), `constraint_type` (required, string), `target_name` (required, string), `influence` (optional, number, default=1.0), `options` (optional, object) | Add or update a camera constraint of type TRACK_TO, FOLLOW_PATH, or COPY_ROTATION targeting target_name with influence 0..1 and validated options dict; repeated calls reuse matching constraints without accumulation and invalid options error with choices. |
 
-Example:
+## Lighting (7 tools)
 
-```json
-{
-  "tool": "set_frame_range",
-  "params": {
-    "start": 1,
-    "end": 120
-  }
-}
-```
-
-## Camera
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `create_camera` | `name`, `type`, `location`, `rotation` | Camera summary. |
-| `set_active_camera` | `name` | Active camera name. |
-| `set_camera_property` | `name`, `property`, `value` | Updated camera property. |
-| `point_camera_at` | `name`, `target_object` or `target_location` | Updated rotation. |
-| `camera_from_view` | `name` or optional active viewport context | Camera transform. |
-| `add_camera_constraint` | `name`, `constraint_type`, parameters | Constraint summary. |
+| `create_light` | `name` (optional, string or null, default=null), `light_type` (required, string), `location` (optional, array, default=[0.0, 0.0, 5.0]), `rotation` (optional, array, default=[0.0, 0.0, 0.0]), `energy` (optional, number, default=500.0), `color` (optional, string or array or array or array, default=[1.0, 1.0, 1.0]), `size` (optional, number or null, default=null) | Create or update a light object with real bpy.data light data. POINT/SPOT/AREA energy is in watts; SUN energy is irradiance in W/m^2 (NOT watts). location is in meters and rotation in radians. size sets AREA size, POINT/SPOT shadow_soft_size in meters or SUN angle in radians. Hex colors convert from sRGB to linear RGB; repeats reuse the same-named light instead of accumulating lights. |
+| `set_light_property` | `name` (required, string), `property_name` (required, string), `value` (required, JSON) | Set one validated writable light-data property by name, returning old_value and new value. Units depend on the property (energy watts or W/m^2 for SUN, color linear RGB, shadow_soft_size/angle/spot_size radians, use_shadow boolean). Rejects unknown or read-only properties and out-of-range/type-invalid values without partial changes. |
+| `delete_light` | `name` (required, string) | Delete a LIGHT object and its orphaned light datablock. Refuses non-light objects with InvalidObjectType, removes no other objects/data and returns the deleted light and data_removed flag. Use delete_object for meshes or cameras. |
+| `list_lights` | (no parameters) | Read-only query listing every LIGHT object with type, energy (watts or SUN W/m^2), linear RGB color, size/angle property, shadow and spot details. Does not change mode, selection, active object, frame or any scene data. |
+| `create_three_point_lighting` | `target_object` (optional, string or null, default=null), `distance` (optional, number, default=5.0), `key_energy` (optional, number, default=800.0), `fill_energy` (optional, number, default=250.0), `rim_energy` (optional, number, default=450.0) | Create or update three AREA studio lights (Key_Light in watts, Fill_Light in watts, Rim_Light in watts) around a target. target_object uses matrix_world translation; position offsets are in meters and each light's matrix_world local -Z aims at the target world position. User lights with other names are never deleted; repeating updates the same three lights without accumulating. |
+| `create_hdri_lighting` | `hdri_path` (required, string), `strength` (optional, number, default=1.0), `rotation` (optional, number, default=0.0) | Create or update world HDRI environment lighting from an existing image file. rotation is Environment Mapping Z rotation in radians and strength is a unitless multiplier. A missing/unreadable HDRI errors before changing the world or creating images; rebuilding warns in warnings about removed user nodes and returns removed_user_nodes. Repeating reuses the world/image/nodes without accumulation. |
+| `setup_studio_backdrop_and_lighting` | `backdrop_name` (optional, string, default="Studio_Backdrop"), `backdrop_size` (optional, number, default=20.0), `backdrop_curve_radius` (optional, number, default=4.0), `backdrop_color` (optional, string, default="#e2e2e2"), `target_object` (optional, string or null, default=null), `light_distance` (optional, number, default=8.0), `key_size` (optional, number, default=4.0), `key_size_y` (optional, number, default=3.0), `key_energy` (optional, number, default=1200.0), `fill_size` (optional, number, default=5.0), `fill_energy` (optional, number, default=400.0), `rim_size` (optional, number, default=3.0), `rim_energy` (optional, number, default=800.0), `camera_name` (optional, string or null, default=null), `aperture_fstop` (optional, number, default=2.8), `view_transform` (optional, string, default="AgX"), `look` (optional, string, default="Medium High Contrast") | Atomically create or update a studio cyclorama backdrop (size and curve radius in meters, linearized backdrop color, bevel/subsurf), three AREA lights (energies in watts, sizes in meters) aimed at target_object world position, and a camera with depth of field (aperture_fstop) tracking the target. Validates target, camera_name (must exist and be CAMERA), view_transform and look before creating anything; repeated calls update existing backdrop/lights/camera/constraint without duplicates and preserve user lights. |
 
-Example:
+## Modifiers (7 tools)
 
-```json
-{
-  "tool": "point_camera_at",
-  "params": {
-    "name": "ProductCam",
-    "target_object": "HeroCube"
-  }
-}
-```
-
-## Lighting
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `create_light` | `name`, `type`, `location`, optional `energy`, `color` | Light summary. |
-| `set_light_property` | `name`, `property`, `value` | Updated light property. |
-| `delete_light` | `name` | Deleted light name. |
-| `list_lights` | None | Lights with type, energy, color, transform. |
-| `create_three_point_lighting` | Optional `target_object`, `scale`, `energy` | Key, fill, and rim light summaries. |
-| `create_hdri_lighting` | `image_path`, optional `strength` | World HDRI summary. |
+| `add_modifier` | `object_name` (required, string), `modifier_type` (required, string), `name` (optional, string or null, default=null), `properties` (optional, object) | Add a modifier to a geometry object with optional name/properties; modifier types and properties are validated. Geometry stays in local mesh meters on X/Y/Z axes with Z up and object positions stay world-space meters. |
+| `set_modifier_property` | `object_name` (required, string), `modifier_name` (required, string), `property_name` (required, string), `value` (required, string or integer or number or boolean or array or object or null) | Set one writable modifier property with type/enum validation and clear valid-option errors. Property units are local to the modifier; geometry is local meters on X/Y/Z axes with Z up and object transforms remain world-space meters. |
+| `apply_modifier` | `object_name` (required, string), `modifier_name` (required, string), `as_shapekey` (optional, boolean, default=false), `keep_modifier` (optional, boolean, default=false) | Apply a named modifier to mesh data or as a shape key, comparing geometry before/after and returning a warning if the modifier is not first because the result may differ. Options as_shapekey and keep_modifier are honored; coordinates are local meters on X/Y/Z axes with Z up and world transforms are preserved. |
+| `remove_modifier` | `object_name` (required, string), `modifier_name` (required, string) | Remove one named modifier from an object's stack without changing mesh geometry or other modifiers; local mesh units are meters on X/Y/Z axes with Z up and object locations are world-space meters. |
+| `list_modifiers` | `object_name` (required, string), `include_properties` (optional, boolean, default=true) | Read-only query listing modifier stack order/types and optionally public properties for an object, preserving mode, selection and active object. Coordinates stay local meters on X/Y/Z axes with Z up and transforms stay world-space meters. |
+| `reorder_modifier` | `object_name` (required, string), `modifier_name` (required, string), `direction` (required, string), `index` (optional, integer or null, default=null) | Move a modifier within the local stack using UP/DOWN/TOP/BOTTOM or a valid zero-based INDEX; out-of-range indices fail clearly. Local geometry stays in meters on X/Y/Z axes with Z up and object transforms stay world-space meters. |
+| `apply_displacement_map` | `object_name` (required, string), `texture_type` (optional, string, default="CLOUDS"), `image_path` (optional, string or null, default=null), `uv_map` (optional, string or null, default=null), `strength` (optional, number, default=0.5), `mid_level` (optional, number, default=0.5) | Add an editable Displace modifier and texture to a mesh: procedural texture_type or an existing image file (image_path with UV map required; missing file or missing UV errors). Local geometry uses meters on X/Y/Z axes with Z up and object transforms stay world-space meters; the modifier is not baked. |
 
-Example:
+## Animation (12 tools)
 
-```json
-{
-  "tool": "create_light",
-  "params": {
-    "name": "KeyLight",
-    "type": "AREA",
-    "location": [3, -4, 5],
-    "energy": 600,
-    "color": "#fff4dd"
-  }
-}
-```
-
-## Modifiers
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `add_modifier` | `object_name`, `modifier_type`, optional `name`, `properties` | Modifier summary. |
-| `set_modifier_property` | `object_name`, `modifier_name`, `property`, `value` | Updated property. |
-| `apply_modifier` | `object_name`, `modifier_name` | Applied modifier name. |
-| `remove_modifier` | `object_name`, `modifier_name` | Removed modifier name. |
-| `list_modifiers` | `object_name` | Modifier stack. |
-| `reorder_modifier` | `object_name`, `modifier_name`, `direction` or `index` | New stack order. |
+| `insert_keyframe` | `object_name` (required, string), `data_path` (required, string), `frame` (required, integer), `index` (optional, integer or null, default=null), `value` (optional, string or integer or number or boolean or array or object or null, default=null) | Insert or replace a keyframe at a frame (integer >=0) for nested, bone or custom properties. Applies value before keying (single index or all channels), validates paths/indexes, avoids duplicate same-frame keys and reports shared action users. |
+| `delete_keyframe` | `object_name` (required, string), `data_path` (required, string), `frame` (optional, integer or null, default=null), `index` (optional, integer or null, default=null) | Delete keyframe(s) at a frame or all frames from one channel/index without touching other channels. Missing channels/keys error clearly; empty actions are kept and reported to avoid data loss. |
+| `set_interpolation` | `object_name` (required, string), `interpolation` (required, string), `data_path` (optional, string or null, default=null), `frame` (optional, integer or null, default=null) | Set LINEAR/BEZIER/CONSTANT interpolation on keyframes filtered by data_path and frame for the object's action slot. Zero matching keyframes is an error, not silent success. |
+| `list_keyframes` | `object_name` (required, string), `data_path` (optional, string or null, default=null), `include_values` (optional, boolean or null, default=true) | Read-only keyframe query for the requested object's layered Blender 5 action slot (or legacy 3.6 fcurves), never mixing curves from other slots. Supports include_values and data_path filters with JSON-safe output. |
+| `create_rotation_animation` | `object_name` (required, string), `start_frame` (required, integer), `end_frame` (required, integer), `axis` (optional, string or null, default="Z"), `revolutions` (optional, number or null, default=1.0), `interpolation` (optional, string or null, default="LINEAR") | Animate full revolutions (1 revolution = 360 degrees = 2pi radians) around local axis X/Y/Z over start_frame..end_frame frames across 0.25/1/2.25/-1.5/10 turns. Works in Euler, QUATERNION and AXIS_ANGLE modes, preserves initial rotation, flips each new quaternion sign when its dot with the previous quaternion is negative to avoid opposite-hemisphere reversals, keys every frame for AXIS_ANGLE and QUATERNION (including tilted initial orientations), and rejects with a clear error when there are not enough frames (< 180 degrees per frame). LINEAR gives constant angular speed with no reversals; BEZIER eases between per-frame keys; CONSTANT holds each keyed pose until the next frame key. Euler behavior is unchanged; current frame is restored and repeating does not accumulate keys. Existing rotation keyframes outside a shorter requested range are never deleted; their frames are reported in warnings/warning and out_of_range_rotation_frames. |
+| `create_path_animation` | `object_name` (required, string), `path_name` (required, string), `start_frame` (required, integer), `end_frame` (required, integer), `follow_curve` (optional, boolean or null, default=true), `use_fixed_location` (optional, boolean or null, default=false) | Animate an object along a CURVE path with a marked FOLLOW_PATH constraint that is reused on repeat. Uses the curve path_duration frames (offset -path_duration) or offset_factor 0..1; reaches curve start at start_frame and end at end_frame, validates curve targets and preserves user constraints. |
+| `set_fps` | `fps` (required, integer), `fps_base` (optional, number or null, default=1.0) | Set scene render fps integer and decimal fps_base (e.g. 1.001 for 24000/1001). effective fps=fps/fps_base changes playback duration only, not existing frame numbers; invalid values error atomically without changing state. |
+| `bake_animation` | `object_names` (optional, array or null, default=null), `start_frame` (required, integer), `end_frame` (required, integer), `step` (optional, integer or null, default=1), `visual_keying` (optional, boolean or null, default=true), `clear_constraints` (optional, boolean or null, default=false), `clear_parents` (optional, boolean or null, default=false), `bake_types` (optional, array or null) | Bake animation for object_names (or currently selected objects when omitted) across start_frame..end_frame with step>=1. Supports POSE (armature bones, pose mode) and OBJECT, validates bake_types/null and step/frames, can clear constraints or parents, and always restores selection, active object and current frame. |
+| `create_character_skeleton` | `name` (optional, string or null, default="Skeleton"), `skeleton_type` (optional, string or null, default="HUMANOID") | Create a marked armature skeleton in HUMANOID (hierarchical Hips/Spine/Neck/Head, Leg/Foot, Arm/Hand bones) or ROOT (single Root bone) mode. Repeating with the same name and skeleton_type reuses the marked skeleton WITHOUT modifying or deleting anything: user-added/edited bones, hierarchy, pose, constraints, animation actions, armature transform and linked meshes/weights are preserved. On reuse bones_created is empty and existing bones are returned in bones/existing_bones; missing standard bones are NOT recreated and are reported in warnings/missing_bones. Reusing with a different skeleton_type (HUMANOID<->ROOT) errors clearly without changes and tells you to use another name. A name used by a user object errors NameConflict without orphan data; selection, active object and current frame are restored when creating. |
+| `bind_mesh_to_armature` | `mesh_name` (required, string), `armature_name` (required, string) | Bind a mesh to an armature with ARMATURE_AUTO weights, verify real vertex weights exist, preserve mesh world position and transforms, reuse the armature modifier on repeat, rollback cleanly if no weights were assigned and restore selection, active object and current frame. |
+| `pose_bone` | `armature_name` (required, string), `bone_name` (required, string), `rotation` (optional, array or null, default=null), `location` (optional, array or null, default=null), `scale` (optional, array or null, default=null) | Pose an armature bone using rotation in degrees (not radians; converted internally), location and scale. Always returns rotation_unit='degrees' plus actual location/scale including zeros; null/omitted fields leave values unchanged and current frame is preserved. |
+| `apply_animation_preset` | `object_name` (required, string), `preset_type` (optional, string or null, default="BOUNCE"), `start_frame` (optional, integer or null, default=1), `end_frame` (optional, integer or null, default=100), `speed` (optional, number or null, default=1.0), `intensity` (optional, number or null, default=1.0) | Apply BOUNCE, WAVE or WALK presets over frames (speed/intensity) preserving other channel keys and the original action with fake_user + warning if channels are replaced. WALK animates Leg.L/Leg.R/Arm.L/Arm.R bones on armatures or mesh location animation and errors clearly when no compatible bones exist; current frame and base position are preserved on repeat. |
 
-Common modifier types include `SUBSURF`, `MIRROR`, `ARRAY`, `SOLIDIFY`, `BEVEL`, `BOOLEAN`, `DECIMATE`, `SKIN`, `SCREW`, `WELD`, `REMESH`, `SHRINKWRAP`, `CURVE`, `LATTICE`, `DISPLACE`, and `WAVE`.
+## Rendering (12 tools)
 
-Example:
-
-```json
-{
-  "tool": "add_modifier",
-  "params": {
-    "object_name": "HeroCube",
-    "modifier_type": "BEVEL",
-    "name": "SoftEdges",
-    "properties": {
-      "width": 0.05,
-      "segments": 3
-    }
-  }
-}
-```
-
-## Animation
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `insert_keyframe` | `object_name`, `data_path`, `frame`, optional `index` | Inserted keyframe summary. |
-| `delete_keyframe` | `object_name`, `data_path`, `frame`, optional `index` | Deleted keyframe summary. |
-| `set_interpolation` | `object_name`, `data_path`, `interpolation` | Updated F-curve interpolation. |
-| `list_keyframes` | `object_name` | Keyframes grouped by data path. |
-| `create_rotation_animation` | `object_name`, `axis`, `start_frame`, `end_frame`, optional `turns` | Animation summary. |
-| `create_path_animation` | `object_name`, `path_name`, `start_frame`, `end_frame` | Path constraint and keyframe summary. |
-| `set_fps` | `fps` | Render FPS. |
-| `bake_animation` | `object_name`, `start_frame`, `end_frame`, optional `visual_keying` | Baked frame count. |
+| `set_render_engine` | `engine` (required, string), `device` (optional, string or null, default=null) | Set the scene render engine accepting EEVEE aliases (EEVEE/BLENDER_EEVEE/BLENDER_EEVEE_NEXT resolved to this Blender's identifier), WORKBENCH aliases and CYCLES. For CYCLES, device CPU/GPU is applied truthfully: if GPU is requested with no compatible GPU, the response returns a clear warning, reports actual CPU and never claims GPU. Invalid engine/device values error without changes. |
+| `set_render_resolution` | `width` (required, integer), `height` (required, integer), `percentage` (optional, integer, default=100) | Set render output width and height in pixels (1..32768) and percentage scale (1..100). Validates all values atomically and reports effective pixel dimensions; does not change object sizes or other render settings. |
+| `set_render_output` | `output_path` (required, string), `file_format` (optional, string, default="PNG"), `color_mode` (optional, string, default="RGBA"), `color_depth` (optional, string, default="8"), `compression` (optional, integer or null, default=null) | Atomically set render output path, dynamic Blender file format (for example PNG/JPEG/WEBP/OPEN_EXR/TIFF/BMP/TARGA/FFMPEG), color_mode, color_depth and optional compression; MP4/MOV/MKV/AVI map to video media_type FFMPEG containers. Omitted color_mode/color_depth defaults are chosen per format and returned (JPEG/MP4 RGB 8, OPEN_EXR RGBA 32, WEBP/PNG RGBA 8). Explicit incompatible format/mode/depth/compression combinations error without partial changes; it creates a missing parent directory automatically and reports it. |
+| `set_cycles_samples` | `render_samples` (required, integer), `viewport_samples` (optional, integer or null, default=null), `use_denoising` (optional, boolean or null, default=null) | Set Cycles final render_samples (1..100000), optional viewport_samples and optional use_denoising. Validates all sample values before applying atomically; requires the scene Cycles settings and reports the actual stored values. |
+| `set_eevee_settings` | `ambient_occlusion` (optional, boolean or null, default=null), `bloom` (optional, boolean or null, default=null), `shadows` (optional, boolean or null, default=null), `screen_space_reflections` (optional, boolean or null, default=null), `settings` (optional, object) | Set scene EEVEE options by feature name (bloom, ambient_occlusion, shadows, screen_space_reflections) and additional RNA settings atomically. Blender 4.2+/5.x EEVEE Next changed these features, so the response separates applied features from unsupported ones (and maps SSR to use_raytracing when available); unsupported bloom/ambient_occlusion are explicitly reported instead of faked. |
+| `render_image` | `output_path` (optional, string or null, default=null), `write_still` (optional, boolean, default=true), `use_viewport` (optional, boolean, default=false), `wait` (optional, boolean, default=false) | Render one still image from the scene camera to output_path (or the scene path when omitted), requiring a valid active camera. A known extension chooses the image format only for that render (unknown extensions error before rendering); without extension it uses the scene format and returns the real path. use_viewport=True is unavailable in --background and returns a clear error instead of faking success. Missing parent directories are created after validation/camera checks and reported. Rendering is synchronous in this bridge: wait is reported as waited=True with wait_note explaining the limitation, and the scene output path/format/mode state is restored after rendering or failure without sidecar files. |
+| `render_animation` | `output_path` (optional, string or null, default=null), `start_frame` (optional, integer or null, default=null), `end_frame` (optional, integer or null, default=null), `wait` (optional, boolean, default=false) | Render the inclusive start_frame..end_frame animation range, producing exactly those frames and restores scene frame_start, frame_end, current frame, frame_step, output path and format state even when rendering fails. Video outputs (.mp4/.mov/.mkv/.avi) are encoded directly by Blender FFMPEG; .gif is composed with Pillow using real scene fps/fps_base, and initial output config is always restored. Missing parent directories are created after validation/camera checks and reported; invalid parameters or no camera never create folders. Rendering is synchronous: wait is reported with wait_note; requires an active camera. |
+| `set_render_camera` | `camera_name` (required, string) | Set the active render camera by camera_name; validates that the named object exists and is a CAMERA, reports previous and active camera, and errors without changing the active camera for missing/non-camera objects. See set_active_camera as the equivalent scene tool. |
+| `add_render_pass` | `pass_name` (required, string), `enabled` (optional, boolean, default=true), `view_layer` (optional, string or null, default=null) | Enable or disable a render pass (such as Z or NORMAL) on the active view_layer or on a named view_layer target. Validates the view layer and pass name, leaves the active view layer unchanged, and lists supported pass names/available view layers on error. |
+| `set_color_management` | `display_device` (optional, string or null, default=null), `view_transform` (optional, string or null, default=null), `look` (optional, string or null, default=null), `exposure` (optional, number or null, default=null), `gamma` (optional, number or null, default=null) | Set scene display_device, view_transform, look, exposure and gamma atomically. Invalid view_transform/look/display values return InvalidParams with valid options from Blender; on any error previous color-management values are restored. Look names depend on view_transform (e.g. 'AgX - Medium High Contrast'). |
+| `set_renderer_effects` | `bloom` (optional, boolean, default=true), `ambient_occlusion` (optional, boolean, default=true), `raytracing` (optional, boolean, default=true), `screen_space_reflections` (optional, boolean or null, default=null) | Configure renderer effects bloom, ambient_occlusion, raytracing and optional legacy screen_space_reflections, switching to EEVEE when needed. Blender 4.2+/5.x support changed; the response separates applied effects from unsupported ones instead of faking success, reports native/compositor bloom honestly, and applies raytracing where use_raytracing exists. |
+| `render_viewport_to_base64` | (no parameters) | Capture the current 3D viewport as a PNG data URL. In --background there is no OpenGL context: it returns a clear ViewportRenderUnavailable error suggesting render_image instead of faking success. On success it validates PNG bytes, cleans temporary files and restores render path/format, without leaving temporary files or image datablocks. |
 
-Example:
+## UV (5 tools)
 
-```json
-{
-  "tool": "create_rotation_animation",
-  "params": {
-    "object_name": "TurntableObject",
-    "axis": "Z",
-    "start_frame": 1,
-    "end_frame": 120,
-    "turns": 1
-  }
-}
-```
-
-## Rendering
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `set_render_engine` | `engine` (`CYCLES`, `EEVEE`, `WORKBENCH`) | Engine settings. |
-| `set_render_resolution` | `width`, `height`, optional `percentage` | Resolution settings. |
-| `set_render_output` | `path`, `file_format`, optional `color_depth` | Output settings. |
-| `set_cycles_samples` | `render_samples`, optional `viewport_samples` | Cycles sample settings. |
-| `set_eevee_settings` | Optional AO, bloom, shadows, SSR settings | Eevee settings. |
-| `render_image` | `path`, optional `camera`, `wait` | Render job or saved file summary. |
-| `render_animation` | Optional `start`, `end`, `path`, `wait` | Render job summary. |
-| `set_render_camera` | `camera_name` | Active render camera. |
-| `add_render_pass` | `pass_name`, optional `enabled` | Render pass settings. |
-| `set_color_management` | Optional `display_device`, `view_transform`, `look`, `exposure`, `gamma` | Color management settings. |
+| `unwrap_uv` | `object_name` (required, string), `uv_map` (optional, string or null, default=null), `method` (optional, string, default="SMART"), `angle_limit` (optional, number, default=66.0), `island_margin` (optional, number, default=0.03), `area_weight` (optional, number, default=0.0), `correct_aspect` (optional, boolean, default=true), `selected_only` (optional, boolean, default=false) | Unwrap or project mesh UVs using SMART, ANGLE_BASED, CONFORMAL, CUBE, CYLINDER or SPHERE with angle_limit/island_margin/area_weight/correct_aspect in UV units 0..1. selected_only limits changes to selected faces; uv_map selects/creates the target layer (preserving active UV layer when omitted). Use pack_uvs afterwards to fit islands into 0..1. |
+| `pack_uvs` | `object_name` (required, string), `uv_map` (optional, string or null, default=null), `margin` (optional, number, default=0.03), `rotate` (optional, boolean, default=true), `scale` (optional, boolean, default=true) | Pack UV islands of the active/requested UV layer into the 0..1 UV space with margin in UV units, rotate and scale options, preserving the previous active UV layer. Reports the packed uv_map and shared mesh objects affected. Use unwrap_uv to generate UVs before packing. |
+| `scale_uvs` | `object_name` (required, string), `uv_map` (optional, string or null, default=null), `scale` (required, array), `pivot` (optional, array, default=[0.5, 0.5]) | Scale UV coordinates of the active or named uv_map around a pivot (U/V UV units, both finite; scale components non-zero), preserving active layer and other UV layers. Reports changed loop count, bounds and shared mesh objects affected. Use pack_uvs to fit islands or unwrap_uv to recompute coordinates. |
+| `select_uv_island` | `object_name` (required, string), `uv_map` (optional, string or null, default=null), `face_index` (optional, integer or null, default=null), `island_index` (optional, integer or null, default=null), `extend` (optional, boolean, default=false) | Select a UV island in the requested/active UV layer by face_index or island_index (not both), with extend=True to add to the current mesh selection or False to replace it; operates in UV units 0..1, reports selected faces/island count and restores OBJECT mode. Use scale_uvs or pack_uvs to modify selected UV coordinates. |
+| `export_uv_layout` | `object_name` (required, string), `uv_map` (optional, string or null, default=null), `output_path` (required, string), `size` (optional, array, default=[2048, 2048]), `opacity` (optional, number, default=0.25), `mode` (optional, string, default="PNG"), `modified` (optional, boolean, default=false) | Export the UV layout (uv_map or active layer) to SVG, EPS or PNG at output_path with size in pixels and opacity in 0..1. SVG/EPS work in background; PNG needs GPU drawing and in --background returns a clear UVExportFailed error suggesting SVG without leaving an empty file. Active UV layer is preserved; use select_uv_island or scale_uvs for UV edits. |
 
-Example:
+## Geometry Nodes (6 tools)
 
-```json
-{
-  "tool": "set_render_resolution",
-  "params": {
-    "width": 1920,
-    "height": 1080,
-    "percentage": 100
-  }
-}
-```
-
-## UV
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `unwrap_uv` | `object_name`, `method`, optional method settings | UV unwrap summary. |
-| `pack_uvs` | `object_name`, optional `margin`, `rotate` | Packed island summary. |
-| `scale_uvs` | `object_name`, `scale`, optional `origin` | Updated UV scale. |
-| `select_uv_island` | `object_name`, optional `uv_coordinate` or `face_index` | Selected island summary. |
-| `export_uv_layout` | `object_name`, `path`, optional `size`, `opacity` | Exported image path. |
+| `add_geometry_nodes_modifier` | `object_name` (required, string), `modifier_name` (optional, string, default="Geometry Nodes"), `node_group_name` (optional, string or null, default=null), `create_default_io` (optional, boolean or null, default=true) | Add or reuse a marked Geometry Nodes modifier/node group on an object. Validates existing group type, creates default pass-through Group Input/Output when requested so original geometry is preserved, avoids duplicate modifiers/groups on repeat, and reports shared-group users. |
+| `create_node` | `object_name` (required, string), `modifier_name` (optional, string or null, default=null), `node_type` (required, string), `node_name` (optional, string or null, default=null), `location` (optional, array or null, default=[0.0, 0.0]), `properties` (optional, object or null) | Create or reuse a Geometry Nodes node in the object's modifier node group. Validates node type and properties atomically without leaving orphan nodes, sets editor XY location, and reports shared group effects on other objects. |
+| `connect_nodes` | `object_name` (required, string), `modifier_name` (optional, string or null, default=null), `from_node` (required, string), `from_socket` (required, string or integer), `to_node` (required, string), `to_socket` (required, string or integer) | Connect Geometry Nodes sockets by name or 0-based index. Duplicate names error as ambiguous, incompatible socket types and graph cycles are rejected without creating links, and repeating the same link does not accumulate duplicates. |
+| `set_node_input` | `object_name` (required, string), `modifier_name` (optional, string or null, default=null), `node_name` (required, string), `input_socket` (required, string or integer), `value` (required, string or integer or number or boolean or array or object or null) | Set a node input socket default value for FLOAT/INT/BOOLEAN/VECTOR/COLOR/STRING/OBJECT/COLLECTION/MATERIAL/MENU types with validation. A linked socket returns a warning that default_value has no effect; changes shared node groups and reports affected objects. |
+| `set_geonode_input` | `object_name` (required, string), `modifier_name` (optional, string or null, default=null), `input_name` (required, string), `value` (required, string or integer or number or boolean or array or object or null) | Set one exposed Geometry Nodes modifier input value for all supported socket types with validation and immediate evaluated-mesh update. The modifier is backed by Blender 5 properties.inputs or legacy modifier inputs; only this modifier changes even when the shared node group is used by other objects. |
+| `list_nodes` | `object_name` (required, string), `modifier_name` (optional, string or null, default=null), `include_links` (optional, boolean or null, default=true), `include_socket_defaults` (optional, boolean or null, default=true) | Read-only Geometry Nodes query returning JSON-safe nodes with serializable socket default values and links. Supports include_links and include_socket_defaults in both true/false values without changing selection, active object, mode or frame. |
 
-Example:
+## Scripting (3 tools)
 
-```json
-{
-  "tool": "unwrap_uv",
-  "params": {
-    "object_name": "Crate",
-    "method": "smart_project",
-    "angle_limit": 66
-  }
-}
-```
-
-## Geometry Nodes
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `add_geometry_nodes_modifier` | `object_name`, optional `modifier_name` | Modifier and node group summary. |
-| `create_node` | `object_name`, `modifier_name`, `node_type`, optional `name`, `location` | Node summary. |
-| `connect_nodes` | `object_name`, `modifier_name`, `from_node`, `from_socket`, `to_node`, `to_socket` | Link summary. |
-| `set_node_input` | `object_name`, `modifier_name`, `node_name`, `input_name`, `value` | Updated socket summary. |
-| `set_geonode_input` | `object_name`, `modifier_name`, `input_name`, `value` | Updated group input summary. |
-| `list_nodes` | `object_name`, `modifier_name` | Nodes, sockets, and links. |
+| `execute_python` | `code` (required, string), `timeout_seconds` (optional, number, default=10.0), `allowed_imports` (optional, array), `return_last_expression` (optional, boolean, default=true) | Execute short Python scripts in Blender for trusted local workflows when no dedicated tool covers the task. Starts in OBJECT mode, so switch modes explicitly inside the script if needed. timeout_seconds is in seconds and uses a watchdog thread that injects an async exception; it cannot interrupt a blocking C call such as a render, and a loop using finally: continue may not stop. allowed_imports is a mistake aid, not a security boundary. return_last_expression returns the final expression value. |
+| `evaluate_expression` | `expression` (required, string), `timeout_seconds` (optional, number, default=5.0) | Evaluate one Python expression in Blender for trusted local workflows; use it for quick read-only checks. timeout_seconds is in seconds and uses a watchdog thread that injects an async exception; it cannot interrupt a blocking C call such as a render. |
+| `install_addon` | `path` (required, string), `enable` (optional, boolean, default=true), `overwrite` (optional, boolean, default=true), `module_name` (optional, string or null, default=null), `source_type` (optional, string, default="auto") | Install a local Blender addon from path (.py file or .zip archive) for trusted local workflows, and optionally enable it after installation. overwrite controls replacing existing files; module_name selects the enabling module; source_type (auto, py, zip) validates the addon format. |
 
-Example:
+## Import And Export (5 tools)
 
-```json
-{
-  "tool": "create_node",
-  "params": {
-    "object_name": "Ground",
-    "modifier_name": "ScatterNodes",
-    "node_type": "GeometryNodeDistributePointsOnFaces",
-    "name": "Distribute Stones",
-    "location": [200, 0]
-  }
-}
-```
-
-## Scripting
-
-| Tool | Parameters | Result |
+| Tool | Parameters | Result / description |
 | --- | --- | --- |
-| `execute_python` | `code`, optional `timeout_seconds` | `stdout`, `stderr`, optional result, executed line count. |
-| `evaluate_expression` | `expression` | Evaluated JSON-serializable result. |
-| `install_addon` | `path`, optional `enable` | Installed addon module and enabled state. |
-
-`execute_python` must sandbox code and restrict imports to `bpy`, `mathutils`, `math`, `bmesh`, `os`, and `json`.
-
-Example:
-
-```json
-{
-  "tool": "evaluate_expression",
-  "params": {
-    "expression": "len(bpy.data.objects)"
-  }
-}
-```
-
-## Import And Export
-
-| Tool | Parameters | Result |
-| --- | --- | --- |
-| `import_file` | `path`, optional `format`, `options` | Imported object names. |
-| `export_file` | `path`, optional `format`, `selection_only`, `options` | Exported file path and object count. |
-| `import_image_as_plane` | `image_path`, optional `name`, `size`, `location` | Plane and material summary. |
-| `link_blend_file` | `blend_path`, `data_type`, `names`, optional `collection` | Linked datablock names. |
-| `append_blend_file` | `blend_path`, `data_type`, `names`, optional `collection` | Appended datablock names. |
-
-Supported import and export formats include OBJ, FBX, GLTF/GLB, STL, PLY, ABC, USD, SVG, and DXF when Blender has the corresponding importer or exporter enabled.
-
-Example:
-
-```json
-{
-  "tool": "export_file",
-  "params": {
-    "path": "/projects/showcase/model.glb",
-    "format": "GLB",
-    "selection_only": true,
-    "options": {
-      "apply_modifiers": true,
-      "triangulate": false
-    }
-  }
-}
-```
+| `import_file` | `file_path` (required, string), `file_format` (optional, string or string or null, default="AUTO"), `collection_name` (optional, string or null, default=null), `options` (optional, object or null, default=null) | Import a 3D file in Blender world meters/Z-up (OBJ, FBX, GLTF, GLB, STL, PLY, ABC, USD and SVG when its real operator exists; DXF/unavailable formats return a clear error with the available formats). Validates format/extension, file existence/non-empty readability and options before importing; options cannot change file_path. Failed/corrupt imports rollback every new object, data, material, image or collection. Imported objects can be placed only in a marked target collection preserving parent hierarchy without touching user collections or names. If 0 objects are imported it errors (or warns when other data was imported); the response documents real names, selected objects and active object. |
+| `export_file` | `file_path` (required, string), `file_format` (optional, string or string or null, default="AUTO"), `selected_only` (optional, boolean or null, default=false), `apply_modifiers` (optional, boolean or null, default=true), `triangulate` (optional, boolean or null, default=false), `options` (optional, object or null, default=null) | Export the scene or selected objects in world meters and Blender Z-up/axis conventions to OBJ, FBX, GLTF, GLB, STL, PLY, ABC or USD (AUTO detects by extension; GLB requires .glb and GLTF requires .gltf; SVG/DXF return an error listing the formats actually available). selected_only, apply_modifiers and triangulate are wired to real operator properties and verified by reimport; unsupported options report explicit warnings. Options are validated before writing and cannot change filepath or contradict selected_only. Missing parent folders are created and reported; export is written to a temporary directory and replaces the target atomically so a previous file stays intact on failure. Empty/non-exportable scenes error before writing; selection, active object, mode and frame never change. |
+| `import_image_as_plane` | `image_path` (required, string), `name` (optional, string or null, default=null), `location` (optional, array or null, default=[0.0, 0.0, 0.0]), `rotation` (optional, array or null, default=[0.0, 0.0, 0.0]), `size` (optional, number or null, default=1.0), `use_alpha` (optional, boolean or null, default=true), `shader` (optional, string or null, default="PRINCIPLED") | Import an existing image as a UV-mapped textured plane with aspect ratio preserved (size is the largest side in meters). Location is world XYZ meters and rotation is Euler XYZ radians; PRINCIPLED uses Principled BSDF while SHADELESS and EMISSION use unlit Emission shading, with use_alpha controlling transparent image alpha mixing in all presets. Never enables addons or changes Blender preferences; creates/reuses marked object, material and loaded image, avoids overwriting a user object with the same name and reports real names. Missing/corrupt images fail without leftovers; selection/active changes are documented in the response. |
+| `link_blend_file` | `blend_path` (required, string), `data_type` (required, string), `names` (required, array), `collection_name` (optional, string or null, default=null), `instance_collections` (optional, boolean or null, default=false) | Link datablocks from another .blend file while keeping the library reference (objects/materials/collections/meshes/cameras/lights/node_groups). Validates the .blend path and every requested name against the library's available names before loading (missing names error with the available list and load nothing); invalid/corrupt files leave no library or data behind. For collections, instance_collections=true creates a scene collection instance while false links the content into the scene/target collection. Marked target collections and parent hierarchy preserve user data; repeated link does not duplicate datablocks or instances. Linked data without users is kept with local fake-user holders so it survives save/reopen; selection, active object and frame are preserved. |
+| `append_blend_file` | `blend_path` (required, string), `data_type` (required, string), `names` (required, array), `collection_name` (optional, string or null, default=null), `instance_collections` (optional, boolean or null, default=false) | Append local copies of datablocks from another .blend file: unlike link, appended objects/materials/collections/meshes/cameras/lights/node_groups have no library reference. Validates the .blend and all requested names against the available names atomically (missing names error lists available names and load nothing; invalid/corrupt files leave no library/data). collection_name and instance_collections control scene placement like link. Repeating append creates independent renamed copies such as .001/.002 (the documented append behavior) and the response returns Blender's real loaded names. Unused appended data uses fake users so it survives save/reopen; selection, active object and frame stay unchanged. |
 
 ## Error Codes
 
 | Code | Meaning |
 | --- | --- |
-| `400` | Invalid parameters or validation failure. |
-| `404` | Requested object, material, collection, node, or file was not found. |
-| `409` | Operation conflicts with the current Blender state. |
-| `500` | Blender execution failed. |
-| `503` | Blender addon bridge is unavailable. |
+| 400 | Invalid parameters or validation failure. |
+| 404 | Requested object, material, collection, node, or file was not found. |
+| 409 | Operation conflicts with the current Blender state. |
+| 500 | Blender execution failed. |
+| 503 | Blender addon bridge is unavailable. |

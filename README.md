@@ -1,97 +1,129 @@
 # blender-ai-mcp
 
-`blender-ai-mcp` is a local Model Context Protocol server plus Blender addon bridge for AI-assisted 3D workflows.
+![Narval Errante al atardecer](docs/images/narval-errante.png)
 
-It lets an MCP client inspect the live Blender scene and perform controlled operations on objects, materials, cameras, lights, render settings, animation, UVs, Geometry Nodes, imports, exports, and Python execution.
+`blender-ai-mcp` is a local Model Context Protocol (MCP) server plus Blender addon bridge for AI-assisted 3D workflows. Version **1.1.0** publishes **168 tools** for objects, mesh editing, modeling pipelines, materials, reference modeling, quality validation, cameras, lighting, rendering, animation, UVs, Geometry Nodes, scripting, and import/export.
 
-## What Is Included
-
-- `server/`: Python MCP server and tool registry.
-- `blender_addon/`: Blender addon that receives commands from the local bridge.
-- `blender_ai_mcp/`: package entry points for MCP clients.
-- `docs/`: setup, tool reference, and AI usage notes.
+**Tested only on Blender 5.3.1.** Blender 3.6 LTS and 4.x are not tested; do not assume they work.
 
 ## Requirements
 
-- Blender 3.6 LTS or newer.
-- Python 3.10 or newer.
-- Claude Desktop or another MCP-compatible client.
+- **Blender 5.3.1** (the only tested version; other versions are untested).
+- Python 3.10 or newer for the MCP server.
+- An MCP-compatible client (Claude Desktop or another MCP client).
+- Network access to check out the `v1.1.0` source tag and install Python packages.
+- Git and a local shell/PowerShell for source installation.
 
-## Quick Start
+## Install the Blender addon (release ZIP)
 
-1. Create and activate a virtual environment.
+1. Download `ai_mcp_bridge.zip` from the **v1.1.0 release**.
+2. In Blender open **Edit > Preferences > Add-ons**, open the install dropdown, and choose **Install from Disk...**.
+3. Select **`ai_mcp_bridge.zip`**. Do **not** select `blender_addon/__init__.py` as the addon file.
+4. Enable **AI MCP Bridge**. If you are updating an existing installation, restart Blender after installing the new ZIP.
+5. Open the 3D Viewport sidebar (`N`), open the **AI MCP** tab, confirm **Host `127.0.0.1`** and **Port `9876`**, and click **Start Server**.
 
-   ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   pip install -r requirements.txt
-   ```
+## Install the MCP server from tag `v1.1.0`
 
-2. Install the addon from `blender_addon/`.
+Install the server into a dedicated virtual environment from the source code of tag `v1.1.0`. The environment must be outside any temporary checkout you intend to delete, and the MCP configuration must use the **absolute path** of the environment's `blender-ai-mcp` executable. That makes the server work from any working directory.
 
-   In Blender, open `Edit > Preferences > Add-ons > Install...`, select `blender_addon/__init__.py`, and enable **AI MCP Bridge**.
+### Windows (PowerShell)
 
-3. Start the addon server in Blender.
+```powershell
+git clone --branch v1.1.0 --depth 1 <repository-url> blender-ai-mcp
+cd blender-ai-mcp
+py -3.10 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install .
+```
 
-   In the 3D Viewport sidebar, open the **AI MCP** panel, confirm port `9876`, and click **Start Server**.
+The installed executable is:
 
-4. Configure your MCP client using `mcp_config_example.json`.
+```text
+C:\path\to\blender-ai-mcp\.venv\Scripts\blender-ai-mcp.exe
+```
 
-5. Restart the client and confirm the `blender` server is available.
+### macOS / Linux
 
-## MCP Config
+```bash
+git clone --branch v1.1.0 --depth 1 <repository-url> blender-ai-mcp
+cd blender-ai-mcp
+python3.10 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install .
+```
 
-Example:
+The installed executable is:
+
+```text
+/path/to/blender-ai-mcp/.venv/bin/blender-ai-mcp
+```
+
+## MCP client configuration
+
+Use the absolute path to the `blender-ai-mcp` executable created in your environment. Do not use a bare `python` command, `cwd`, or `python -m blender_ai_mcp.server.main`; the console executable runs the installed package from any folder.
+
+Example `mcp_config_example.json` (Windows placeholder path):
 
 ```json
 {
   "mcpServers": {
     "blender": {
-      "command": "python",
-      "args": ["-m", "blender_ai_mcp.server.main"],
+      "command": "C:\\path\\to\\blender-ai-mcp\\.venv\\Scripts\\blender-ai-mcp.exe",
+      "args": [],
       "env": {
-        "BLENDER_MCP_PORT": "9876",
-        "BLENDER_MCP_HOST": "localhost"
+        "BLENDER_MCP_HOST": "127.0.0.1",
+        "BLENDER_MCP_PORT": "9876"
       }
     }
   }
 }
 ```
 
-If you use a project virtual environment, set `command` to that environment's Python executable.
+For macOS/Linux use the absolute `/path/to/blender-ai-mcp/.venv/bin/blender-ai-mcp` path. The host in the examples is `127.0.0.1` (loopback only).
 
-## Typical Workflow
+## 168 tools and known limits
 
-1. Inspect the live scene with `get_scene_info` and `list_objects`.
-2. Create or reuse the target object.
-3. Fix the origin if `location` and `bounding_box_center` do not match.
-4. Position, align, and duplicate objects using the layout tools.
-5. Apply materials and modifiers.
-6. Validate overlaps, scale, and scene quality.
-7. Render a viewport preview before reporting the task done.
+The 168 tools are grouped into objects/mesh editing, asset pipeline, modeling core, reference modeling, hard-surface modeling, material pro, quality validation, materials, scene, camera, lighting, modifiers, animation, rendering, UV, Geometry Nodes, scripting, and import/export. See the complete parameter reference in [docs/TOOLS.md](docs/TOOLS.md).
 
-## Validation
+Main limits for this release:
 
-Run the test suite after code changes:
+- Only **Blender 5.3.1** has been tested; 3.6 LTS and 4.x are untested.
+- The bridge is local-only and runs arbitrary Python in Blender through `execute_python`, `evaluate_expression`, and the modeling tools; treat it as trusted-local access.
+- Import/export formats depend on the Blender operators available in the running version. DXF is unsupported; SVG is import-only when its operator exists and has no built-in exporter.
+- `polish_topology` preserves shape keys and custom normals by skipping destructive topology merge/loose cleanup on those meshes and reporting it.
+- Geometry Nodes input validation and some legacy compatibility branches are limited; polygons with extremely large coordinates or non-Blender 5.3 edge cases are untested.
+- `render_viewport_to_base64` is unavailable in background Blender (no OpenGL context); use `render_image` instead.
 
-```powershell
-pytest
-```
+The full consolidated list is in the **Límites conocidos** section of [docs/TOOL_PROGRESS.md](docs/TOOL_PROGRESS.md).
 
-Useful checks:
+## Security
 
-- `ruff check .`
-- `uv run --extra dev pytest tests`
+**Any local program can connect to port `9876` and execute code in Blender** through the bridge, including `execute_python` and `evaluate_expression`. This is equivalent to granting local Python execution inside your Blender session.
+
+- Keep the addon listening on `127.0.0.1` (loopback) and port `9876`.
+- Never expose the port to the network, bind it to `0.0.0.0`, or forward it through a firewall or proxy.
+- Stop the bridge with **Stop Server** in the AI MCP panel when you finish, and disable the addon server when not in use.
+- Run Blender and the MCP client only in a trusted local session.
+
+## For skill authors
+
+Requirements for skills that drive this server:
+
+- Blender **5.3.1** running with **AI MCP Bridge 1.1.0** enabled and its local server started on `127.0.0.1:9876`.
+- `blender-ai-mcp` **1.1.0** installed in a virtual environment and configured in the MCP client via the absolute `blender-ai-mcp` executable path.
+- The local bridge and MCP client use the same host (`127.0.0.1`) and port (`9876`).
+
+Check the connection first by calling `get_scene_info` through the MCP server. A working connection returns a success envelope with the active scene name, frame range, active camera, render engine, and object/collection information. Then inspect `list_objects` or the relevant tool before mutating the scene.
+
+Compatible release version: **1.1.0**. The full tool contracts and current parameters are in [docs/TOOLS.md](docs/TOOLS.md). Behavior notes and known limits are in [docs/TOOL_PROGRESS.md](docs/TOOL_PROGRESS.md).
 
 ## Documentation
 
 - [Setup guide](docs/SETUP.md)
-- [Tool reference](docs/TOOLS.md)
+- [Tool reference — 168 tools](docs/TOOLS.md)
+- [Tool progress and known limits](docs/TOOL_PROGRESS.md)
+- [Changelog](CHANGELOG.md)
 - [AI usage guide](docs/AI_README.md)
-
-## Safety
-
-The `execute_python` and expression-evaluation tools are for trusted local workflows only. Do not expose the Blender addon socket to a public network.
 
 ## License
 

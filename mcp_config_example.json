@@ -1,11 +1,11 @@
 {
   "mcpServers": {
     "blender": {
-      "command": "python",
-      "args": ["-m", "blender_ai_mcp.server.main"],
+      "command": "C:\\path\\to\\blender-ai-mcp\\.venv\\Scripts\\blender-ai-mcp.exe",
+      "args": [],
       "env": {
-        "BLENDER_MCP_PORT": "9876",
-        "BLENDER_MCP_HOST": "localhost"
+        "BLENDER_MCP_HOST": "127.0.0.1",
+        "BLENDER_MCP_PORT": "9876"
       }
     }
   }
