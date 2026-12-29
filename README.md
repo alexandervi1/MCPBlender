@@ -2,34 +2,34 @@
 
 ![Narval Errante al atardecer](docs/images/narval-errante.png)
 
-`blender-ai-mcp` is a local Model Context Protocol (MCP) server plus Blender addon bridge for AI-assisted 3D workflows. Version **1.1.0** publishes **168 tools** for objects, mesh editing, modeling pipelines, materials, reference modeling, quality validation, cameras, lighting, rendering, animation, UVs, Geometry Nodes, scripting, and import/export.
+`blender-ai-mcp` is a local Model Context Protocol (MCP) server plus Blender addon bridge for AI-assisted 3D workflows. Version **1.1.1** publishes **168 tools** for objects, mesh editing, modeling pipelines, materials, reference modeling, quality validation, cameras, lighting, rendering, animation, UVs, Geometry Nodes, scripting, and import/export.
 
 **Tested only on Blender 5.3.1.** Blender 3.6 LTS and 4.x are not tested; do not assume they work.
 
 ## Requirements
 
 - **Blender 5.3.1** (the only tested version; other versions are untested).
-- Python 3.10 or newer (Python 3.10 o posterior) for the MCP server.
+- Python 3.10 or newer (Python 3.10 o posterior; probado con 3.12 y 3.14) for the MCP server.
 - An MCP-compatible client (Claude Desktop or another MCP client).
-- Network access to check out the `v1.1.0` source tag and install Python packages.
+- Network access to check out the `v1.1.1` source tag and install Python packages.
 - Git and a local shell/PowerShell for source installation.
 
 ## Install the Blender addon (release ZIP)
 
-1. Download [`ai_mcp_bridge.zip`](https://github.com/alexandervi1/MCPBlender/releases/tag/v1.1.0) from the **v1.1.0 release**.
+1. Download [`ai_mcp_bridge.zip`](https://github.com/alexandervi1/MCPBlender/releases/tag/v1.1.1) from the **v1.1.1 release**.
 2. In Blender open **Edit > Preferences > Add-ons**, open the install dropdown, and choose **Install from Disk...**.
 3. Select **`ai_mcp_bridge.zip`**. Do **not** select `blender_addon/__init__.py` as the addon file.
 4. Enable **AI MCP Bridge**. If you are updating an existing installation, restart Blender after installing the new ZIP.
 5. Open the 3D Viewport sidebar (`N`), open the **AI MCP** tab, confirm **Host `127.0.0.1`** and **Port `9876`**, and click **Start AI MCP Server**.
 
-## Install the MCP server from tag `v1.1.0`
+## Install the MCP server from tag `v1.1.1`
 
-Install the server into a dedicated virtual environment from the source code of tag `v1.1.0`. The environment must be outside any temporary checkout you intend to delete, and the MCP configuration must use the **absolute path** of the environment's `blender-ai-mcp` executable. That makes the server work from any working directory.
+Install the server into a dedicated virtual environment from the source code of tag `v1.1.1`. The environment must be outside any temporary checkout you intend to delete, and the MCP configuration must use the **absolute path** of the environment's `blender-ai-mcp` executable. That makes the server work from any working directory.
 
 ### Windows (PowerShell)
 
 ```powershell
-git clone --branch v1.1.0 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
+git clone --branch v1.1.1 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
 cd blender-ai-mcp
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
@@ -45,7 +45,7 @@ C:\path\to\blender-ai-mcp\.venv\Scripts\blender-ai-mcp.exe
 ### macOS / Linux
 
 ```bash
-git clone --branch v1.1.0 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
+git clone --branch v1.1.1 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
 cd blender-ai-mcp
 python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
@@ -110,13 +110,13 @@ The full consolidated list is in the **Límites conocidos** section of [docs/TOO
 
 Requirements for skills that drive this server:
 
-- Blender **5.3.1** running with **AI MCP Bridge 1.1.0** enabled and its local server started on `127.0.0.1:9876`.
-- `blender-ai-mcp` **1.1.0** installed in a virtual environment and configured in the MCP client via the absolute `blender-ai-mcp` executable path.
+- Blender **5.3.1** running with **AI MCP Bridge 1.1.1** enabled and its local server started on `127.0.0.1:9876`.
+- `blender-ai-mcp` **1.1.1** installed in a virtual environment and configured in the MCP client via the absolute `blender-ai-mcp` executable path.
 - The local bridge and MCP client use the same host (`127.0.0.1`) and port (`9876`).
 
 Check the connection first by calling `get_scene_info` through the MCP server. A working connection returns a success envelope with the active scene name, frame range, active camera, render engine, and object/collection information. Then inspect `list_objects` or the relevant tool before mutating the scene.
 
-Compatible release version: **1.1.0**. The full tool contracts and current parameters are in [docs/TOOLS.md](docs/TOOLS.md). Behavior notes and known limits are in [docs/TOOL_PROGRESS.md](docs/TOOL_PROGRESS.md).
+Compatible release version: **1.1.1**. The full tool contracts and current parameters are in [docs/TOOLS.md](docs/TOOLS.md). Behavior notes and known limits are in [docs/TOOL_PROGRESS.md](docs/TOOL_PROGRESS.md).
 
 ## Documentation
 

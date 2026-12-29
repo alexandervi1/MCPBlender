@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "blender-ai-mcp"
-version = "1.1.0"
+version = "1.1.1"
 description = "Model Context Protocol server and Blender addon for AI-driven 3D modeling workflows."
 readme = "docs/README.md"
 requires-python = ">=3.10"
@@ -23,8 +23,8 @@ classifiers = [
 ]
 dependencies = [
   "mcp==1.9.4",
-  "pydantic==2.11.7",
-  "typing-extensions==4.14.0",
+  "pydantic==2.12.5",
+  "typing-extensions==4.15.0",
   "imageio>=2.30.0",
   "Pillow>=10.0.0",
 ]

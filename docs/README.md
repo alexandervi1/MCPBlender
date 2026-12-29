@@ -1,4 +1,4 @@
-# blender-ai-mcp 1.1.0
+# blender-ai-mcp 1.1.1
 
 ![Narval Errante al atardecer](images/narval-errante.png)
 
@@ -9,25 +9,25 @@
 ## Requirements
 
 - **Blender 5.3.1** (tested version; other versions are untested).
-- Python 3.10 or newer (Python 3.10 o posterior) for the MCP server.
+- Python 3.10 or newer (Python 3.10 o posterior; probado con 3.12 y 3.14) for the MCP server.
 - An MCP-compatible client.
-- Network access to obtain the `v1.1.0` tag source and install Python dependencies.
+- Network access to obtain the `v1.1.1` tag source and install Python dependencies.
 - Git and a local shell/PowerShell.
 
 ## Install the Blender addon
 
-1. Download [`ai_mcp_bridge.zip`](https://github.com/alexandervi1/MCPBlender/releases/tag/v1.1.0) from the **v1.1.0 release**.
+1. Download [`ai_mcp_bridge.zip`](https://github.com/alexandervi1/MCPBlender/releases/tag/v1.1.1) from the **v1.1.1 release**.
 2. In Blender open **Edit > Preferences > Add-ons** and use **Install from Disk...**.
 3. Select **`ai_mcp_bridge.zip`**, not `blender_addon/__init__.py`.
 4. Enable **AI MCP Bridge**. When updating the addon, **restart Blender** after installing the new ZIP.
 5. Open the 3D Viewport sidebar (`N`), open the **AI MCP** tab, set **Host `127.0.0.1`** and **Port `9876`**, and click **Start AI MCP Server**.
 
-## Install the server from tag `v1.1.0`
+## Install the server from tag `v1.1.1`
 
-Create a dedicated virtual environment and install from the `v1.1.0` source tag:
+Create a dedicated virtual environment and install from the `v1.1.1` source tag:
 
 ```powershell
-git clone --branch v1.1.0 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
+git clone --branch v1.1.1 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
 cd blender-ai-mcp
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
@@ -37,7 +37,7 @@ py -3 -m venv .venv
 macOS/Linux:
 
 ```bash
-git clone --branch v1.1.0 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
+git clone --branch v1.1.1 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
 cd blender-ai-mcp
 python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
@@ -95,9 +95,9 @@ Main limits:
 
 Requirements:
 
-- Blender **5.3.1** with **AI MCP Bridge 1.1.0** installed from `ai_mcp_bridge.zip`, enabled, and its server started on `127.0.0.1:9876`.
-- MCP server **1.1.0** installed in a virtual environment and configured through the absolute path to its `blender-ai-mcp` executable.
-- Compatible release version: **1.1.0** (tested with Blender 5.3.1).
+- Blender **5.3.1** with **AI MCP Bridge 1.1.1** installed from `ai_mcp_bridge.zip`, enabled, and its server started on `127.0.0.1:9876`.
+- MCP server **1.1.1** installed in a virtual environment and configured through the absolute path to its `blender-ai-mcp` executable.
+- Compatible release version: **1.1.1** (tested with Blender 5.3.1).
 
 Verify the connection before doing work by calling `get_scene_info` through the MCP server and checking for a success envelope with the scene name, frame range, active camera, render engine, and object/collection information. Use the current parameter reference in [TOOLS.md](TOOLS.md) and honor the limits in [TOOL_PROGRESS.md](TOOL_PROGRESS.md).
 

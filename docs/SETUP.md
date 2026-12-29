@@ -1,20 +1,20 @@
 # Setup Guide
 
-This guide installs the **blender-ai-mcp 1.1.0** local MCP server and Blender addon. It is tested only on **Blender 5.3.1**; Blender 3.6 LTS and 4.x are not tested.
+This guide installs the **blender-ai-mcp 1.1.1** local MCP server and Blender addon. It is tested only on **Blender 5.3.1**; Blender 3.6 LTS and 4.x are not tested.
 
 ## Requirements
 
 - **Blender 5.3.1** (only tested version; other versions are untested).
-- Python 3.10 or newer (Python 3.10 o posterior) for the MCP server.
+- Python 3.10 or newer (Python 3.10 o posterior; probado con 3.12 y 3.14) for the MCP server.
 - Git and a local shell or PowerShell.
-- Network access to check out tag `v1.1.0` and install Python packages.
+- Network access to check out tag `v1.1.1` and install Python packages.
 - An MCP-compatible client such as Claude Desktop.
 
 The addon and MCP server must use the same loopback host and port. The examples use **`127.0.0.1:9876`**.
 
 ## 1. Download and install the Blender addon
 
-1. Download [`ai_mcp_bridge.zip`](https://github.com/alexandervi1/MCPBlender/releases/tag/v1.1.0) from the **v1.1.0 release**.
+1. Download [`ai_mcp_bridge.zip`](https://github.com/alexandervi1/MCPBlender/releases/tag/v1.1.1) from the **v1.1.1 release**.
 2. Open Blender and go to **Edit > Preferences > Add-ons**.
 3. Use the addon install menu and choose **Install from Disk...**.
 4. Select **`ai_mcp_bridge.zip`**. Do **not** select `blender_addon/__init__.py`.
@@ -23,14 +23,14 @@ The addon and MCP server must use the same loopback host and port. The examples 
 
 Do not install the zip by picking a Python file from the repository; the release ZIP is the supported addon package.
 
-## 2. Install the MCP server from tag `v1.1.0`
+## 2. Install the MCP server from tag `v1.1.1`
 
-Use a dedicated virtual environment created from the source of tag `v1.1.0`. The MCP configuration must invoke the environment's **absolute `blender-ai-mcp` executable**, which makes the server work from any working directory.
+Use a dedicated virtual environment created from the source of tag `v1.1.1`. The MCP configuration must invoke the environment's **absolute `blender-ai-mcp` executable**, which makes the server work from any working directory.
 
 ### Windows (PowerShell)
 
 ```powershell
-git clone --branch v1.1.0 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
+git clone --branch v1.1.1 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
 cd blender-ai-mcp
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
@@ -46,7 +46,7 @@ C:\path\to\blender-ai-mcp\.venv\Scripts\blender-ai-mcp.exe
 ### macOS
 
 ```bash
-git clone --branch v1.1.0 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
+git clone --branch v1.1.1 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
 cd blender-ai-mcp
 python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
@@ -62,7 +62,7 @@ Installed executable:
 ### Linux
 
 ```bash
-git clone --branch v1.1.0 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
+git clone --branch v1.1.1 --depth 1 https://github.com/alexandervi1/MCPBlender.git blender-ai-mcp
 cd blender-ai-mcp
 python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
@@ -154,9 +154,9 @@ Key limits:
 
 A compatible skill requires:
 
-- Blender **5.3.1** with **AI MCP Bridge 1.1.0** enabled and started on `127.0.0.1:9876`.
-- MCP server **1.1.0** configured with the absolute path to the environment's `blender-ai-mcp` executable.
-- Compatible release version: **1.1.0**.
+- Blender **5.3.1** with **AI MCP Bridge 1.1.1** enabled and started on `127.0.0.1:9876`.
+- MCP server **1.1.1** configured with the absolute path to the environment's `blender-ai-mcp` executable.
+- Compatible release version: **1.1.1**.
 
 Start by calling `get_scene_info` and confirming a success envelope. Use [TOOLS.md](TOOLS.md) for the current 168-tool parameter reference and [TOOL_PROGRESS.md](TOOL_PROGRESS.md) for known limits.
 
@@ -190,7 +190,7 @@ Any local program can connect to port **9876** and execute code in Blender throu
 
 ### Python version issues
 
-Use Python 3.10 or newer (Python 3.10 o posterior) for the MCP server. Blender's embedded Python is used only inside Blender by the addon.
+Use Python 3.10 or newer (Python 3.10 o posterior; probado con 3.12 y 3.14) for the MCP server. Blender's embedded Python is used only inside Blender by the addon.
 
 ## Running Tests
 

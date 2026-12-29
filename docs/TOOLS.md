@@ -25,7 +25,7 @@ Error:
 
 Tool inputs are validated with Pydantic v2 before commands are sent to Blender. Vector fields use `[x, y, z]` unless noted. Color fields accept hex strings such as `"#ffcc33"` or RGBA arrays such as `[1.0, 0.8, 0.2, 1.0]`.
 
-This reference covers the 168 tools published by blender-ai-mcp 1.1.0. Parameters match the live Pydantic input schemas from `build_registry(strict=True)`. The project is tested on Blender 5.3.1 only; other Blender versions are not tested. See [TOOL_PROGRESS.md](TOOL_PROGRESS.md) for known limits.
+This reference covers the 168 tools published by blender-ai-mcp 1.1.1. Parameters match the live Pydantic input schemas from `build_registry(strict=True)`. The project is tested on Blender 5.3.1 only; other Blender versions are not tested. Python 3.10 o posterior; probado con 3.12 y 3.14. See [TOOL_PROGRESS.md](TOOL_PROGRESS.md) for known limits.
 
 ## Objects and Mesh Editing (29 tools)
 

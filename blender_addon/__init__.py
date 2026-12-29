@@ -12,7 +12,7 @@ from . import server
 bl_info = {
     "name": "AI MCP Bridge",
     "author": "blender-ai-mcp",
-    "version": (1, 1, 0),
+    "version": (1, 1, 1),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > AI MCP",
     "description": "Connects Blender to AI via MCP protocol",

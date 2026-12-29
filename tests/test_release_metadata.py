@@ -1,4 +1,4 @@
-"""Release metadata and tool-reference consistency tests for v1.1.0."""
+"""Release metadata and tool-reference consistency tests for v1.1.1."""
 
 from __future__ import annotations
 
@@ -18,8 +18,8 @@ def _read(relative: str) -> str:
     return (ROOT / relative).read_text(encoding="utf-8")
 
 
-def test_version_metadata_is_consistent_at_1_1_0() -> None:
-    """Package, server, addon, and lockfile versions all agree on 1.1.0."""
+def test_version_metadata_is_consistent_at_1_1_1() -> None:
+    """Package, server, addon, and lockfile versions all agree on 1.1.1."""
     pyproject = _read("pyproject.toml")
     project_version = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject)
     assert project_version is not None
@@ -51,7 +51,7 @@ def test_version_metadata_is_consistent_at_1_1_0() -> None:
         "addon": ".".join(str(part) for part in bl_info["version"]),
         "uv.lock": package_match.group(1),
     }
-    assert versions == {key: "1.1.0" for key in versions}
+    assert versions == {key: "1.1.1" for key in versions}
 
     requirements = _read("requirements.txt")
     for dependency in ("imageio>=2.30.0", "Pillow>=10.0.0"):

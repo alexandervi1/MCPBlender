@@ -2,6 +2,20 @@
 
 All notable changes to `blender-ai-mcp` are documented here.
 
+## [1.1.1] - 2026-12-28
+
+### Fixed
+
+- Installation on Python 3.14: updated `pydantic` to `2.12.5` and `typing-extensions`
+  to `4.15.0` (with the corresponding `pydantic-core` resolution in `uv.lock`) so
+  wheels/installation work on Python 3.14.
+- Python compatibility statement: Python 3.10 o posterior; probado con 3.12 y 3.14.
+
+### Changed
+
+- Version metadata, release documentation, and the addon ZIP are updated to 1.1.1.
+  The 168 tools and their behavior are unchanged.
+
 ## [1.1.0] - 2026-12-28
 
 ### Release and distribution
