@@ -17,6 +17,7 @@ import sys
 import threading
 import traceback
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import bpy
@@ -7566,7 +7567,8 @@ def _l11_scene_model_bounds() -> tuple[Vector, Vector]:
 
 
 def render_orthographic_view(params: dict[str, Any]) -> dict[str, Any]:
-    """Create/reuse a marked ortho camera and optionally render with full restore."""
+    """Create/reuse a marked ortho camera, auto-fit or explicit, and optionally render."""
+    from bpy_extras.object_utils import world_to_camera_view
     raw_view = params.get("view", "FRONT")
     if raw_view is None:
         raw_view = "FRONT"
@@ -7588,10 +7590,14 @@ def render_orthographic_view(params: dict[str, Any]) -> dict[str, Any]:
     if width != int(width) or height != int(height) or width < 1 or height < 1:
         raise CommandError("InvalidParams", "resolution must contain positive integer pixel sizes.", 400)
     width_int, height_int = int(width), int(height)
-    raw_ortho_scale = params.get("ortho_scale", 6.0)
-    ortho_scale = 6.0 if raw_ortho_scale is None else _l11_require_number(
-        raw_ortho_scale, "ortho_scale", minimum=0.0, strict_min=True
-    )
+    raw_ortho_scale = params.get("ortho_scale")
+    explicit_scale = raw_ortho_scale is not None
+    if explicit_scale:
+        ortho_scale_explicit = _l11_require_number(
+            raw_ortho_scale, "ortho_scale", minimum=0.0, strict_min=True
+        )
+    else:
+        ortho_scale_explicit = None
     render_flag = _l11_optional_bool(params, "render", False)
     raw_output = params.get("output_path")
     if raw_output is not None and (not isinstance(raw_output, str) or not raw_output.strip()):
@@ -7609,6 +7615,7 @@ def render_orthographic_view(params: dict[str, Any]) -> dict[str, Any]:
             if obj.type == "CAMERA"
             and obj.get("mcp:reference_ortho_camera") is True
             and obj.get("mcp:reference_ortho_camera_name") == raw_camera_name
+            and obj.library is None
         ),
         None,
     )
@@ -7624,13 +7631,11 @@ def render_orthographic_view(params: dict[str, Any]) -> dict[str, Any]:
         camera["mcp:reference_ortho_camera_name"] = raw_camera_name
     else:
         camera = marked_camera
-    camera.data.type = "ORTHO"
-    camera.data.ortho_scale = float(ortho_scale)
+    scene = bpy.context.scene
     min_v, max_v = _l11_scene_model_bounds()
     center = (min_v + max_v) / 2.0
     model_size = max_v - min_v
-    radius = max(max(float(model_size.x), float(model_size.y), float(model_size.z)) / 2.0, 1e-3)
-    distance = max(10.0, float(ortho_scale) * 1.5 + radius * 2.0)
+    radius = max(float(max(model_size.x, model_size.y, model_size.z)) / 2.0, 1e-3)
     forward_map = {
         "FRONT": Vector((0.0, 1.0, 0.0)),
         "BACK": Vector((0.0, -1.0, 0.0)),
@@ -7644,19 +7649,97 @@ def render_orthographic_view(params: dict[str, Any]) -> dict[str, Any]:
         "TOP": (0.0, 0.0, 0.0),
     }
     forward = forward_map[view]
-    camera.location = center - forward * distance
+    camera.data.type = "ORTHO"
     camera.rotation_mode = "XYZ"
     camera.rotation_euler = rotation_map[view]
-    with contextlib.suppress(Exception):
-        camera.data.clip_start = 0.1
-        camera.data.clip_end = distance + radius * 4.0 + 100.0
+    old_res_x = scene.render.resolution_x
+    old_res_y = scene.render.resolution_y
+    scene.render.resolution_x = width_int
+    scene.render.resolution_y = height_int
+    corners = [
+        Vector((x, y, z))
+        for x in (min_v.x, max_v.x)
+        for y in (min_v.y, max_v.y)
+        for z in (min_v.z, max_v.z)
+    ]
+    temp_distance = radius * 4.0 + 10.0
+    camera.location = center - forward * temp_distance
+    camera.data.ortho_scale = 1.0 if not explicit_scale else float(ortho_scale_explicit)
     bpy.context.view_layer.update()
-    scene = bpy.context.scene
+    auto_margin = 0.06
+    if explicit_scale:
+        ortho_scale_used = float(ortho_scale_explicit)
+        ortho_scale_auto = False
+    else:
+        unit_projections = [world_to_camera_view(scene, camera, corner) for corner in corners]
+        max_half = max(
+            max(abs(float(point.x) - 0.5), abs(float(point.y) - 0.5))
+            for point in unit_projections
+        )
+        allowed_half = max(0.05, 0.5 - auto_margin)
+        ortho_scale_used = max(0.01, max_half / allowed_half) if max_half > 1e-9 else 1.0
+        ortho_scale_auto = True
+    camera.data.ortho_scale = float(ortho_scale_used)
+    distance = max(10.0, float(ortho_scale_used) * 1.5 + radius * 2.0)
+    camera.location = center - forward * distance
+    clip_start = 0.01
+    clip_end = distance + radius * 4.0 + 100.0
+    with contextlib.suppress(Exception):
+        camera.data.clip_start = clip_start
+        camera.data.clip_end = clip_end
+    bpy.context.view_layer.update()
+    projections = [world_to_camera_view(scene, camera, corner) for corner in corners]
+    proj_x = [float(point.x) for point in projections]
+    proj_y = [float(point.y) for point in projections]
+    proj_z = [float(point.z) for point in projections]
+    fits_in_frame = (
+        min(proj_x) >= -1e-5
+        and max(proj_x) <= 1.0 + 1e-5
+        and min(proj_y) >= -1e-5
+        and max(proj_y) <= 1.0 + 1e-5
+    )
+    cropped = not fits_in_frame
+    warnings: list[str] = []
+    if explicit_scale and cropped:
+        warnings.append(
+            f"Explicit ortho_scale={ortho_scale_used:.6g} crops the visible model: "
+            f"projected corners span x={min(proj_x):.4f}..{max(proj_x):.4f}, "
+            f"y={min(proj_y):.4f}..{max(proj_y):.4f} (must stay within 0..1). "
+            "Increase ortho_scale or omit/null it for auto-fit."
+        )
+    scene.render.resolution_x = old_res_x
+    scene.render.resolution_y = old_res_y
+    bpy.context.view_layer.update()
     old_camera = scene.camera
-    old_width = scene.render.resolution_x
-    old_height = scene.render.resolution_y
+    old_width = old_res_x
+    old_height = old_res_y
     old_output_path = scene.render.filepath
     old_camera_name = old_camera.name if old_camera is not None else None
+    common = {
+        "camera": camera.name,
+        "object_name": camera.name,
+        "view": view,
+        "output_path": raw_output,
+        "ortho_scale": float(ortho_scale_used),
+        "ortho_scale_auto": ortho_scale_auto,
+        "auto_fit_margin_fraction": auto_margin,
+        "cropped": cropped,
+        "fits_in_frame": fits_in_frame,
+        "projected_bounds": {
+            "x": [min(proj_x), max(proj_x)],
+            "y": [min(proj_y), max(proj_y)],
+            "depth": [min(proj_z), max(proj_z)],
+        },
+        "clip_start": float(camera.data.clip_start),
+        "clip_end": float(camera.data.clip_end),
+        "reused_camera": reused_camera,
+        "camera_location": [float(v) for v in camera.matrix_world.translation],
+        "camera_forward": [float(v) for v in forward],
+        "model_bounds": {"min": list(min_v), "max": list(max_v), "center": list(center)},
+        "resolution": [width_int, height_int],
+        "warnings": warnings,
+        "warning": warnings[0] if warnings else None,
+    }
     if not render_flag:
         scene.camera = camera
         scene.render.resolution_x = width_int
@@ -7664,18 +7747,8 @@ def render_orthographic_view(params: dict[str, Any]) -> dict[str, Any]:
         if raw_output is not None:
             scene.render.filepath = raw_output
         bpy.context.view_layer.update()
-        return {
-            "camera": camera.name,
-            "object_name": camera.name,
-            "view": view,
-            "output_path": raw_output,
+        common.update({
             "rendered": False,
-            "reused_camera": reused_camera,
-            "ortho_scale": float(ortho_scale),
-            "camera_location": [float(v) for v in camera.matrix_world.translation],
-            "camera_forward": [float(v) for v in forward],
-            "model_bounds": {"min": list(min_v), "max": list(max_v), "center": list(center)},
-            "resolution": [width_int, height_int],
             "persistent_changes": {
                 "active_camera": {"before": old_camera_name, "after": camera.name},
                 "resolution": {
@@ -7688,15 +7761,17 @@ def render_orthographic_view(params: dict[str, Any]) -> dict[str, Any]:
                     "changed": scene.render.filepath != old_output_path,
                 },
                 "camera_type": "ORTHO",
-                "ortho_scale": float(ortho_scale),
+                "ortho_scale": float(ortho_scale_used),
+                "ortho_scale_auto": ortho_scale_auto,
             },
             "documentation": (
                 "render=False leaves active_camera, resolution_x/y and (when supplied) "
                 "output_path changed for review; render=True restores them. The marked "
-                "orthographic camera, its type, ortho_scale and view pose persist."
+                "orthographic camera, its type, ortho_scale, clip range and view pose persist. "
+                "Omitted/null ortho_scale auto-fits visible world bounds with a 6% margin per side."
             ),
-            "warnings": [],
-        }
+        })
+        return common
     old_snapshot = _snapshot_render_output(scene)
     old_selected = list(bpy.context.selected_objects)
     old_active = bpy.context.view_layer.objects.active
@@ -7709,7 +7784,11 @@ def render_orthographic_view(params: dict[str, Any]) -> dict[str, Any]:
         bpy.context.view_layer.update()
         render_result = render_image({"output_path": raw_output, "wait": True})
         actual_path = render_result.get("filepath") or raw_output
-        if not isinstance(actual_path, str) or not os.path.isfile(actual_path) or os.path.getsize(actual_path) <= 0:
+        if (
+            not isinstance(actual_path, str)
+            or not os.path.isfile(actual_path)
+            or os.path.getsize(actual_path) <= 0
+        ):
             raise CommandError("RenderFailed", f"Rendered file was not created: '{actual_path}'.", 500)
         image = bpy.data.images.load(actual_path, check_existing=False)
         try:
@@ -7732,22 +7811,13 @@ def render_orthographic_view(params: dict[str, Any]) -> dict[str, Any]:
             scene.frame_set(old_frame)
         with contextlib.suppress(Exception):
             bpy.context.view_layer.update()
-    return {
-        "camera": camera.name,
-        "object_name": camera.name,
-        "view": view,
-        "output_path": raw_output,
+    common.update({
         "filepath": actual_path,
         "rendered": True,
         "render_resolution": [width_int, height_int],
         "actual_resolution": actual_size,
         "file_exists": True,
         "file_size": int(os.path.getsize(actual_path)),
-        "reused_camera": reused_camera,
-        "ortho_scale": float(ortho_scale),
-        "camera_location": [float(v) for v in camera.matrix_world.translation],
-        "camera_forward": [float(v) for v in forward],
-        "model_bounds": {"min": list(min_v), "max": list(max_v), "center": list(center)},
         "restored": True,
         "restored_active_camera": old_camera_name,
         "restored_resolution": [old_width, old_height],
@@ -7757,8 +7827,8 @@ def render_orthographic_view(params: dict[str, Any]) -> dict[str, Any]:
             "image/output settings, selection, active object and current frame using the "
             "batch 9 render helpers; the marked orthographic camera remains available."
         ),
-        "warnings": [],
-    }
+    })
+    return common
 
 
 def compare_silhouette_bounds(params: dict[str, Any]) -> dict[str, Any]:
@@ -12568,94 +12638,422 @@ def list_nodes(params: dict[str, Any]) -> dict[str, Any]:
     return {"nodes": nodes_list, "links": links_list}
 
 
-def import_file(params: dict[str, Any]) -> dict[str, Any]:
-    filepath = params["file_path"]
-    fmt = params.get("file_format", "AUTO").upper()
-    if fmt == "AUTO":
-        ext = os.path.splitext(filepath)[1].lower()
-        ext_map = {
-            ".fbx": "FBX", ".obj": "OBJ", ".gltf": "GLTF", ".glb": "GLTF",
-            ".stl": "STL", ".ply": "PLY", ".abc": "ABC", ".usd": "USD",
-            ".usda": "USD", ".usdc": "USD", ".usdz": "USD", ".svg": "SVG", ".dxf": "DXF"
-        }
-        fmt = ext_map.get(ext, "AUTO")
-    if fmt == "AUTO":
-        raise CommandError("UnknownFormat", "Could not automatically determine the file format.")
-    
-    pre_objs = set(bpy.data.objects)
-    
-    if fmt == "FBX":
-        bpy.ops.import_scene.fbx(filepath=filepath, **params.get("options", {}))
-    elif fmt == "OBJ":
-        if "obj_import" in dir(bpy.ops.wm):
-            bpy.ops.wm.obj_import(filepath=filepath, **params.get("options", {}))
-        else:
-            bpy.ops.import_scene.obj(filepath=filepath, **params.get("options", {}))
-    elif fmt in ("GLTF", "GLB"):
-        bpy.ops.import_scene.gltf(filepath=filepath, **params.get("options", {}))
-    elif fmt == "STL":
-        if "stl_import" in dir(bpy.ops.wm):
-            bpy.ops.wm.stl_import(filepath=filepath, **params.get("options", {}))
-        else:
-            bpy.ops.import_mesh.stl(filepath=filepath, **params.get("options", {}))
-    elif fmt == "PLY":
-        if "ply_import" in dir(bpy.ops.wm):
-            bpy.ops.wm.ply_import(filepath=filepath, **params.get("options", {}))
-        else:
-            bpy.ops.import_mesh.ply(filepath=filepath, **params.get("options", {}))
-    elif fmt == "ABC":
-        bpy.ops.wm.alembic_import(filepath=filepath, **params.get("options", {}))
-    elif fmt == "USD":
-        bpy.ops.wm.usd_import(filepath=filepath, **params.get("options", {}))
-    elif fmt == "SVG":
-        bpy.ops.import_curve.svg(filepath=filepath, **params.get("options", {}))
+_L12_DATA_ATTRS = (
+    "objects",
+    "meshes",
+    "materials",
+    "images",
+    "collections",
+    "curves",
+    "actions",
+    "node_groups",
+    "cameras",
+    "lights",
+    "libraries",
+)
+
+
+def _l12_snapshot_names() -> dict[str, set[str]]:
+    snapshot: dict[str, set[str]] = {}
+    for attr in _L12_DATA_ATTRS:
+        category = getattr(bpy.data, attr, None)
+        snapshot[attr] = {item.name for item in category} if category is not None else set()
+    return snapshot
+
+
+def _l12_rollback_names(before: dict[str, set[str]]) -> None:
+    for attr, remove_order in (
+        ("objects", "remove"),
+        ("collections", "remove"),
+        ("curves", "remove"),
+        ("meshes", "remove"),
+        ("materials", "remove"),
+        ("images", "remove"),
+        ("actions", "remove"),
+        ("node_groups", "remove"),
+        ("cameras", "remove"),
+        ("lights", "remove"),
+        ("libraries", "remove"),
+    ):
+        category = getattr(bpy.data, attr, None)
+        if category is None:
+            continue
+        for item in list(category):
+            if item.name in before.get(attr, set()):
+                continue
+            with contextlib.suppress(Exception):
+                getattr(category, remove_order)(item)
+    with contextlib.suppress(Exception):
+        bpy.context.view_layer.update()
+
+
+def _l12_new_names(before: dict[str, set[str]]) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {}
+    for attr in _L12_DATA_ATTRS:
+        category = getattr(bpy.data, attr, None)
+        if category is None:
+            continue
+        new_names = sorted(
+            item.name for item in category if item.name not in before.get(attr, set())
+        )
+        if new_names:
+            result[attr] = new_names
+    return result
+
+
+def _l12_import_operators() -> dict[str, tuple[Any, tuple[str, ...]]]:
+    operators: dict[str, tuple[Any, tuple[str, ...]]] = {}
+    import_scene = bpy.ops.import_scene
+    import_mesh = getattr(bpy.ops, "import_mesh", None)
+    wm = bpy.ops.wm
+    if "fbx" in dir(import_scene):
+        operators["FBX"] = (import_scene.fbx, (".fbx",))
+    if "obj_import" in dir(wm):
+        operators["OBJ"] = (wm.obj_import, (".obj",))
+    elif "obj" in dir(import_scene):
+        operators["OBJ"] = (import_scene.obj, (".obj",))
+    if "gltf" in dir(import_scene):
+        operators["GLTF"] = (import_scene.gltf, (".gltf",))
+        operators["GLB"] = (import_scene.gltf, (".glb",))
+    if "stl_import" in dir(wm):
+        operators["STL"] = (wm.stl_import, (".stl",))
+    elif import_mesh is not None and "stl" in dir(import_mesh):
+        operators["STL"] = (import_mesh.stl, (".stl",))
+    if "ply_import" in dir(wm):
+        operators["PLY"] = (wm.ply_import, (".ply",))
+    elif import_mesh is not None and "ply" in dir(import_mesh):
+        operators["PLY"] = (import_mesh.ply, (".ply",))
+    if "alembic_import" in dir(wm):
+        operators["ABC"] = (wm.alembic_import, (".abc",))
+    if "usd_import" in dir(wm):
+        operators["USD"] = (wm.usd_import, (".usd", ".usda", ".usdc", ".usdz"))
+    import_curve = getattr(bpy.ops, "import_curve", None)
+    if import_curve is not None and "svg" in dir(import_curve):
+        operators["SVG"] = (import_curve.svg, (".svg",))
+    return operators
+
+
+def _l12_resolve_format(
+    file_path: str,
+    raw_format: Any,
+    mode: str,
+    operators: dict[str, tuple[Any, tuple[str, ...]]],
+) -> tuple[str, Any]:
+    available = sorted(operators)
+    if raw_format is None:
+        raw_format = "AUTO"
+    if not isinstance(raw_format, str) or not raw_format.strip():
+        raise CommandError("InvalidParams", f"file_format must be a string or null for {mode}.", 400)
+    requested = raw_format.upper()
+    ext = os.path.splitext(file_path)[1].lower()
+    ext_map: dict[str, str] = {}
+    for fmt, (_operator, extensions) in operators.items():
+        for extension in extensions:
+            ext_map[extension] = fmt
+    if requested == "AUTO":
+        fmt = ext_map.get(ext)
+        if fmt is None or fmt not in operators:
+            raise CommandError(
+                "InvalidParams",
+                f"Could not determine {mode} format from extension '{ext or '(none)'}'. "
+                f"Available formats: {', '.join(available)}.",
+                400,
+            )
     else:
-        raise CommandError("UnsupportedFormat", f"Importer for format '{fmt}' is not implemented.")
-        
-    new_objs = list(set(bpy.data.objects) - pre_objs)
-    
-    if params.get("collection_name") and new_objs:
-        col = bpy.data.collections.get(params["collection_name"]) or bpy.data.collections.new(params["collection_name"])
-        if col.name not in bpy.context.scene.collection.children:
-            bpy.context.scene.collection.children.link(col)
-        for obj in new_objs:
-            if obj.name not in col.objects:
-                col.objects.link(obj)
-            for c in list(obj.users_collection):
-                if c != col:
-                    c.objects.unlink(obj)
-                    
-    return {"imported_count": len(new_objs), "imported_objects": [obj.name for obj in new_objs]}
+        fmt = requested
+        if fmt not in operators:
+            raise CommandError(
+                "UnsupportedFormat",
+                f"{mode.capitalize()} format '{fmt}' is not available in this Blender version. "
+                f"Available formats: {', '.join(available)}.",
+                400,
+            )
+    operator, extensions = operators[fmt]
+    if ext not in extensions:
+        expected = ", ".join(extensions)
+        raise CommandError(
+            "InvalidParams",
+            f"file_format {fmt} does not match extension '{ext or '(none)'}' for "
+            f"'{os.path.basename(file_path)}' ({mode}); expected {expected}.",
+            400,
+        )
+    return fmt, operator
+
+
+def _l12_validate_options(
+    operator: Any,
+    raw_options: Any,
+    reserved: set[str],
+    *,
+    reserved_reason: str,
+) -> dict[str, Any]:
+    if raw_options is None:
+        return {}
+    if not isinstance(raw_options, dict):
+        raise CommandError("InvalidParams", "options must be a JSON object/dict or null.", 400)
+    rna_type = operator.get_rna_type()
+    props = {
+        prop.identifier: prop
+        for prop in rna_type.properties
+        if prop.identifier not in {"rna_type", "filepath", "directory", "files"}
+    }
+    cleaned: dict[str, Any] = {}
+    for key, value in raw_options.items():
+        if not isinstance(key, str) or not key:
+            raise CommandError("InvalidParams", "options keys must be non-empty strings.", 400)
+        if key in reserved:
+            raise CommandError(
+                "InvalidParams",
+                f"options cannot set '{key}': {reserved_reason}.",
+                400,
+            )
+        prop = props.get(key)
+        if prop is None:
+            valid = ", ".join(sorted(props))
+            raise CommandError(
+                "InvalidParams",
+                f"Unknown option '{key}' for {rna_type.identifier}. Valid options: {valid}.",
+                400,
+            )
+        try:
+            converted = _validate_rna_value(prop, value, "Option", key)
+        except CommandError as exc:
+            raise CommandError(
+                "InvalidParams",
+                f"Invalid value for option '{key}': {exc.message}",
+                400,
+            ) from exc
+        cleaned[key] = converted
+    return cleaned
+
+
+def import_file(params: dict[str, Any]) -> dict[str, Any]:
+    """Import a supported 3D file with validation, rollback and collection control."""
+    file_path = params.get("file_path")
+    if not isinstance(file_path, str) or not file_path.strip():
+        raise CommandError("InvalidParams", "file_path must be a non-empty string.", 400)
+    raw_collection = params.get("collection_name")
+    if raw_collection is not None and (
+        not isinstance(raw_collection, str) or not raw_collection.strip()
+    ):
+        raise CommandError("InvalidParams", "collection_name must be a non-empty string or null.", 400)
+    operators = _l12_import_operators()
+    fmt, import_operator = _l12_resolve_format(
+        file_path, params.get("file_format"), "import", operators
+    )
+    options = _l12_validate_options(
+        import_operator,
+        params.get("options"),
+        {"filepath", "directory", "files"},
+        reserved_reason="use the file_path parameter instead",
+    )
+    absolute = os.path.abspath(file_path)
+    if not os.path.isfile(absolute):
+        raise CommandError("FileNotFound", f"Import file does not exist: '{file_path}'.", 404)
+    if os.path.getsize(absolute) <= 0:
+        raise CommandError("EmptyFile", f"Import file is empty: '{file_path}'.", 400)
+    scene = bpy.context.scene
+    old_frame = scene.frame_current
+    old_selected = list(bpy.context.selected_objects)
+    old_active = bpy.context.view_layer.objects.active
+    before = _l12_snapshot_names()
+    call_kwargs = {"filepath": absolute, **options}
+    try:
+        operator_result = import_operator(**call_kwargs)
+        if operator_result and "FINISHED" not in operator_result:
+            raise CommandError(
+                "ImportFailed",
+                f"Blender did not import '{file_path}' as {fmt} "
+                f"(operator result: {sorted(operator_result)}).",
+                400,
+            )
+    except Exception as exc:
+        _l12_rollback_names(before)
+        _restore_selection(old_selected, old_active)
+        with contextlib.suppress(Exception):
+            scene.frame_set(old_frame)
+        if isinstance(exc, CommandError):
+            raise
+        raise CommandError(
+            "ImportFailed",
+            f"Blender could not import '{file_path}' as {fmt}: {exc}",
+            400,
+        ) from exc
+    new_names = _l12_new_names(before)
+    new_object_names = new_names.get("objects", [])
+    new_objects = [bpy.data.objects[name] for name in new_object_names if name in bpy.data.objects]
+    other_data = {key: value for key, value in new_names.items() if key != "objects"}
+    warnings: list[str] = []
+    if not new_objects:
+        if other_data:
+            warnings.append(
+                "Import produced 0 objects but loaded other data: "
+                + ", ".join(f"{key}={len(value)}" for key, value in other_data.items())
+            )
+        else:
+            _l12_rollback_names(before)
+            _restore_selection(old_selected, old_active)
+            with contextlib.suppress(Exception):
+                scene.frame_set(old_frame)
+            raise CommandError(
+                "ImportEmpty",
+                f"No objects were imported from '{file_path}' ({fmt}); the file may be empty, "
+                "corrupt or contain no supported geometry. No data was left behind.",
+                400,
+            )
+    actual_collection = None
+    if raw_collection is not None and new_objects:
+        collection = _l11_get_or_create_collection(
+            raw_collection, f"io_import:{raw_collection}"
+        )
+        if collection.name not in scene.collection.children:
+            with contextlib.suppress(Exception):
+                scene.collection.children.link(collection)
+        for obj in new_objects:
+            if collection not in obj.users_collection:
+                collection.objects.link(obj)
+            for owner in list(obj.users_collection):
+                if owner != collection:
+                    owner.objects.unlink(obj)
+        for new_col_name in sorted(new_names.get("collections", []), reverse=True):
+            if new_col_name == collection.name:
+                continue
+            new_col = bpy.data.collections.get(new_col_name)
+            if new_col is not None and not new_col.objects and not new_col.children:
+                with contextlib.suppress(Exception):
+                    bpy.data.collections.remove(new_col)
+        actual_collection = collection.name
+    with contextlib.suppress(Exception):
+        scene.frame_set(old_frame)
+    bpy.context.view_layer.update()
+    active = bpy.context.view_layer.objects.active
+    return {
+        "file_path": file_path,
+        "format": fmt,
+        "imported_count": len(new_objects),
+        "imported_objects": [obj.name for obj in new_objects],
+        "imported_other": other_data,
+        "collection": actual_collection,
+        "selected_objects": sorted(obj.name for obj in bpy.context.selected_objects),
+        "active_object": active.name if active is not None else None,
+        "options_used": options,
+        "warnings": warnings,
+        "warning": warnings[0] if warnings else None,
+    }
+
+
+def _l12_export_operators() -> dict[str, tuple[Any, tuple[str, ...]]]:
+    operators: dict[str, tuple[Any, tuple[str, ...]]] = {}
+    export_scene = bpy.ops.export_scene
+    export_mesh = getattr(bpy.ops, "export_mesh", None)
+    wm = bpy.ops.wm
+    if "fbx" in dir(export_scene):
+        operators["FBX"] = (export_scene.fbx, (".fbx",))
+    if "obj_export" in dir(wm):
+        operators["OBJ"] = (wm.obj_export, (".obj",))
+    elif "obj" in dir(export_scene):
+        operators["OBJ"] = (export_scene.obj, (".obj",))
+    if "gltf" in dir(export_scene):
+        operators["GLTF"] = (export_scene.gltf, (".gltf",))
+        operators["GLB"] = (export_scene.gltf, (".glb",))
+    if "stl_export" in dir(wm):
+        operators["STL"] = (wm.stl_export, (".stl",))
+    elif export_mesh is not None and "stl" in dir(export_mesh):
+        operators["STL"] = (export_mesh.stl, (".stl",))
+    if "ply_export" in dir(wm):
+        operators["PLY"] = (wm.ply_export, (".ply",))
+    elif export_mesh is not None and "ply" in dir(export_mesh):
+        operators["PLY"] = (export_mesh.ply, (".ply",))
+    if "alembic_export" in dir(wm):
+        operators["ABC"] = (wm.alembic_export, (".abc",))
+    if "usd_export" in dir(wm):
+        operators["USD"] = (wm.usd_export, (".usd", ".usda", ".usdc", ".usdz"))
+    return operators
+
+
+def _l12_cleanup_created_dirs(created_dirs: list[str]) -> None:
+    for directory in reversed(created_dirs):
+        with contextlib.suppress(Exception):
+            os.rmdir(directory)
 
 
 def export_file(params: dict[str, Any]) -> dict[str, Any]:
-    filepath = params["file_path"]
-    selected_only_value = params.get("selected_only", False)
-    if not isinstance(selected_only_value, bool):
-        raise CommandError("InvalidParams", "selected_only must be a boolean.", 400)
-    if selected_only_value and not bpy.context.selected_objects:
+    """Export selected/all exportable objects via temp files with full validation."""
+    file_path = params.get("file_path")
+    if not isinstance(file_path, str) or not file_path.strip():
+        raise CommandError("InvalidParams", "file_path must be a non-empty string.", 400)
+    raw_selected = params.get("selected_only", False)
+    if raw_selected is None:
+        raw_selected = False
+    if not isinstance(raw_selected, bool):
+        raise CommandError("InvalidParams", "selected_only must be a boolean or null.", 400)
+    selected_only = raw_selected
+    if selected_only and not bpy.context.selected_objects:
         raise CommandError(
             "NoSelection",
             "selected_only=True requires at least one selected object; select objects "
             "before exporting. No file was created or modified.",
             400,
         )
-    fmt = params.get("file_format", "AUTO").upper()
-    if fmt == "AUTO":
-        ext = os.path.splitext(filepath)[1].lower()
-        ext_map = {
-            ".fbx": "FBX", ".obj": "OBJ", ".gltf": "GLTF", ".glb": "GLTF",
-            ".stl": "STL", ".ply": "PLY", ".abc": "ABC", ".usd": "USD",
-            ".usda": "USD", ".usdc": "USD", ".usdz": "USD", ".svg": "SVG", ".dxf": "DXF"
-        }
-        fmt = ext_map.get(ext, "AUTO")
-    if fmt == "AUTO":
-        raise CommandError("UnknownFormat", "Could not automatically determine the file format.")
-    if selected_only_value and fmt in {"OBJ", "STL", "PLY"}:
-        selected_objects = list(bpy.context.selected_objects)
-        geometry_types = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
-        if not any(obj.type in geometry_types for obj in selected_objects):
-            selected_types = sorted({obj.type for obj in selected_objects}) or ["NONE"]
+    raw_apply = params.get("apply_modifiers", True)
+    if raw_apply is None:
+        raw_apply = True
+    if not isinstance(raw_apply, bool):
+        raise CommandError("InvalidParams", "apply_modifiers must be a boolean or null.", 400)
+    raw_tri = params.get("triangulate", False)
+    if raw_tri is None:
+        raw_tri = False
+    if not isinstance(raw_tri, bool):
+        raise CommandError("InvalidParams", "triangulate must be a boolean or null.", 400)
+    geometry_types = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
+    geometry_only = {"OBJ", "STL", "PLY"}
+    raw_format_value = params.get("file_format")
+    raw_format = (
+        "AUTO"
+        if raw_format_value is None
+        else raw_format_value.upper()
+        if isinstance(raw_format_value, str)
+        else raw_format_value
+    )
+    if selected_only and isinstance(raw_format, str) and raw_format in geometry_only:
+        target_now = list(bpy.context.selected_objects)
+        geometry_now = [obj for obj in target_now if obj.type in geometry_types]
+        if target_now and not geometry_now:
+            selected_types = sorted({obj.type for obj in target_now}) or ["NONE"]
+            raise CommandError(
+                "NoExportableGeometry",
+                f"selected_only=True for {raw_format} requires at least one selected "
+                f"geometry object (MESH/CURVE/SURFACE/FONT/META); selected objects are "
+                f"{selected_types}. Cameras are not exported by {raw_format}. No file was "
+                "created or modified.",
+                400,
+            )
+    operators = _l12_export_operators()
+    fmt, export_operator = _l12_resolve_format(
+        file_path, params.get("file_format"), "export", operators
+    )
+    selection_reserved = {
+        "use_selection",
+        "export_selected_objects",
+        "selected_objects_only",
+        "selected",
+    }
+    options = _l12_validate_options(
+        export_operator,
+        params.get("options"),
+        {"filepath", "directory", "files"} | selection_reserved,
+        reserved_reason="use file_path and selected_only parameters instead",
+    )
+    scene = bpy.context.scene
+    target_objects = (
+        list(bpy.context.selected_objects)
+        if selected_only
+        else list(scene.objects)
+    )
+    if fmt in geometry_only and selected_only and target_objects:
+        valid_objects = [obj for obj in target_objects if obj.type in geometry_types]
+        if not valid_objects:
+            selected_types = sorted({obj.type for obj in target_objects}) or ["NONE"]
             raise CommandError(
                 "NoExportableGeometry",
                 f"selected_only=True for {fmt} requires at least one selected geometry "
@@ -12664,51 +13062,71 @@ def export_file(params: dict[str, Any]) -> dict[str, Any]:
                 "or modified.",
                 400,
             )
-    opts = dict(params.get("options", {}))
-    selected_only = params.get("selected_only", False)
-    warnings_list: list[str] = []
+    elif fmt in geometry_only:
+        valid_objects = [obj for obj in target_objects if obj.type in geometry_types]
+    else:
+        valid_objects = list(target_objects)
+    if not valid_objects:
+        raise CommandError(
+            "NoExportableObjects",
+            f"No exportable objects found for {fmt} export; nothing was written. "
+            "Create geometry/objects or change selected_only.",
+            400,
+        )
+    absolute = os.path.abspath(file_path)
+    target_path = Path(absolute)
+    parent = target_path.parent
+    created_dirs: list[str] = []
+    warnings: list[str] = []
+    to_create: list[Path] = []
+    probe = parent
+    while not probe.exists():
+        to_create.append(probe)
+        if probe.parent == probe:
+            break
+        probe = probe.parent
+    try:
+        for directory in reversed(to_create):
+            directory.mkdir()
+            created_dirs.append(str(directory))
+    except Exception as exc:
+        _l12_cleanup_created_dirs(created_dirs)
+        raise CommandError(
+            "ExportFailed", f"Could not create output directory '{parent}': {exc}", 400
+        ) from exc
+    if created_dirs:
+        message = f"Created output directory: {parent}"
+        warnings.append(message)
+    rna_props = {
+        prop.identifier: prop for prop in export_operator.get_rna_type().properties
+    }
+    opts = dict(options)
     if fmt == "FBX":
-        export_operator = bpy.ops.export_scene.fbx
         selection_kwargs = {"use_selection": selected_only}
     elif fmt == "OBJ":
         if "obj_export" in dir(bpy.ops.wm):
-            export_operator = bpy.ops.wm.obj_export
             selection_kwargs = {"export_selected_objects": selected_only}
         else:
-            export_operator = bpy.ops.export_scene.obj
             selection_kwargs = {"use_selection": selected_only}
     elif fmt in ("GLTF", "GLB"):
-        export_operator = bpy.ops.export_scene.gltf
         selection_kwargs = {
-            "export_format": (
-                "GLB"
-                if os.path.splitext(filepath)[1].lower() == ".glb"
-                else "GLTF_SEPARATE"
-            ),
+            "export_format": "GLB" if fmt == "GLB" else "GLTF_SEPARATE",
             "use_selection": selected_only,
         }
     elif fmt == "STL":
         if "stl_export" in dir(bpy.ops.wm):
-            export_operator = bpy.ops.wm.stl_export
             selection_kwargs = {"export_selected_objects": selected_only}
         else:
-            export_operator = bpy.ops.export_mesh.stl
             selection_kwargs = {"use_selection": selected_only}
     elif fmt == "PLY":
         if "ply_export" in dir(bpy.ops.wm):
-            export_operator = bpy.ops.wm.ply_export
             selection_kwargs = {"export_selected_objects": selected_only}
         else:
-            export_operator = bpy.ops.export_mesh.ply
             selection_kwargs = {"use_selection": selected_only}
     elif fmt == "ABC":
-        export_operator = bpy.ops.wm.alembic_export
         selection_kwargs = {"selected": selected_only}
-    elif fmt == "USD":
-        export_operator = bpy.ops.wm.usd_export
-        selection_kwargs = {"selected_objects_only": selected_only}
     else:
-        raise CommandError("UnsupportedFormat", f"Exporter for format '{fmt}' is not implemented.")
+        selection_kwargs = {"selected_objects_only": selected_only}
 
     def set_export_option(
         option_name: str, value: Any, candidates: tuple[str, ...]
@@ -12716,82 +13134,345 @@ def export_file(params: dict[str, Any]) -> dict[str, Any]:
         if any(candidate in opts for candidate in candidates):
             return
         for candidate in candidates:
-            if _operator_has_property(export_operator, candidate):
+            if candidate in rna_props:
                 opts[candidate] = value
                 return
         if value:
-            warnings_list.append(f"{fmt} exporter does not support {option_name}.")
+            warnings.append(f"{fmt} exporter does not support {option_name}.")
 
     set_export_option(
         "apply_modifiers",
-        bool(params.get("apply_modifiers", True)),
+        raw_apply,
         ("apply_modifiers", "use_mesh_modifiers", "export_apply"),
     )
     set_export_option(
         "triangulate",
-        bool(params.get("triangulate", False)),
-        ("export_triangulated_mesh", "use_triangles", "triangulate_meshes", "triangulate"),
+        raw_tri,
+        (
+            "export_triangulated_mesh",
+            "use_triangles",
+            "triangulate_meshes",
+            "triangulate",
+        ),
     )
-    call_kwargs = {**selection_kwargs, **opts}
-    call_kwargs["filepath"] = filepath
-    export_operator(**call_kwargs)
-    return {"filepath": filepath, "warnings": warnings_list}
+    import shutil
+
+    temp_dir = parent / f".mcp_l12_tmp_{os.getpid()}_{id(params):x}"
+    with contextlib.suppress(Exception):
+        shutil.rmtree(temp_dir, ignore_errors=True)
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    temp_path = temp_dir / target_path.name
+    old_selected = list(bpy.context.selected_objects)
+    old_active = bpy.context.view_layer.objects.active
+    old_frame = scene.frame_current
+    old_mode = old_active.mode if old_active is not None else "OBJECT"
+    mode_switched = False
+    exported_ok = False
+    try:
+        if old_mode != "OBJECT" and old_active is not None:
+            bpy.ops.object.mode_set(mode="OBJECT")
+            mode_switched = True
+        call_kwargs = {
+            **selection_kwargs,
+            **opts,
+            "filepath": str(temp_path),
+        }
+        try:
+            export_result = export_operator(**call_kwargs)
+            if export_result and "FINISHED" not in export_result:
+                raise CommandError(
+                    "ExportFailed",
+                    f"Blender did not export '{file_path}' as {fmt} "
+                    f"(operator result: {sorted(export_result)}).",
+                    400,
+                )
+        except Exception as exc:
+            if isinstance(exc, CommandError):
+                raise
+            raise CommandError(
+                "ExportFailed",
+                f"Blender could not export '{file_path}' as {fmt}: {exc}",
+                400,
+            ) from exc
+        temp_files = sorted(item for item in temp_dir.rglob("*") if item.is_file())
+        if not temp_path.is_file():
+            raise CommandError(
+                "ExportFailed",
+                f"{fmt} exporter did not create any output file for '{file_path}'.",
+                400,
+            )
+        for item in temp_files:
+            relative = item.relative_to(temp_dir)
+            final_path = parent / relative
+            final_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(item, final_path)
+        exported_ok = True
+    except Exception:
+        with contextlib.suppress(Exception):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        if not exported_ok:
+            _l12_cleanup_created_dirs(created_dirs)
+        raise
+    finally:
+        with contextlib.suppress(Exception):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        _restore_selection(old_selected, old_active)
+        if mode_switched and old_active is not None:
+            with contextlib.suppress(Exception):
+                bpy.context.view_layer.objects.active = old_active
+                old_active.select_set(True)
+                bpy.ops.object.mode_set(mode=old_mode)
+        with contextlib.suppress(Exception):
+            scene.frame_set(old_frame)
+        with contextlib.suppress(Exception):
+            bpy.context.view_layer.update()
+    final_size = target_path.stat().st_size if target_path.is_file() else 0
+    active = bpy.context.view_layer.objects.active
+    return {
+        "filepath": file_path,
+        "absolute_path": str(target_path),
+        "file_format": fmt,
+        "file_size": int(final_size),
+        "exported_objects": [obj.name for obj in valid_objects],
+        "exported_count": len(valid_objects),
+        "selected_only": selected_only,
+        "apply_modifiers": raw_apply,
+        "triangulate": raw_tri,
+        "options_used": opts,
+        "created_directories": created_dirs,
+        "selected_objects": sorted(obj.name for obj in bpy.context.selected_objects),
+        "active_object": active.name if active is not None else None,
+        "frame": scene.frame_current,
+        "warnings": warnings,
+        "warning": warnings[0] if warnings else None,
+    }
+
+
+def _l12_load_image(image_path: Any, label: str = "image_path") -> tuple[str, Any]:
+    if not isinstance(image_path, str) or not image_path.strip():
+        raise CommandError("InvalidParams", f"{label} must be a non-empty string.", 400)
+    absolute = os.path.abspath(image_path)
+    if not os.path.isfile(absolute):
+        raise CommandError("InvalidImage", f"Image file does not exist: '{image_path}'.", 400)
+    if os.path.getsize(absolute) == 0:
+        raise CommandError("InvalidImage", f"Image file is empty: '{image_path}'.", 400)
+    try:
+        image = bpy.data.images.load(absolute, check_existing=True)
+    except Exception as exc:
+        raise CommandError(
+            "InvalidImage", f"Could not load image '{image_path}': {exc}", 400
+        ) from exc
+    if image.size[0] <= 0 or image.size[1] <= 0:
+        raise CommandError(
+            "InvalidImage", f"Image '{image_path}' has invalid dimensions.", 400
+        )
+    return absolute, image
+
+
+def _l12_configure_image_plane_material(
+    material: Any, image: Any, shader: str, use_alpha: bool
+) -> None:
+    material.use_nodes = True
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    nodes.clear()
+    output = nodes.new("ShaderNodeOutputMaterial")
+    tex = nodes.new("ShaderNodeTexImage")
+    tex.image = image
+    if shader == "PRINCIPLED":
+        bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+        links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        if use_alpha and "Alpha" in bsdf.inputs:
+            links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
+        elif "Alpha" in bsdf.inputs:
+            bsdf.inputs["Alpha"].default_value = 1.0
+        links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    else:
+        emission = nodes.new("ShaderNodeEmission")
+        links.new(tex.outputs["Color"], emission.inputs["Color"])
+        emission.inputs["Strength"].default_value = 1.0
+        if use_alpha:
+            transparent = nodes.new("ShaderNodeBsdfTransparent")
+            mix = nodes.new("ShaderNodeMixShader")
+            links.new(tex.outputs["Alpha"], mix.inputs[0])
+            links.new(transparent.outputs[0], mix.inputs[1])
+            links.new(emission.outputs[0], mix.inputs[2])
+            links.new(mix.outputs[0], output.inputs["Surface"])
+        else:
+            links.new(emission.outputs[0], output.inputs["Surface"])
+    material.diffuse_color = (1.0, 1.0, 1.0, 1.0)
+    if use_alpha:
+        with contextlib.suppress(Exception):
+            material.blend_method = "BLEND"
+        with contextlib.suppress(Exception):
+            material.surface_render_method = "DITHERED"
+    else:
+        with contextlib.suppress(Exception):
+            material.blend_method = "OPAQUE"
+    material["mcp:image_plane_material"] = True
+    material["mcp:image_plane_shader"] = shader
+    material["mcp:image_plane_use_alpha"] = bool(use_alpha)
+
+
+def _l12_fill_plane_mesh(mesh: Any, width: float, height: float) -> None:
+    mesh.clear_geometry()
+    hw, hh = width / 2.0, height / 2.0
+    mesh.from_pydata(
+        [(-hw, -hh, 0.0), (hw, -hh, 0.0), (hw, hh, 0.0), (-hw, hh, 0.0)],
+        [],
+        [(0, 1, 2, 3)],
+    )
+    mesh.update()
+    uv_layer = mesh.uv_layers.get("UVMap") or mesh.uv_layers.new(name="UVMap")
+    coords = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    for loop in mesh.loops:
+        uv_layer.data[loop.index].uv = coords[loop.vertex_index]
+
+
+def _l12_allocate_material_name(preferred: str) -> str:
+    if bpy.data.materials.get(preferred) is None:
+        return preferred
+    for suffix in range(1, 10000):
+        candidate = f"{preferred}_MCP" if suffix == 1 else f"{preferred}_MCP_{suffix}"
+        if bpy.data.materials.get(candidate) is None:
+            return candidate
+    return f"{preferred}_MCP_{id(object()):x}"
 
 
 def import_image_as_plane(params: dict[str, Any]) -> dict[str, Any]:
-    try:
-        if "io_import_images_as_planes" not in bpy.context.preferences.addons:
-            bpy.ops.preferences.addon_enable(module="io_import_images_as_planes")
-        bpy.ops.import_image.to_plane(
-            files=[{"name": os.path.basename(params["image_path"])}],
-            directory=os.path.dirname(params["image_path"]),
-            size_mode='ABSOLUTE',
-            height=params.get("size", 1.0),
-            shader=params.get("shader", "PRINCIPLED")
+    """Import an image as a marked, aspect-correct plane without enabling addons."""
+    raw_name = params.get("name")
+    if raw_name is None:
+        requested_name = "ImagePlane"
+    elif not isinstance(raw_name, str) or not raw_name.strip():
+        raise CommandError("InvalidParams", "name must be a non-empty string or null.", 400)
+    else:
+        requested_name = raw_name.strip()
+    raw_location = params.get("location", (0.0, 0.0, 0.0))
+    location = (0.0, 0.0, 0.0) if raw_location is None else _l11_safe_vector(
+        raw_location, "location", 3
+    )
+    raw_rotation = params.get("rotation", (0.0, 0.0, 0.0))
+    rotation = (0.0, 0.0, 0.0) if raw_rotation is None else _l11_safe_vector(
+        raw_rotation, "rotation", 3
+    )
+    raw_size = params.get("size", 1.0)
+    size = 1.0 if raw_size is None else _l11_require_number(
+        raw_size, "size", minimum=0.0, strict_min=True
+    )
+    use_alpha = _l11_optional_bool(params, "use_alpha", True)
+    raw_shader = params.get("shader", "PRINCIPLED")
+    if raw_shader is None:
+        raw_shader = "PRINCIPLED"
+    if not isinstance(raw_shader, str) or raw_shader.upper() not in {
+        "PRINCIPLED", "SHADELESS", "EMISSION",
+    }:
+        raise CommandError(
+            "InvalidParams", "shader must be PRINCIPLED, SHADELESS, or EMISSION.", 400
         )
-        obj = bpy.context.object
+    shader = raw_shader.upper()
+    image_path = params.get("image_path")
+    if not isinstance(image_path, str) or not image_path.strip():
+        raise CommandError("InvalidParams", "image_path must be a non-empty string.", 400)
+    old_selected = list(bpy.context.selected_objects)
+    old_active = bpy.context.view_layer.objects.active
+    scene = bpy.context.scene
+    before = _l12_snapshot_names()
+    try:
+        absolute, image = _l12_load_image(image_path, "image_path")
+        key = f"{requested_name}|{absolute}"
+        existing = next(
+            (
+                obj for obj in bpy.data.objects
+                if obj.type == "MESH"
+                and obj.get("mcp:image_plane") is True
+                and obj.get("mcp:image_plane_key") == key
+            ),
+            None,
+        )
+        reused = existing is not None
+        if existing is not None:
+            obj = existing
+            if not obj.users_collection:
+                scene.collection.objects.link(obj)
+        else:
+            actual_name = requested_name
+            if bpy.data.objects.get(actual_name) is not None:
+                actual_name = _l11_allocate_object_name(requested_name)
+            mesh = bpy.data.meshes.new(f"{actual_name}_Mesh")
+            obj = bpy.data.objects.new(actual_name, mesh)
+            scene.collection.objects.link(obj)
+            obj["mcp:image_plane"] = True
+            obj["mcp:image_plane_key"] = key
+        img_w, img_h = int(image.size[0]), int(image.size[1])
+        if img_w >= img_h:
+            width = float(size)
+            height = float(size) * img_h / img_w
+        else:
+            height = float(size)
+            width = float(size) * img_w / img_h
+        _l12_fill_plane_mesh(obj.data, width, height)
+        material = None
+        stored_material = obj.get("mcp:image_plane_material")
+        if isinstance(stored_material, str):
+            candidate = bpy.data.materials.get(stored_material)
+            if candidate is not None and candidate.get("mcp:image_plane_material") is True:
+                material = candidate
+        if material is None:
+            material = next(
+                (
+                    mat for mat in bpy.data.materials
+                    if mat.get("mcp:image_plane_material") is True
+                    and mat.get("mcp:image_plane_owner") == key
+                ),
+                None,
+            )
+        if material is None:
+            material = bpy.data.materials.new(_l12_allocate_material_name(f"Mat_{requested_name}"))
+            material["mcp:image_plane_owner"] = key
+        _l12_configure_image_plane_material(material, image, shader, use_alpha)
+        obj.data.materials.clear()
+        obj.data.materials.append(material)
+        obj["mcp:image_plane_material"] = material.name
+        obj["mcp:image_plane_shader"] = shader
+        obj["mcp:image_plane_use_alpha"] = bool(use_alpha)
+        obj["mcp:image_plane_size"] = float(size)
+        obj.location = Vector(location)
+        obj.rotation_euler = Vector(rotation)
+        obj.scale = (1.0, 1.0, 1.0)
+        bpy.context.view_layer.update()
+        for selected in list(bpy.context.selected_objects):
+            selected.select_set(False)
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.context.view_layer.update()
+        return {
+            "name": obj.name,
+            "object_name": obj.name,
+            "image_path": image_path,
+            "image_size": [img_w, img_h],
+            "shader": shader,
+            "use_alpha": bool(use_alpha),
+            "size": float(size),
+            "plane_size": [float(width), float(height)],
+            "aspect_ratio": float(img_w) / float(img_h),
+            "location": [float(v) for v in obj.location],
+            "rotation": [float(v) for v in obj.rotation_euler],
+            "material": material.name,
+            "reused": reused,
+            "created": not reused,
+            "selected_objects": sorted(o.name for o in bpy.context.selected_objects),
+            "active_object": (
+                bpy.context.view_layer.objects.active.name
+                if bpy.context.view_layer.objects.active is not None
+                else None
+            ),
+            "warnings": [],
+        }
     except Exception:
-        size = params.get("size", 1.0)
-        mesh = bpy.data.meshes.new("PlaneImage")
-        sx, sy = size / 2.0, size / 2.0
-        verts = [(-sx, -sy, 0), (sx, -sy, 0), (sx, sy, 0), (-sx, sy, 0)]
-        faces = [(0, 1, 2, 3)]
-        mesh.from_pydata(verts, [], faces)
-        mesh.update()
-        
-        uv = mesh.uv_layers.new(name="UVMap")
-        uv.data[0].uv = (0, 0)
-        uv.data[1].uv = (1, 0)
-        uv.data[2].uv = (1, 1)
-        uv.data[3].uv = (0, 1)
-        
-        obj = bpy.data.objects.new(params.get("name") or "ImagePlane", mesh)
-        bpy.context.collection.objects.link(obj)
-        
-        mat = bpy.data.materials.new(name=f"Mat_{obj.name}")
-        mat.use_nodes = True
-        nodes = mat.node_tree.nodes
-        links = mat.node_tree.links
-        
-        img_node = nodes.new("ShaderNodeTexImage")
-        try:
-            img_node.image = bpy.data.images.load(params["image_path"])
-        except Exception:
-            pass
-            
-        bsdf = nodes.get("Principled BSDF")
-        if bsdf:
-            links.new(img_node.outputs["Color"], bsdf.inputs["Base Color"])
-            if params.get("use_alpha", True) and "Alpha" in bsdf.inputs and "Alpha" in img_node.outputs:
-                links.new(img_node.outputs["Alpha"], bsdf.inputs["Alpha"])
-                mat.blend_method = 'BLEND'
-        obj.data.materials.append(mat)
-        
-    obj.location = params.get("location", (0.0, 0.0, 0.0))
-    obj.rotation_euler = params.get("rotation", (0.0, 0.0, 0.0))
-    if params.get("name"):
-        obj.name = params["name"]
-    return _object_summary(obj)
+        _l12_rollback_names(before)
+        _restore_selection(old_selected, old_active)
+        raise
 
 
 def link_blend_file(params: dict[str, Any]) -> dict[str, Any]:
@@ -12802,35 +13483,301 @@ def append_blend_file(params: dict[str, Any]) -> dict[str, Any]:
     return _load_blend_library("append", params)
 
 
+_L12_BLEND_DATA_TYPES = {
+    "objects",
+    "collections",
+    "meshes",
+    "materials",
+    "cameras",
+    "lights",
+    "node_groups",
+}
+
+
+def _l12_holder_key(library_path: str, data_type: str, name: str) -> str:
+    return f"{library_path}|{data_type}|{name}"
+
+
+def _l12_ensure_link_holder(data_type: str, item: Any, library_path: str) -> None:
+    key = _l12_holder_key(library_path, data_type, item.name)
+    if data_type == "materials":
+        for mesh in bpy.data.meshes:
+            if mesh.get("mcp:l12_holder_key") == key:
+                if item.name not in [mat.name for mat in mesh.materials if mat]:
+                    mesh.materials.clear()
+                    mesh.materials.append(item)
+                return
+        holder = bpy.data.meshes.new(f"L12_KEEP_MAT_{item.name}")
+        holder["mcp:l12_holder_key"] = key
+        holder["mcp:l12_holder_type"] = "linked_material"
+        holder.use_fake_user = True
+        holder.materials.append(item)
+        return
+    if data_type in {"meshes", "cameras", "lights"}:
+        collection = bpy.data.objects
+        for obj in collection:
+            if obj.get("mcp:l12_holder_key") == key:
+                if obj.data is not item:
+                    obj.data = item
+                return
+        holder_obj = bpy.data.objects.new(f"L12_KEEP_{data_type.upper()}_{item.name}", item)
+        holder_obj["mcp:l12_holder_key"] = key
+        holder_obj["mcp:l12_holder_type"] = f"linked_{data_type}"
+        holder_obj.use_fake_user = True
+        return
+    if data_type == "node_groups":
+        for obj in bpy.data.objects:
+            if obj.get("mcp:l12_holder_key") == key:
+                modifier = obj.modifiers.get("L12_KeepNodeGroup")
+                if modifier is not None:
+                    modifier.node_group = item
+                return
+        holder_mesh = bpy.data.meshes.new(f"L12_KEEP_NG_Mesh_{item.name}")
+        holder_mesh.use_fake_user = True
+        holder_obj = bpy.data.objects.new(f"L12_KEEP_NG_{item.name}", holder_mesh)
+        holder_obj["mcp:l12_holder_key"] = key
+        holder_obj["mcp:l12_holder_type"] = "linked_node_group"
+        modifier = holder_obj.modifiers.new("L12_KeepNodeGroup", "NODES")
+        modifier.node_group = item
+        holder_obj.use_fake_user = True
+        return
+
+
+def _l12_library_still_referenced(library: Any) -> bool:
+    for attr in _L12_DATA_ATTRS:
+        category = getattr(bpy.data, attr, None)
+        if category is None:
+            continue
+        for item in category:
+            if getattr(item, "library", None) == library:
+                return True
+    return False
+
+
+def _l12_link_collection_to_scene(collection: Any, target_col: Any | None) -> None:
+    parent = target_col if target_col is not None else bpy.context.scene.collection
+    if collection.name not in parent.children:
+        parent.children.link(collection)
+    if target_col is not None:
+        scene_children = bpy.context.scene.collection.children
+        if target_col.name not in scene_children and not _l12_collection_in_scene(target_col):
+            bpy.context.scene.collection.children.link(target_col)
+
+
+def _l12_collection_in_scene(collection: Any) -> bool:
+    stack = [bpy.context.scene.collection]
+    seen = set()
+    while stack:
+        current = stack.pop()
+        if current == collection:
+            return True
+        key = current.name
+        if key in seen:
+            continue
+        seen.add(key)
+        stack.extend(list(current.children))
+    return False
+
+
+def _l12_ensure_collection_instance(
+    collection: Any, mode: str, library_path: str, target_col: Any | None
+) -> Any:
+    key = f"{mode}|{library_path}|{collection.name}"
+    for obj in bpy.data.objects:
+        if (
+            obj.get("mcp:io_collection_instance") is True
+            and obj.get("mcp:io_collection_instance_key") == key
+            and obj.instance_collection == collection
+        ):
+            return obj
+    preferred = f"{collection.name}_Instance"
+    name = preferred if bpy.data.objects.get(preferred) is None else _l11_allocate_object_name(preferred)
+    instance_obj = bpy.data.objects.new(name, None)
+    instance_obj.instance_type = "COLLECTION"
+    instance_obj.instance_collection = collection
+    instance_obj["mcp:io_collection_instance"] = True
+    instance_obj["mcp:io_collection_instance_key"] = key
+    parent = target_col if target_col is not None else bpy.context.scene.collection
+    parent.objects.link(instance_obj)
+    return instance_obj
+
+
 def _load_blend_library(mode: str, params: dict[str, Any]) -> dict[str, Any]:
-    filepath = params["blend_path"]
-    data_type = params["data_type"]
-    names = params["names"]
-    col_name = params.get("collection_name")
-    
-    with bpy.data.libraries.load(filepath, link=(mode == "link")) as (data_from, data_to):
-        from_list = getattr(data_from, data_type, [])
-        to_list = []
-        for n in names:
-            if n in from_list:
-                to_list.append(n)
-        setattr(data_to, data_type, to_list)
-        
-    loaded = getattr(data_to, data_type, [])
-    
-    if data_type == "objects" and loaded:
-        target_col = bpy.context.scene.collection
-        if col_name:
-            target_col = bpy.data.collections.get(col_name) or bpy.data.collections.new(col_name)
-            if target_col.name not in bpy.context.scene.collection.children:
+    """Link or append data from a .blend with validation, holders and atomic rollback."""
+    blend_path = params.get("blend_path")
+    if not isinstance(blend_path, str) or not blend_path.strip():
+        raise CommandError("InvalidParams", "blend_path must be a non-empty string.", 400)
+    if os.path.splitext(blend_path)[1].lower() != ".blend":
+        raise CommandError(
+            "InvalidParams",
+            "blend_path must point to a .blend file; no data was loaded.",
+            400,
+        )
+    data_type = params.get("data_type")
+    if not isinstance(data_type, str) or data_type not in _L12_BLEND_DATA_TYPES:
+        raise CommandError(
+            "InvalidParams",
+            "data_type must be one of: "
+            + ", ".join(sorted(_L12_BLEND_DATA_TYPES))
+            + ".",
+            400,
+        )
+    raw_names = params.get("names")
+    if not isinstance(raw_names, list) or not raw_names:
+        raise CommandError("InvalidParams", "names must be a non-empty list of strings.", 400)
+    requested: list[str] = []
+    for name in raw_names:
+        if not isinstance(name, str) or not name.strip():
+            raise CommandError("InvalidParams", "names entries must be non-empty strings.", 400)
+        if name not in requested:
+            requested.append(name)
+    collection_name = params.get("collection_name")
+    if collection_name is not None and (
+        not isinstance(collection_name, str) or not collection_name.strip()
+    ):
+        raise CommandError(
+            "InvalidParams", "collection_name must be a non-empty string or null.", 400
+        )
+    instance_collections = _l11_optional_bool(params, "instance_collections", False)
+    absolute = os.path.abspath(blend_path)
+    if not os.path.isfile(absolute):
+        raise CommandError("FileNotFound", f"Blend file does not exist: '{blend_path}'.", 404)
+    if os.path.getsize(absolute) == 0:
+        raise CommandError("ImportFailed", f"Blend file is empty: '{blend_path}'.", 400)
+    scene = bpy.context.scene
+    old_selected = list(bpy.context.selected_objects)
+    old_active = bpy.context.view_layer.objects.active
+    old_frame = scene.frame_current
+    before = _l12_snapshot_names()
+    warnings: list[str] = []
+    loaded_items: list[Any] = []
+    try:
+        try:
+            with bpy.data.libraries.load(absolute, link=(mode == "link")) as (data_from, data_to):
+                source_names = list(getattr(data_from, data_type, []) or [])
+                available = sorted(source_names)
+                missing = [name for name in requested if name not in source_names]
+                if missing:
+                    raise CommandError(
+                        "DataNotFound",
+                        f"Datablock name(s) not found in '{blend_path}' for data_type "
+                        f"'{data_type}': {', '.join(missing)}. Available {data_type}: "
+                        f"{', '.join(available) if available else '(none)'}. No data was loaded.",
+                        404,
+                    )
+                setattr(data_to, data_type, list(requested))
+            loaded_items = [
+                item
+                for item in (getattr(data_to, data_type, []) or [])
+                if item is not None
+            ]
+        except CommandError:
+            raise
+        except Exception as exc:
+            raise CommandError(
+                "ImportFailed",
+                f"Could not load Blend file '{blend_path}' as {mode}: {exc}",
+                400,
+            ) from exc
+        if any(item is None for item in loaded_items) or not loaded_items:
+            raise CommandError(
+                "ImportFailed",
+                f"No {data_type} were {mode}ed from '{blend_path}'. No data was kept.",
+                400,
+            )
+        loaded_names = [item.name for item in loaded_items]
+        target_col = None
+        if collection_name is not None and data_type in {"objects", "collections"}:
+            target_col = _l11_get_or_create_collection(
+                collection_name, f"io_blend:{collection_name}"
+            )
+            if not _l12_collection_in_scene(target_col):
                 bpy.context.scene.collection.children.link(target_col)
-                
-        for obj in loaded:
-            if obj:
-                if obj.name not in target_col.objects:
-                    target_col.objects.link(obj)
-                    
-    return {"loaded": [getattr(item, "name", str(item)) for item in loaded if item is not None]}
+        instance_objects: list[str] = []
+        if data_type == "objects":
+            destination = target_col if target_col is not None else scene.collection
+            for item in loaded_items:
+                if destination.name not in [col.name for col in item.users_collection]:
+                    destination.objects.link(item)
+                if mode == "link":
+                    item.use_fake_user = True
+        elif data_type == "collections":
+            for item in loaded_items:
+                if instance_collections:
+                    inst_obj = _l12_ensure_collection_instance(
+                        item, mode, absolute, target_col
+                    )
+                    instance_objects.append(inst_obj.name)
+                else:
+                    _l12_link_collection_to_scene(item, target_col)
+        if mode == "link":
+            for item in loaded_items:
+                if data_type in {"materials", "meshes", "cameras", "lights", "node_groups"}:
+                    _l12_ensure_link_holder(data_type, item, absolute)
+                with contextlib.suppress(Exception):
+                    item.use_fake_user = True
+        else:
+            for item in loaded_items:
+                with contextlib.suppress(Exception):
+                    item.use_fake_user = True
+            for library in list(bpy.data.libraries):
+                if library.name in before.get("libraries", set()):
+                    continue
+                if not _l12_library_still_referenced(library):
+                    with contextlib.suppress(Exception):
+                        bpy.data.libraries.remove(library)
+                warnings.append(
+                    "Append creates independent copies; repeating append may create "
+                    "renamed copies such as .001; loaded names reflect Blender's real names."
+                )
+        if collection_name is not None and data_type not in {"objects", "collections"}:
+            warnings.append(
+                f"collection_name '{collection_name}' is ignored for data_type '{data_type}'."
+            )
+        if instance_collections and data_type != "collections":
+            warnings.append(
+                "instance_collections only applies to data_type 'collections'."
+            )
+        _restore_selection(old_selected, old_active)
+        if scene.frame_current != old_frame:
+            scene.frame_set(old_frame)
+        active = bpy.context.view_layer.objects.active
+        return {
+            "mode": mode,
+            "blend_path": blend_path,
+            "filepath": blend_path,
+            "data_type": data_type,
+            "requested_names": requested,
+            "loaded": loaded_names,
+            "loaded_names": loaded_names,
+            "names": loaded_names,
+            "loaded_count": len(loaded_names),
+            "collection_name": target_col.name if target_col is not None else None,
+            "instance_collections": bool(instance_collections),
+            "instance_objects": instance_objects,
+            "library_references": (
+                sorted(
+                    {
+                        item.library.filepath
+                        for item in loaded_items
+                        if getattr(item, "library", None) is not None
+                    }
+                )
+                if mode == "link"
+                else []
+            ),
+            "selected_objects": sorted(obj.name for obj in bpy.context.selected_objects),
+            "active_object": active.name if active is not None else None,
+            "frame": scene.frame_current,
+            "warnings": warnings,
+        }
+    except Exception:
+        _l12_rollback_names(before)
+        _restore_selection(old_selected, old_active)
+        if scene.frame_current != old_frame:
+            with contextlib.suppress(Exception):
+                scene.frame_set(old_frame)
+        raise
 
 
 def install_addon(params: dict[str, Any]) -> dict[str, Any]:

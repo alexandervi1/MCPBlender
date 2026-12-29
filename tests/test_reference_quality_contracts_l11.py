@@ -174,7 +174,7 @@ def test_l11_field_descriptions_and_validators() -> None:
     assert "empty" in CalibrateReferenceScaleParams.model_fields["objects"].description.lower()
     render = RenderOrthographicViewParams()
     assert render.view == "FRONT" and render.render is False
-    assert render.resolution == (1024.0, 1024.0) and render.ortho_scale == 6.0
+    assert render.resolution == (1024.0, 1024.0) and render.ortho_scale is None
     with pytest.raises(ValidationError):
         RenderOrthographicViewParams(ortho_scale=0.0)
     compare = CompareSilhouetteBoundsParams(

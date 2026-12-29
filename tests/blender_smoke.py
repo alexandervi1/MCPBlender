@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
 import struct
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from typing import Any
 
 import bmesh
 import bpy
+from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Euler, Quaternion, Vector
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -19465,6 +19467,1286 @@ def case_l11_polish_topology_shared_hidden() -> None:
         raise AssertionError("polish created/destroyed objects")
 
 
+def l12_make_box(name: str, minimum: Vector, maximum: Vector) -> Any:
+    """Create an axis-aligned box mesh with exact world bounds."""
+    x0, y0, z0 = minimum
+    x1, y1, z1 = maximum
+    verts = [
+        (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+        (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
+    ]
+    faces = [
+        (0, 1, 2, 3), (4, 5, 6, 7), (0, 1, 5, 4),
+        (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7),
+    ]
+    mesh = bpy.data.meshes.new(f"{name}Mesh")
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def l12_project_bounds(scene: Any, cam: Any, minimum: Vector, maximum: Vector) -> list[Any]:
+    """Project all eight world bounds corners with world_to_camera_view."""
+    corners = []
+    for x in (minimum.x, maximum.x):
+        for y in (minimum.y, maximum.y):
+            for z in (minimum.z, maximum.z):
+                corners.append(world_to_camera_view(scene, cam, Vector((x, y, z))))
+    return corners
+
+
+def case_l12_render_orthographic_auto_fit() -> None:
+    """render_orthographic_view auto-fits 24x16x40 and 5m models with margins."""
+    fresh_scene()
+    scene = bpy.context.scene
+    minimum = Vector((18.0, -28.0, -5.0))
+    maximum = Vector((42.0, -12.0, 35.0))
+    l12_make_box("OrthoLargeModel", minimum, maximum)
+    bpy.context.view_layer.update()
+    resolutions = ((64, 64), (80, 48), (48, 80))
+    for view in ("FRONT", "SIDE", "TOP", "BACK"):
+        for index, resolution in enumerate(resolutions):
+            params = {
+                "view": view,
+                "camera_name": "L12AutoCam",
+                "resolution": list(resolution),
+                "render": False,
+            }
+            if (index + len(view)) % 2:
+                params["ortho_scale"] = None
+            result = assert_ok(
+                call("render_orthographic_view", params),
+                f"auto ortho {view} {resolution}",
+            )
+            json.dumps(result)
+            cam = scene.camera
+            if cam is None or cam.data.type != "ORTHO":
+                raise AssertionError("auto-fit did not activate ORTHO camera")
+            used = float(result.get("ortho_scale", -1.0))
+            if used <= 0 or abs(cam.data.ortho_scale - used) > 1e-4:
+                raise AssertionError(f"used ortho_scale mismatch: {result.get('ortho_scale')}")
+            if int(scene.render.resolution_x) != resolution[0]:
+                raise AssertionError("resolution_x not applied")
+            if int(scene.render.resolution_y) != resolution[1]:
+                raise AssertionError("resolution_y not applied")
+            projections = l12_project_bounds(scene, cam, minimum, maximum)
+            xs = [float(point.x) for point in projections]
+            ys = [float(point.y) for point in projections]
+            if min(xs) < 0.02 or max(xs) > 0.98 or min(ys) < 0.02 or max(ys) > 0.98:
+                raise AssertionError(
+                    f"large model not inside margin for {view} {resolution}: "
+                    f"x={min(xs):.3f}..{max(xs):.3f} y={min(ys):.3f}..{max(ys):.3f}"
+                )
+            if min(min(xs), min(ys)) > 0.12 or max(max(xs), max(ys)) < 0.88:
+                raise AssertionError("auto-fit left no tight framing margin")
+            clip_start = float(cam.data.clip_start)
+            clip_end = float(cam.data.clip_end)
+            if clip_start <= 0 or clip_end <= clip_start:
+                raise AssertionError("invalid camera clip range")
+            depths = [float(point.z) for point in projections]
+            if min(depths) <= clip_start or max(depths) >= clip_end:
+                raise AssertionError(f"corners outside clip range: {depths}")
+            if "clip_start" in result and abs(float(result["clip_start"]) - clip_start) > 1e-6:
+                raise AssertionError("response clip_start does not match camera")
+            if "clip_end" in result and abs(float(result["clip_end"]) - clip_end) > 1e-4:
+                raise AssertionError("response clip_end does not match camera")
+    fresh_scene()
+    scene = bpy.context.scene
+    small_min = Vector((-2.5, -2.5, -2.5))
+    small_max = Vector((2.5, 2.5, 2.5))
+    l12_make_box("OrthoSmallModel", small_min, small_max)
+    bpy.context.view_layer.update()
+    small = assert_ok(
+        call("render_orthographic_view", {
+            "view": "FRONT",
+            "resolution": [64, 48],
+            "render": False,
+        }),
+        "auto small model",
+    )
+    cam = scene.camera
+    projections = l12_project_bounds(scene, cam, small_min, small_max)
+    xs = [float(point.x) for point in projections]
+    ys = [float(point.y) for point in projections]
+    if min(xs) < 0.02 or max(xs) > 0.98 or min(ys) < 0.02 or max(ys) > 0.98:
+        raise AssertionError(
+            f"small model not inside margin: x={min(xs):.3f}..{max(xs):.3f} "
+            f"y={min(ys):.3f}..{max(ys):.3f}"
+        )
+    if float(small.get("ortho_scale", -1)) <= 0:
+        raise AssertionError("small model response missing ortho_scale")
+
+
+def case_l12_render_orthographic_explicit_crop_warning() -> None:
+    """Explicit ortho_scale is respected and warns when cropping the model."""
+    fresh_scene()
+    scene = bpy.context.scene
+    minimum = Vector((-12.0, -8.0, -20.0))
+    maximum = Vector((12.0, 8.0, 20.0))
+    l12_make_box("OrthoCropModel", minimum, maximum)
+    bpy.context.view_layer.update()
+    cropped = assert_ok(
+        call("render_orthographic_view", {
+            "view": "FRONT",
+            "resolution": [64, 64],
+            "ortho_scale": 10.0,
+            "render": False,
+        }),
+        "explicit cropped ortho",
+    )
+    json.dumps(cropped)
+    cam = scene.camera
+    if abs(cam.data.ortho_scale - 10.0) > 1e-4:
+        raise AssertionError("explicit ortho_scale not respected")
+    warnings = " ".join(str(item) for item in cropped.get("warnings", [])).lower()
+    if not any(token in warnings for token in ("crop", "cut", "clip", "ortho_scale")):
+        raise AssertionError(f"explicit cropping gave no warning: {cropped}")
+    projections = l12_project_bounds(scene, cam, minimum, maximum)
+    if not any(
+        float(point.x) < -1e-4 or float(point.x) > 1.0001
+        or float(point.y) < -1e-4 or float(point.y) > 1.0001
+        for point in projections
+    ):
+        raise AssertionError("expected explicit scale to crop tested model")
+    depths = [float(point.z) for point in projections]
+    if min(depths) <= float(cam.data.clip_start) or max(depths) >= float(cam.data.clip_end):
+        raise AssertionError("clip range does not cover cropped model corners")
+    full = assert_ok(
+        call("render_orthographic_view", {
+            "view": "FRONT",
+            "resolution": [64, 64],
+            "ortho_scale": 50.0,
+            "render": False,
+        }),
+        "explicit uncropped ortho",
+    )
+    if full.get("warnings"):
+        warnings = full.get("warnings")
+        raise AssertionError(f"uncropped explicit scale unexpectedly warned: {warnings}")
+    projections = l12_project_bounds(scene, cam, minimum, maximum)
+    if any(
+        float(point.x) < 0.0 or float(point.x) > 1.0
+        or float(point.y) < 0.0 or float(point.y) > 1.0
+        for point in projections
+    ):
+        raise AssertionError("uncropped explicit scale corners outside frame")
+
+
+def l12_counts() -> dict[str, tuple[str, ...]]:
+    """Snapshot datablock names to detect leftovers after errors."""
+    return {
+        "objects": tuple(sorted(item.name for item in bpy.data.objects)),
+        "meshes": tuple(sorted(item.name for item in bpy.data.meshes)),
+        "materials": tuple(sorted(item.name for item in bpy.data.materials)),
+        "images": tuple(sorted(item.name for item in bpy.data.images)),
+        "collections": tuple(sorted(item.name for item in bpy.data.collections)),
+        "libraries": tuple(sorted(item.name for item in bpy.data.libraries)),
+    }
+
+
+def case_l12_import_file_contract() -> None:
+    """import_file validates before importing, rolls back, and reports real results."""
+    fresh_scene()
+    scene = bpy.context.scene
+    source = TEMP_DIR / "l12_import_cube.obj"
+    lines = ["o ImportCube", "v -1 -1 -1", "v 1 -1 -1", "v 1 1 -1", "v -1 1 -1",
+             "v -1 -1 1", "v 1 -1 1", "v 1 1 1", "v -1 1 1",
+             "f 1 2 3 4", "f 5 6 7 8", "f 1 2 6 5",
+             "f 2 3 7 6", "f 3 4 8 7", "f 4 1 5 8"]
+    source.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    user_obj = create_cube("ImportCube")
+    user_obj.location = (9.0, 8.0, 7.0)
+    user_mesh = user_obj.data
+    user_collection = bpy.data.collections.new("ImportTarget")
+    scene.collection.children.link(user_collection)
+    user_cube = create_cube("UserOwnedCube")
+    user_cube.location = (3.0, 0.0, 0.0)
+    for owner in list(user_cube.users_collection):
+        owner.objects.unlink(user_cube)
+    user_collection.objects.link(user_cube)
+    bpy.context.view_layer.update()
+    before_counts = l12_counts()
+    assert_error(
+        call("import_file", {
+            "file_path": str(source), "file_format": "OBJ", "options": {"bogus": 1},
+        }),
+        "InvalidParams",
+        "import unknown option",
+    )
+    if l12_counts() != before_counts:
+        raise AssertionError("unknown import option left datablocks")
+    assert_error(
+        call("import_file", {
+            "file_path": str(source), "file_format": "OBJ",
+            "options": {"filepath": str(source)},
+        }),
+        "InvalidParams",
+        "import options filepath",
+    )
+    assert_error(
+        call("import_file", {
+            "file_path": str(source), "file_format": "OBJ", "options": "bad",
+        }),
+        "InvalidParams",
+        "import options wrong type",
+    )
+    assert_error(
+        call("import_file", {
+            "file_path": str(source), "file_format": "OBJ",
+            "options": {"global_scale": "bad"},
+        }),
+        "InvalidParams",
+        "import option value type",
+    )
+    if l12_counts() != before_counts:
+        raise AssertionError("invalid import options left datablocks")
+    mismatched = TEMP_DIR / "l12_import_mismatch.stl"
+    mismatched.write_bytes(source.read_bytes())
+    assert_error(
+        call("import_file", {"file_path": str(mismatched), "file_format": "OBJ"}),
+        "InvalidParams",
+        "import format extension mismatch",
+    )
+    missing = TEMP_DIR / "l12_missing_import.obj"
+    if missing.exists():
+        missing.unlink()
+    assert_error(
+        call("import_file", {"file_path": str(missing), "file_format": "OBJ"}),
+        "FileNotFound",
+        "import missing file",
+    )
+    empty = TEMP_DIR / "l12_empty_import.obj"
+    empty.write_bytes(b"")
+    assert_error(
+        call("import_file", {"file_path": str(empty), "file_format": "OBJ"}),
+        "EmptyFile",
+        "import empty file",
+    )
+    corrupt = TEMP_DIR / "l12_corrupt_import.gltf"
+    corrupt.write_text("{ not valid gltf", encoding="utf-8")
+    assert_error(
+        call("import_file", {
+            "file_path": str(corrupt), "file_format": "GLTF",
+            "collection_name": "ShouldNotExist",
+        }),
+        "ImportFailed",
+        "import corrupt gltf",
+    )
+    if l12_counts() != before_counts:
+        raise AssertionError("corrupt import left objects/materials/collections/libraries")
+    dxf = TEMP_DIR / "l12_empty.dxf"
+    dxf.write_text("0\nSECTION\n", encoding="utf-8")
+    dxf_error = assert_error(
+        call("import_file", {"file_path": str(dxf), "file_format": "DXF"}),
+        "UnsupportedFormat",
+        "import dxf unavailable",
+    )
+    msg = str(dxf_error.get("message", "")).lower()
+    if "available" not in msg or "obj" not in msg or "fbx" not in msg:
+        raise AssertionError(f"unsupported import format lacks available list: {dxf_error}")
+    unknown_ext = TEMP_DIR / "l12_unknown.ext"
+    unknown_ext.write_text("data", encoding="utf-8")
+    ext_error = assert_error(
+        call("import_file", {"file_path": str(unknown_ext)}),
+        "InvalidParams",
+        "import unknown extension",
+    )
+    if "available" not in str(ext_error.get("message", "")).lower():
+        raise AssertionError(f"auto-format error lacks available formats: {ext_error}")
+    comment_only = TEMP_DIR / "l12_comment_only.obj"
+    comment_only.write_text("# no geometry here\n", encoding="utf-8")
+    before_zero = l12_counts()
+    zero_response = call("import_file", {
+        "file_path": str(comment_only), "file_format": "OBJ",
+    })
+    if zero_response.get("success"):
+        zero_result = zero_response.get("result") or {}
+        if not zero_result.get("warnings"):
+            raise AssertionError(f"0 imported objects without warning: {zero_response}")
+    else:
+        zero_error = zero_response.get("error") or {}
+        if zero_error.get("type") not in {"ImportEmpty", "ImportFailed", "EmptyFile"}:
+            raise AssertionError(f"unclear zero import error: {zero_response}")
+    if l12_counts() != before_zero:
+        raise AssertionError("zero import left datablocks")
+    frame_before = 7
+    scene.frame_set(frame_before)
+    result = assert_ok(
+        call("import_file", {
+            "file_path": str(source),
+            "file_format": "AUTO",
+            "collection_name": "ImportTarget",
+        }),
+        "import obj into user-conflicting collection",
+    )
+    json.dumps(result)
+    if result.get("imported_count") != 1 or len(result.get("imported_objects", [])) != 1:
+        raise AssertionError(f"import did not report one object: {result}")
+    imported_name = result["imported_objects"][0]
+    if imported_name == "ImportCube" or imported_name == "UserOwnedCube":
+        raise AssertionError(f"imported object overwrote user name: {result}")
+    imported = bpy.data.objects[imported_name]
+    if imported.parent is not None:
+        raise AssertionError("simple OBJ import gained unexpected parent")
+    if len(imported.data.vertices) != 8 or len(imported.data.polygons) != 6:
+        raise AssertionError("imported mesh vertices/faces wrong")
+    if imported_name not in scene.objects:
+        raise AssertionError("imported object was not linked into the scene")
+    if user_obj.name != "ImportCube" or user_obj.location[:] != (9.0, 8.0, 7.0):
+        raise AssertionError("import_file modified user object with clashing name")
+    if user_obj.data != user_mesh:
+        raise AssertionError("import_file replaced user mesh data")
+    if user_cube.name not in [item.name for item in user_collection.objects]:
+        raise AssertionError("import_file moved user object out of user collection")
+    if imported_name in [item.name for item in user_collection.objects]:
+        raise AssertionError("import_file placed imported object in user collection")
+    actual_collection = result.get("collection")
+    if not actual_collection or actual_collection == "ImportTarget":
+        raise AssertionError(f"user collection conflict not avoided: {result}")
+    if [c.name for c in imported.users_collection] != [actual_collection]:
+        raise AssertionError(
+            f"imported object not only in target collection: "
+            f"{[c.name for c in imported.users_collection]}"
+        )
+    selected_names = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_name = l11_active_name()
+    if sorted(result.get("selected_objects", [])) != selected_names:
+        raise AssertionError(f"import response selection mismatch: {result}")
+    if result.get("active_object") != active_name:
+        raise AssertionError(f"import response active mismatch: {result}")
+    if scene.frame_current != frame_before:
+        raise AssertionError("import_file changed current frame")
+    if result.get("options_used") not in (None, {}):
+        raise AssertionError(f"unexpected options_used: {result}")
+
+
+def l12_world_mesh_info() -> tuple[list[str], list[float], list[float], int, int]:
+    """Collect mesh names, combined world bounds, max polygon size and counts."""
+    names = []
+    polygons = 0
+    triangles_only = True
+    min_v = [1e30, 1e30, 1e30]
+    max_v = [-1e30, -1e30, -1e30]
+    for obj in bpy.data.objects:
+        if obj.type != "MESH":
+            continue
+        names.append(obj.name)
+        bpy.context.view_layer.update()
+        for vertex in obj.data.vertices:
+            point = obj.matrix_world @ vertex.co
+            for axis in range(3):
+                min_v[axis] = min(min_v[axis], float(point[axis]))
+                max_v[axis] = max(max_v[axis], float(point[axis]))
+        polygons += len(obj.data.polygons)
+        if any(len(poly.vertices) != 3 for poly in obj.data.polygons):
+            triangles_only = False
+    dims = [max_v[i] - min_v[i] for i in range(3)] if names else [0.0, 0.0, 0.0]
+    center = [(max_v[i] + min_v[i]) / 2.0 for i in range(3)] if names else [0.0, 0.0, 0.0]
+    return names, dims, center, polygons, int(triangles_only)
+
+
+def case_l12_export_file_contract() -> None:
+    """export_file validates options/formats, exports temp-safe files and roundtrips."""
+    fresh_scene()
+    scene = bpy.context.scene
+    export_cube = create_cube("ExportMe")
+    export_cube.location = (2.0, 3.0, 4.0)
+    material = bpy.data.materials.new("ExportMat")
+    material.use_nodes = True
+    export_cube.data.materials.append(material)
+    assert_ok(
+        call("add_modifier", {
+            "object_name": "ExportMe",
+            "modifier_type": "BEVEL",
+            "name": "Bevel",
+            "properties": {"width": 0.25, "segments": 1},
+        }),
+        "add export bevel",
+    )
+    skip_cube = create_cube("SkipMe")
+    skip_cube.location = (-6.0, 0.0, 0.0)
+    for obj in bpy.context.selected_objects:
+        obj.select_set(False)
+    export_cube.select_set(True)
+    bpy.context.view_layer.objects.active = export_cube
+    scene.frame_set(7)
+    selected_before = [export_cube.name]
+    active_before = export_cube.name
+    frame_before = scene.frame_current
+    formats = (
+        ("OBJ", "obj"), ("FBX", "fbx"), ("GLTF", "gltf"), ("GLB", "glb"),
+        ("STL", "stl"), ("PLY", "ply"), ("ABC", "abc"), ("USD", "usda"),
+    )
+    roundtrip_root = TEMP_DIR / "l12_export_roundtrip"
+    for fmt, extension in formats:
+        fresh_scene()
+        scene = bpy.context.scene
+        export_cube = create_cube("ExportMe")
+        export_cube.location = (2.0, 3.0, 4.0)
+        mat = bpy.data.materials.new("ExportMat")
+        mat.use_nodes = True
+        export_cube.data.materials.append(mat)
+        call("add_modifier", {
+            "object_name": "ExportMe",
+            "modifier_type": "BEVEL",
+            "name": "Bevel",
+            "properties": {"width": 0.25, "segments": 1},
+        })
+        skip_cube = create_cube("SkipMe")
+        skip_cube.location = (-6.0, 0.0, 0.0)
+        for obj in bpy.context.selected_objects:
+            obj.select_set(False)
+        export_cube.select_set(True)
+        bpy.context.view_layer.objects.active = export_cube
+        scene.frame_set(7)
+        path = roundtrip_root / fmt.lower() / f"model.{extension}"
+        result = assert_ok(
+            call("export_file", {
+                "file_path": str(path),
+                "file_format": fmt,
+                "selected_only": True,
+                "apply_modifiers": True,
+                "triangulate": True,
+            }),
+            f"export {fmt}",
+        )
+        json.dumps(result)
+        if not path.is_file() or path.stat().st_size <= 0:
+            raise AssertionError(f"{fmt} export file missing or empty")
+        if not path.parent.is_dir():
+            raise AssertionError(f"{fmt} export did not create parent directory")
+        if "created" not in json.dumps(result).lower():
+            raise AssertionError(f"{fmt} export did not report created directory: {result}")
+        if sorted(obj.name for obj in bpy.context.selected_objects) != selected_before:
+            raise AssertionError(f"{fmt} export changed selection")
+        active_after = l11_active_name()
+        if active_after != active_before or scene.frame_current != frame_before:
+            raise AssertionError(f"{fmt} export changed active/frame")
+        if fmt == "GLB" and not path.read_bytes().startswith(b"glTF"):
+            raise AssertionError("GLB export did not write binary glTF header")
+        fresh_scene()
+        assert_ok(
+            call("import_file", {"file_path": str(path), "file_format": "AUTO"}),
+            f"import {fmt}",
+        )
+        names, dims, center, polygons, triangles = l12_world_mesh_info()
+        if not names:
+            raise AssertionError(f"{fmt} roundtrip imported no mesh")
+        if "SkipMe" in names:
+            raise AssertionError(f"{fmt} selected_only exported unselected SkipMe: {names}")
+        if any(dim < 1.0 for dim in dims):
+            raise AssertionError(f"{fmt} roundtrip dimensions wrong: {dims}")
+        if (
+            abs(center[0] - 2.0) > 0.05
+            or abs(center[1] - 3.0) > 0.05
+            or abs(center[2] - 4.0) > 0.05
+        ):
+            raise AssertionError(f"{fmt} roundtrip world center wrong: {center}")
+        warnings = " ".join(str(item) for item in result.get("warnings", [])).lower()
+        if polygons <= 6 and "apply_modifiers" not in warnings:
+            raise AssertionError(f"{fmt} apply_modifiers had no effect nor warning: {polygons}")
+        if not triangles and "triangulate" not in warnings:
+            raise AssertionError(f"{fmt} triangulate had no effect nor warning")
+        if fmt != "AUTO" and result.get("file_format") not in (None, fmt):
+            raise AssertionError(f"{fmt} response file_format wrong: {result}")
+    # selected_only=False includes both objects
+    fresh_scene()
+    create_cube("ExportMe")
+    create_cube("SkipMe")
+    both_path = TEMP_DIR / "l12_export_both.obj"
+    assert_ok(
+        call("export_file", {
+            "file_path": str(both_path), "file_format": "OBJ", "selected_only": False,
+        }),
+        "export both objects",
+    )
+    fresh_scene()
+    assert_ok(
+        call("import_file", {"file_path": str(both_path), "file_format": "OBJ"}),
+        "import both",
+    )
+    names, *_rest = l12_world_mesh_info()
+    if sorted(names) != ["ExportMe", "SkipMe"]:
+        raise AssertionError(f"selected_only=False did not export both objects: {names}")
+    # GLB/GLTF extension rules and AUTO binary/text
+    fresh_scene()
+    create_cube("ExportMe")
+    mismatch = TEMP_DIR / "l12_mismatch.gltf"
+    mismatch.write_bytes(b"KEEP")
+    assert_error(
+        call("export_file", {
+            "file_path": str(mismatch), "file_format": "GLB", "selected_only": False,
+        }),
+        "InvalidParams",
+        "glb format with gltf extension",
+    )
+    if mismatch.read_bytes() != b"KEEP":
+        raise AssertionError("GLB/GLTF mismatch overwrote existing file")
+    mismatch2 = TEMP_DIR / "l12_mismatch.glb"
+    if mismatch2.exists():
+        mismatch2.unlink()
+    assert_error(
+        call("export_file", {
+            "file_path": str(mismatch2), "file_format": "GLTF", "selected_only": False,
+        }),
+        "InvalidParams",
+        "gltf format with glb extension",
+    )
+    if mismatch2.exists():
+        raise AssertionError("GLTF/GLB mismatch created a file")
+    auto_glb = TEMP_DIR / "l12_auto.glb"
+    assert_ok(call("export_file", {"file_path": str(auto_glb)}), "auto glb export")
+    if not auto_glb.read_bytes().startswith(b"glTF"):
+        raise AssertionError("AUTO .glb did not select GLB binary export")
+    auto_gltf = TEMP_DIR / "l12_auto.gltf"
+    assert_ok(call("export_file", {"file_path": str(auto_gltf)}), "auto gltf export")
+    if not auto_gltf.read_text(encoding="utf-8").lstrip().startswith("{"):
+        raise AssertionError("AUTO .gltf did not select JSON GLTF export")
+    # options validation and existing file preservation
+    fresh_scene()
+    create_cube("ExportMe")
+    target = TEMP_DIR / "l12_existing_export.obj"
+    target.write_bytes(b"OLD-EXPORT-BYTES")
+    for bad_options in (
+        {"bogus": 1},
+        {"filepath": str(TEMP_DIR / "other.obj")},
+        {"use_selection": True},
+        {"export_selected_objects": True},
+        {"global_scale": "bad"},
+        "not-a-dict",
+    ):
+        assert_error(
+            call("export_file", {
+                "file_path": str(target),
+                "file_format": "OBJ",
+                "selected_only": False,
+                "options": bad_options,
+            }),
+            "InvalidParams",
+            f"bad export options {bad_options}",
+        )
+        if target.read_bytes() != b"OLD-EXPORT-BYTES":
+            raise AssertionError(f"invalid export options modified existing file: {bad_options}")
+    svg_target = TEMP_DIR / "l12_unsupported.svg"
+    svg_target.write_bytes(b"OLDSVG")
+    svg_error = assert_error(
+        call("export_file", {"file_path": str(svg_target), "file_format": "SVG"}),
+        "UnsupportedFormat",
+        "export unsupported SVG",
+    )
+    svg_msg = str(svg_error.get("message", "")).lower()
+    if "available" not in svg_msg or "obj" not in svg_msg or "fbx" not in svg_msg:
+        raise AssertionError(f"unsupported export format lacks available list: {svg_error}")
+    if svg_target.read_bytes() != b"OLDSVG":
+        raise AssertionError("unsupported SVG export modified existing file")
+    selected_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_before = l11_active_name()
+    fresh_scene()
+    scene = bpy.context.scene
+    empty_target = TEMP_DIR / "l12_empty_scene.obj"
+    empty_target.write_bytes(b"OLD-EMPTY")
+    scene.frame_set(5)
+    empty_error = assert_error(
+        call("export_file", {
+            "file_path": str(empty_target), "file_format": "OBJ", "selected_only": False,
+        }),
+        "NoExportableObjects",
+        "empty scene export",
+    )
+    if "export" not in str(empty_error.get("message", "")).lower():
+        raise AssertionError(f"empty scene error unclear: {empty_error}")
+    if empty_target.read_bytes() != b"OLD-EMPTY":
+        raise AssertionError("empty-scene export modified existing file")
+    if scene.frame_current != 5:
+        raise AssertionError("failed export changed frame")
+
+
+def l12_write_rgba_png(path: Path, width: int, height: int) -> None:
+    """Write a temporary RGBA PNG with half-transparent pixels."""
+    image = bpy.data.images.new("L12RgbaImage", width=width, height=height, alpha=True)
+    pixels: list[float] = []
+    for _y in range(height):
+        for x in range(width):
+            alpha = 0.0 if x < width // 2 else 1.0
+            pixels.extend([1.0, 0.5, 0.25, alpha])
+    image.pixels.foreach_set(pixels)
+    image.filepath_raw = str(path)
+    image.file_format = "PNG"
+    image.save()
+    bpy.data.images.remove(image)
+
+
+def case_l12_import_image_as_plane_contract() -> None:
+    """import_image_as_plane never enables addons, handles shaders/alpha and conflicts."""
+    fresh_scene()
+    addons_before = sorted(bpy.context.preferences.addons.keys())
+    image_path = TEMP_DIR / "l12_rgba_4x2.png"
+    l12_write_rgba_png(image_path, 4, 2)
+    user_obj = create_cube("UserPlane")
+    user_obj.location = (9.0, 8.0, 7.0)
+    user_mesh = user_obj.data
+    user_mat = bpy.data.materials.new("Mat_UserPlane")
+    user_mat["user_marker"] = "keep"
+    user_mat.use_nodes = True
+    user_nodes = len(user_mat.node_tree.nodes)
+    bpy.context.view_layer.update()
+    result = assert_ok(
+        call("import_image_as_plane", {
+            "image_path": str(image_path),
+            "name": "UserPlane",
+            "location": [1.0, 2.0, 3.0],
+            "rotation": [0.1, 0.2, 0.3],
+            "size": 2.0,
+            "use_alpha": True,
+            "shader": "PRINCIPLED",
+        }),
+        "import image plane prim",
+    )
+    json.dumps(result)
+    if sorted(bpy.context.preferences.addons.keys()) != addons_before:
+        raise AssertionError("import_image_as_plane changed enabled addons")
+    plane_name = result.get("name")
+    if not plane_name or plane_name == "UserPlane":
+        raise AssertionError(f"image plane overwrote user object name: {result}")
+    plane = bpy.data.objects.get(plane_name)
+    if plane is None or plane.type != "MESH":
+        raise AssertionError("image plane object missing")
+    if user_obj.name != "UserPlane" or user_obj.data != user_mesh:
+        raise AssertionError("image plane modified user object")
+    if tuple(round(v, 4) for v in user_obj.location) != (9.0, 8.0, 7.0):
+        raise AssertionError("image plane moved user object")
+    if user_mat.get("user_marker") != "keep" or len(user_mat.node_tree.nodes) != user_nodes:
+        raise AssertionError("image plane modified user material")
+    if not near(list(plane.location), [1.0, 2.0, 3.0], 1e-4):
+        raise AssertionError(f"plane location wrong: {list(plane.location)}")
+    if not near(list(plane.rotation_euler), [0.1, 0.2, 0.3], 1e-4):
+        raise AssertionError(f"plane rotation wrong: {list(plane.rotation_euler)}")
+    xs = [float(v.co.x) for v in plane.data.vertices]
+    ys = [float(v.co.y) for v in plane.data.vertices]
+    width_local = max(xs) - min(xs)
+    height_local = max(ys) - min(ys)
+    if abs(max(width_local, height_local) - 2.0) > 1e-4:
+        raise AssertionError(f"plane size not applied: {width_local} x {height_local}")
+    if abs((width_local / height_local) - 2.0) > 1e-4:
+        raise AssertionError(f"plane image aspect ratio ignored: {width_local / height_local}")
+    if not plane.data.uv_layers:
+        raise AssertionError("image plane has no UV map")
+    material = plane.data.materials[0] if plane.data.materials else None
+    if material is None:
+        raise AssertionError("image plane has no material")
+    nodes = material.node_tree.nodes
+    bsdf = next((node for node in nodes if node.bl_idname == "ShaderNodeBsdfPrincipled"), None)
+    tex = next((node for node in nodes if node.bl_idname == "ShaderNodeTexImage"), None)
+    if bsdf is None or tex is None or tex.image is None:
+        raise AssertionError("PRINCIPLED material missing nodes/image")
+    if list(tex.image.size) != [4, 2]:
+        raise AssertionError(f"plane image size wrong: {list(tex.image.size)}")
+    links = material.node_tree.links
+    if not any(
+        link.from_node == tex and link.to_socket == bsdf.inputs["Base Color"]
+        for link in links
+    ):
+        raise AssertionError("image color not linked to Principled Base Color")
+    if not any(link.from_node == tex and link.to_socket == bsdf.inputs["Alpha"] for link in links):
+        raise AssertionError("use_alpha=True did not link image alpha")
+    if sorted(result.get("selected_objects", [])) != sorted(
+        obj.name for obj in bpy.context.selected_objects
+    ):
+        raise AssertionError(f"selected_objects mismatch: {result}")
+    active = bpy.context.view_layer.objects.active
+    if result.get("active_object") != (active.name if active else None):
+        raise AssertionError(f"active_object mismatch: {result}")
+    after_first = l12_counts()
+    repeat = assert_ok(
+        call("import_image_as_plane", {
+            "image_path": str(image_path),
+            "name": "UserPlane",
+            "location": [1.0, 2.0, 3.0],
+            "rotation": [0.1, 0.2, 0.3],
+            "size": 2.0,
+            "use_alpha": True,
+            "shader": "PRINCIPLED",
+        }),
+        "repeat image plane",
+    )
+    if repeat.get("name") != plane_name or l12_counts() != after_first:
+        raise AssertionError(f"repeat image plane accumulated data: {repeat}")
+    for shader in ("PRINCIPLED", "SHADELESS", "EMISSION"):
+        for use_alpha in (True, False):
+            name = f"ShaderPlane_{shader}_{use_alpha}"
+            res = assert_ok(
+                call("import_image_as_plane", {
+                    "image_path": str(image_path),
+                    "name": name,
+                    "size": 3.0,
+                    "use_alpha": use_alpha,
+                    "shader": shader,
+                }),
+                f"image plane {shader} alpha={use_alpha}",
+            )
+            obj = bpy.data.objects[res.get("name", name)]
+            mat = obj.data.materials[0]
+            node_list = list(mat.node_tree.nodes)
+            tex_node = next(
+                (n for n in node_list if n.bl_idname == "ShaderNodeTexImage"), None
+            )
+            if tex_node is None or tex_node.image is None:
+                raise AssertionError(f"{shader} missing image texture node")
+            mat_links = mat.node_tree.links
+            has_alpha_link = any(
+                link.from_node == tex_node and link.from_socket.name == "Alpha"
+                for link in mat_links
+            )
+            if has_alpha_link != use_alpha:
+                raise AssertionError(
+                    f"{shader} use_alpha={use_alpha} alpha link mismatch: {has_alpha_link}"
+                )
+            has_principled = any(
+                n.bl_idname == "ShaderNodeBsdfPrincipled" for n in node_list
+            )
+            has_emission = any(
+                n.bl_idname == "ShaderNodeEmission" for n in node_list
+            )
+            has_mix = any(n.bl_idname == "ShaderNodeMixShader" for n in node_list)
+            if shader == "PRINCIPLED" and not has_principled:
+                raise AssertionError("PRINCIPLED shader missing Principled node")
+            if shader in {"SHADELESS", "EMISSION"} and not has_emission:
+                raise AssertionError(f"{shader} missing Emission node")
+            if shader in {"SHADELESS", "EMISSION"} and has_mix != use_alpha:
+                raise AssertionError(
+                    f"{shader} use_alpha={use_alpha} mix shader mismatch: {has_mix}"
+                )
+    missing = TEMP_DIR / "l12_missing_image.png"
+    if missing.exists():
+        missing.unlink()
+    before_errors = l12_counts()
+    selected_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_before = bpy.context.view_layer.objects.active
+    assert_error(
+        call("import_image_as_plane", {"image_path": str(missing)}),
+        "InvalidImage",
+        "missing image plane",
+    )
+    corrupt_image = TEMP_DIR / "l12_corrupt_image.png"
+    corrupt_image.write_text("not a png", encoding="utf-8")
+    assert_error(
+        call("import_image_as_plane", {"image_path": str(corrupt_image)}),
+        "InvalidImage",
+        "corrupt image plane",
+    )
+    if l12_counts() != before_errors:
+        raise AssertionError("failed image plane import left datablocks")
+    if sorted(obj.name for obj in bpy.context.selected_objects) != selected_before:
+        raise AssertionError("failed image plane changed selection")
+    if bpy.context.view_layer.objects.active != active_before:
+        raise AssertionError("failed image plane changed active object")
+    assert_error(
+        call("import_image_as_plane", {
+            "image_path": str(image_path), "size": 0.0,
+        }),
+        "InvalidParams",
+        "image plane zero size",
+    )
+    assert_error(
+        call("import_image_as_plane", {
+            "image_path": str(image_path), "shader": "BAD",
+        }),
+        "InvalidParams",
+        "image plane bad shader",
+    )
+
+
+def l12_make_library(path: Path) -> str:
+    """Write a temporary .blend library with linked data and return its basename."""
+    fresh_scene()
+    scene = bpy.context.scene
+    mat = bpy.data.materials.new("LibMat")
+    mat.use_nodes = True
+    mat.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.2, 0.6, 0.8, 1.0)
+    unused_mat = bpy.data.materials.new("LibUnusedMat")
+    cube = create_cube("LibCube")
+    cube.data.name = "LibCubeMesh"
+    cube.location = (2.0, 3.0, 4.0)
+    cube.data.materials.append(mat)
+    child = create_cube("LibChild")
+    child.data.name = "LibChildMesh"
+    child.parent = cube
+    child.matrix_parent_inverse.identity()
+    child.location = (0.5, 0.0, 0.0)
+    collection = bpy.data.collections.new("LibCol")
+    scene.collection.children.link(collection)
+    for obj in (cube, child):
+        for user_collection in list(obj.users_collection):
+            user_collection.objects.unlink(obj)
+        collection.objects.link(obj)
+    unused_mesh = bpy.data.meshes.new("LibUnusedMesh")
+    unused_mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+    unused_mesh.update()
+    camera_data = bpy.data.cameras.new("LibCamData")
+    light_data = bpy.data.lights.new("LibLightData", "POINT")
+    node_group = bpy.data.node_groups.new("LibNodeGroup", "GeometryNodeTree")
+    datablocks = {
+        mat, unused_mat, cube, child, collection, cube.data, child.data,
+        unused_mesh, camera_data, light_data, node_group,
+    }
+    bpy.data.libraries.write(str(path), datablocks, fake_user=True, compress=False)
+    fresh_scene()
+    return path.name
+
+
+def case_l12_link_blend_file_contract() -> None:
+    """link_blend_file preserves library refs, user data, instance mode and atomicity."""
+    fresh_scene()
+    scene = bpy.context.scene
+    lib_path = TEMP_DIR / "l12_link_library.blend"
+    lib_name = l12_make_library(lib_path)
+    scene = bpy.context.scene
+    user_col = bpy.data.collections.new("LinkTarget")
+    scene.collection.children.link(user_col)
+    user_cube = create_cube("UserLinked")
+    user_cube.location = (9.0, 8.0, 7.0)
+    for col in list(user_cube.users_collection):
+        col.objects.unlink(user_cube)
+    user_col.objects.link(user_cube)
+    user_conflict = create_cube("LibCube")
+    user_conflict.location = (7.0, 7.0, 7.0)
+    user_conflict_mesh = user_conflict.data
+    bpy.context.view_layer.update()
+    select_keep = create_cube("LinkKeepSelection")
+    for selected in list(bpy.context.selected_objects):
+        selected.select_set(False)
+    select_keep.select_set(True)
+    bpy.context.view_layer.objects.active = select_keep
+    scene.frame_set(7)
+    selected_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_before = bpy.context.view_layer.objects.active
+    frame_before = scene.frame_current
+    result = assert_ok(
+        call("link_blend_file", {
+            "blend_path": str(lib_path),
+            "data_type": "objects",
+            "names": ["LibCube", "LibChild"],
+            "collection_name": "LinkTarget",
+            "instance_collections": False,
+        }),
+        "link objects",
+    )
+    json.dumps(result)
+    loaded_names = result.get("loaded_names", result.get("names", result.get("loaded", [])))
+    if len(loaded_names) != 2:
+        raise AssertionError(f"link objects loaded names wrong: {result}")
+    target_name = result.get("collection_name") or "LinkTarget"
+    target_col = bpy.data.collections.get(target_name)
+    if target_col is None or target_name == "LinkTarget":
+        raise AssertionError(f"link reused/overwrote user collection: {result}")
+    if sorted(obj.name for obj in user_col.objects) != ["UserLinked"]:
+        raise AssertionError("link modified user collection contents")
+    if user_conflict.name != "LibCube" or user_conflict.data != user_conflict_mesh:
+        raise AssertionError("link overwrote user object with same source name")
+    if not near(list(user_conflict.location), [7.0, 7.0, 7.0]):
+        raise AssertionError("link moved user object with same source name")
+    linked_objects = []
+    for name in loaded_names:
+        candidates = [
+            obj for obj in bpy.data.objects
+            if obj.name == name and obj.library is not None
+            and os.path.basename(obj.library.filepath) == lib_name
+        ]
+        if not candidates:
+            raise AssertionError(f"linked object missing: {name}")
+        obj = candidates[0]
+        if obj == user_conflict or obj == user_cube:
+            raise AssertionError("link returned user object instead of linked data")
+        if obj.library is None or os.path.basename(obj.library.filepath) != lib_name:
+            raise AssertionError(f"link lost library reference: {name} {obj.library}")
+        if [col.name for col in obj.users_collection] != [target_col.name]:
+            raise AssertionError(f"linked object not only in target collection: {name}")
+        linked_objects.append(obj)
+    linked_parent = next((obj for obj in linked_objects if obj.parent is not None), None)
+    if linked_parent is None or linked_parent.parent.library is None:
+        raise AssertionError("linked parent hierarchy not preserved")
+    if sorted(obj.name for obj in bpy.context.selected_objects) != selected_before:
+        raise AssertionError("link changed selection")
+    if (
+        bpy.context.view_layer.objects.active != active_before
+        or scene.frame_current != frame_before
+    ):
+        raise AssertionError("link changed active/frame")
+    counts_after = l12_counts()
+    repeat = assert_ok(
+        call("link_blend_file", {
+            "blend_path": str(lib_path),
+            "data_type": "objects",
+            "names": ["LibCube", "LibChild"],
+            "collection_name": "LinkTarget",
+            "instance_collections": False,
+        }),
+        "repeat link objects",
+    )
+    if l12_counts() != counts_after:
+        raise AssertionError(f"repeat link duplicated data: {repeat}")
+    fresh_scene()
+    scene = bpy.context.scene
+    linked_col = assert_ok(
+        call("link_blend_file", {
+            "blend_path": str(lib_path),
+            "data_type": "collections",
+            "names": ["LibCol"],
+            "instance_collections": False,
+        }),
+        "link collection contents",
+    )
+    if "LibCol" not in bpy.data.collections:
+        raise AssertionError(f"linked collection missing: {linked_col}")
+    linked_coll = bpy.data.collections["LibCol"]
+    if linked_coll.library is None or os.path.basename(linked_coll.library.filepath) != lib_name:
+        raise AssertionError("linked collection lost library reference")
+    scene_names = {obj.name for obj in scene.objects}
+    if not {"LibCube", "LibChild"}.issubset(scene_names):
+        raise AssertionError(f"linked collection content not in scene: {scene_names}")
+    col_counts = l12_counts()
+    assert_ok(
+        call("link_blend_file", {
+            "blend_path": str(lib_path),
+            "data_type": "collections",
+            "names": ["LibCol"],
+            "instance_collections": False,
+        }),
+        "repeat link collection",
+    )
+    if l12_counts() != col_counts:
+        raise AssertionError("repeat link collections duplicated data")
+    fresh_scene()
+    scene = bpy.context.scene
+    inst = assert_ok(
+        call("link_blend_file", {
+            "blend_path": str(lib_path),
+            "data_type": "collections",
+            "names": ["LibCol"],
+            "instance_collections": True,
+        }),
+        "link collection instance",
+    )
+    instance_objects = [
+        obj for obj in scene.objects
+        if obj.instance_type == "COLLECTION" and obj.instance_collection is not None
+    ]
+    if not instance_objects:
+        raise AssertionError(f"instance_collections=True created no instance: {inst}")
+    if instance_objects[0].instance_collection.name != "LibCol":
+        raise AssertionError("collection instance references wrong collection")
+    if instance_objects[0].instance_collection.library is None:
+        raise AssertionError("collection instance lost library reference")
+    inst_counts = l12_counts()
+    assert_ok(
+        call("link_blend_file", {
+            "blend_path": str(lib_path),
+            "data_type": "collections",
+            "names": ["LibCol"],
+            "instance_collections": True,
+        }),
+        "repeat collection instance",
+    )
+    if l12_counts() != inst_counts:
+        raise AssertionError("repeat link instance duplicated data")
+    fresh_scene()
+    for data_type, name in (
+        ("materials", "LibUnusedMat"),
+        ("meshes", "LibUnusedMesh"),
+        ("cameras", "LibCamData"),
+        ("lights", "LibLightData"),
+        ("node_groups", "LibNodeGroup"),
+    ):
+        res = assert_ok(
+            call("link_blend_file", {
+                "blend_path": str(lib_path),
+                "data_type": data_type,
+                "names": [name],
+            }),
+            f"link {data_type}",
+        )
+        loaded = res.get("loaded_names", res.get("names", []))
+        if loaded != [name]:
+            raise AssertionError(f"link {data_type} loaded names wrong: {res}")
+        category = getattr(bpy.data, data_type)
+        item = category.get(name)
+        if item is None or item.library is None:
+            raise AssertionError(f"link {data_type} lost library ref")
+        if os.path.basename(item.library.filepath) != lib_name:
+            raise AssertionError(f"link {data_type} wrong library filepath")
+        before_repeat = l12_counts()
+        assert_ok(
+            call("link_blend_file", {
+                "blend_path": str(lib_path),
+                "data_type": data_type,
+                "names": [name],
+            }),
+            f"repeat link {data_type}",
+        )
+        if l12_counts() != before_repeat:
+            raise AssertionError(f"repeat link {data_type} duplicated data")
+    session_path = TEMP_DIR / "l12_link_session.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(session_path))
+    bpy.ops.wm.open_mainfile(filepath=str(session_path))
+    for data_type, name in (
+        ("materials", "LibUnusedMat"),
+        ("meshes", "LibUnusedMesh"),
+        ("cameras", "LibCamData"),
+        ("lights", "LibLightData"),
+        ("node_groups", "LibNodeGroup"),
+    ):
+        category = getattr(bpy.data, data_type)
+        item = category.get(name)
+        if item is None or item.library is None:
+            raise AssertionError(f"saved/reopened link {data_type} lost data or library")
+    fresh_scene()
+    before = l12_counts()
+    missing_error = assert_error(
+        call("link_blend_file", {
+            "blend_path": str(lib_path),
+            "data_type": "objects",
+            "names": ["LibCube", "MissingObject"],
+        }),
+        "DataNotFound",
+        "missing names atomic",
+    )
+    message = str(missing_error.get("message", missing_error))
+    if "LibCube" not in message or "LibChild" not in message:
+        raise AssertionError(f"missing names error lacks available names: {missing_error}")
+    if l12_counts() != before:
+        raise AssertionError("missing-name link left libraries/data behind")
+    not_blend = TEMP_DIR / "l12_not_blend.txt"
+    not_blend.write_text("not a blend file", encoding="utf-8")
+    assert_error(
+        call("link_blend_file", {
+            "blend_path": str(not_blend), "data_type": "objects", "names": ["LibCube"],
+        }),
+        "InvalidParams",
+        "non-blend link",
+    )
+    if l12_counts() != before:
+        raise AssertionError("non-blend link left a library behind")
+    corrupt = TEMP_DIR / "l12_corrupt_library.blend"
+    corrupt.write_bytes(b"not a valid blend")
+    assert_error(
+        call("link_blend_file", {
+            "blend_path": str(corrupt), "data_type": "objects", "names": ["LibCube"],
+        }),
+        "ImportFailed",
+        "corrupt blend link",
+    )
+    if l12_counts() != before:
+        raise AssertionError("corrupt blend link left data/library behind")
+
+
+def case_l12_append_blend_file_contract() -> None:
+    """append_blend_file creates independent copies, persistence and atomic errors."""
+    fresh_scene()
+    scene = bpy.context.scene
+    lib_path = TEMP_DIR / "l12_append_library.blend"
+    lib_name = l12_make_library(lib_path)
+    scene = bpy.context.scene
+    user_col = bpy.data.collections.new("AppendTarget")
+    scene.collection.children.link(user_col)
+    user_cube = create_cube("UserAppend")
+    user_cube.location = (8.0, 7.0, 6.0)
+    for col in list(user_cube.users_collection):
+        col.objects.unlink(user_cube)
+    user_col.objects.link(user_cube)
+    user_conflict = create_cube("LibCube")
+    user_conflict.location = (6.0, 6.0, 6.0)
+    user_mesh = user_conflict.data
+    keep = create_cube("AppendKeepSelection")
+    for selected in list(bpy.context.selected_objects):
+        selected.select_set(False)
+    keep.select_set(True)
+    bpy.context.view_layer.objects.active = keep
+    scene.frame_set(6)
+    selected_before = sorted(obj.name for obj in bpy.context.selected_objects)
+    active_before = bpy.context.view_layer.objects.active
+    frame_before = scene.frame_current
+    result = assert_ok(
+        call("append_blend_file", {
+            "blend_path": str(lib_path),
+            "data_type": "objects",
+            "names": ["LibCube", "LibChild"],
+            "collection_name": "AppendTarget",
+            "instance_collections": False,
+        }),
+        "append objects",
+    )
+    loaded = result.get("loaded_names", result.get("loaded", []))
+    if len(loaded) != 2:
+        raise AssertionError(f"append objects loaded names wrong: {result}")
+    if not any("cop" in str(result).lower() for _ in [0]):
+        raise AssertionError("append response does not document copy behavior")
+    target_name = result.get("collection_name")
+    if not isinstance(target_name, str) or target_name == "AppendTarget":
+        raise AssertionError(f"append reused user collection: {result}")
+    target_col = bpy.data.collections.get(target_name)
+    if target_col is None:
+        raise AssertionError("append target collection missing")
+    if sorted(obj.name for obj in user_col.objects) != ["UserAppend"]:
+        raise AssertionError("append modified user collection")
+    if user_conflict.name != "LibCube" or user_conflict.data != user_mesh:
+        raise AssertionError("append overwrote user object same name")
+    if not near(list(user_conflict.location), [6.0, 6.0, 6.0]):
+        raise AssertionError("append moved user object same name")
+    appended = []
+    for name in loaded:
+        obj = bpy.data.objects.get(name)
+        if obj is None:
+            raise AssertionError(f"appended object missing: {name}")
+        if obj == user_conflict or obj == user_cube:
+            raise AssertionError("append returned user object instead of copy")
+        if obj.library is not None:
+            raise AssertionError(f"append object retained library reference: {name}")
+        if [col.name for col in obj.users_collection] != [target_col.name]:
+            raise AssertionError(f"appended object not only in target: {name}")
+        appended.append(obj)
+    parent = next((obj for obj in appended if obj.parent is not None), None)
+    if parent is None or parent.parent.library is not None:
+        raise AssertionError("append hierarchy/local parent not preserved")
+    if sorted(obj.name for obj in bpy.context.selected_objects) != selected_before:
+        raise AssertionError("append changed selection")
+    if (
+        bpy.context.view_layer.objects.active != active_before
+        or scene.frame_current != frame_before
+    ):
+        raise AssertionError("append changed active/frame")
+    repeat = assert_ok(
+        call("append_blend_file", {
+            "blend_path": str(lib_path),
+            "data_type": "objects",
+            "names": ["LibCube", "LibChild"],
+            "collection_name": "AppendTarget",
+            "instance_collections": False,
+        }),
+        "repeat append objects",
+    )
+    repeat_loaded = repeat.get("loaded_names", repeat.get("loaded", []))
+    if set(repeat_loaded) == set(loaded):
+        raise AssertionError(f"repeat append did not create copies: {repeat}")
+    if len(repeat_loaded) != 2:
+        raise AssertionError(f"repeat append names wrong: {repeat}")
+    fresh_scene()
+    scene = bpy.context.scene
+    col_res = assert_ok(
+        call("append_blend_file", {
+            "blend_path": str(lib_path),
+            "data_type": "collections",
+            "names": ["LibCol"],
+            "instance_collections": False,
+        }),
+        "append collection contents",
+    )
+    if "LibCol" not in bpy.data.collections:
+        raise AssertionError(f"appended collection missing: {col_res}")
+    appended_col = bpy.data.collections["LibCol"]
+    if appended_col.library is not None:
+        raise AssertionError("appended collection retained library reference")
+    scene_names = {obj.name for obj in scene.objects}
+    if not {"LibCube", "LibChild"}.issubset(scene_names):
+        raise AssertionError(f"appended collection content not in scene: {scene_names}")
+    repeat_col = assert_ok(
+        call("append_blend_file", {
+            "blend_path": str(lib_path),
+            "data_type": "collections",
+            "names": ["LibCol"],
+            "instance_collections": False,
+        }),
+        "repeat append collection",
+    )
+    repeat_col_names = repeat_col.get("loaded_names", repeat_col.get("loaded", []))
+    if repeat_col_names == ["LibCol"]:
+        raise AssertionError(f"repeat append collection did not copy: {repeat_col}")
+    fresh_scene()
+    scene = bpy.context.scene
+    inst_res = assert_ok(
+        call("append_blend_file", {
+            "blend_path": str(lib_path),
+            "data_type": "collections",
+            "names": ["LibCol"],
+            "instance_collections": True,
+        }),
+        "append collection instance",
+    )
+    instances = [
+        obj for obj in scene.objects
+        if obj.instance_type == "COLLECTION" and obj.instance_collection is not None
+    ]
+    if not instances:
+        raise AssertionError(f"append instance_collections created no instance: {inst_res}")
+    if instances[0].instance_collection.library is not None:
+        raise AssertionError("appended collection instance retained library reference")
+    fresh_scene()
+    for data_type, name in (
+        ("materials", "LibUnusedMat"),
+        ("meshes", "LibUnusedMesh"),
+        ("cameras", "LibCamData"),
+        ("lights", "LibLightData"),
+        ("node_groups", "LibNodeGroup"),
+    ):
+        res = assert_ok(
+            call("append_blend_file", {
+                "blend_path": str(lib_path),
+                "data_type": data_type,
+                "names": [name],
+            }),
+            f"append {data_type}",
+        )
+        loaded = res.get("loaded_names", res.get("loaded", []))
+        if loaded != [name]:
+            raise AssertionError(f"append {data_type} loaded names wrong: {res}")
+        item = getattr(bpy.data, data_type).get(name)
+        if item is None or item.library is not None:
+            raise AssertionError(f"append {data_type} is missing or still linked")
+    session_path = TEMP_DIR / "l12_append_session.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(session_path))
+    bpy.ops.wm.open_mainfile(filepath=str(session_path))
+    for data_type, name in (
+        ("materials", "LibUnusedMat"),
+        ("meshes", "LibUnusedMesh"),
+        ("cameras", "LibCamData"),
+        ("lights", "LibLightData"),
+        ("node_groups", "LibNodeGroup"),
+    ):
+        item = getattr(bpy.data, data_type).get(name)
+        if item is None or item.library is not None:
+            raise AssertionError(f"saved/reopened append {data_type} lost data")
+    if any(os.path.basename(lib.filepath) == lib_name for lib in bpy.data.libraries):
+        raise AssertionError("append left a library reference behind")
+    fresh_scene()
+    before = l12_counts()
+    err = assert_error(
+        call("append_blend_file", {
+            "blend_path": str(lib_path),
+            "data_type": "objects",
+            "names": ["MissingAppendName"],
+        }),
+        "DataNotFound",
+        "append missing name",
+    )
+    text = str(err.get("message", err))
+    if "LibCube" not in text or "LibChild" not in text:
+        raise AssertionError(f"append missing names lacks available list: {err}")
+    if l12_counts() != before:
+        raise AssertionError("append missing name left data/library")
+    invalid = TEMP_DIR / "l12_append_invalid.blend"
+    invalid.write_bytes(b"broken blend content")
+    assert_error(
+        call("append_blend_file", {
+            "blend_path": str(invalid), "data_type": "objects", "names": ["LibCube"],
+        }),
+        "ImportFailed",
+        "append corrupt file",
+    )
+    if l12_counts() != before:
+        raise AssertionError("append corrupt file left data/library")
+
+
 CASES: list[tuple[str, Callable[[], None]]] = [
     ("A_mode_restore_and_keep_edit", case_mode_restore_and_keep_edit),
     ("A_mode_other_object_editing", case_mode_other_object_editing),
@@ -19708,6 +20990,14 @@ CASES: list[tuple[str, Callable[[], None]]] = [
     ("L11_suggest_model_improvements", case_l11_suggest_model_improvements),
     ("L11_polish_topology_preservation", case_l11_polish_topology_preservation),
     ("L11_polish_topology_shared_hidden", case_l11_polish_topology_shared_hidden),
+ ("L12_render_orthographic_auto_fit", case_l12_render_orthographic_auto_fit),
+ ("L12_render_orthographic_explicit_crop_warning",
+  case_l12_render_orthographic_explicit_crop_warning),
+ ("L12_import_file_contract", case_l12_import_file_contract),
+    ("L12_export_file_contract", case_l12_export_file_contract),
+    ("L12_import_image_as_plane_contract", case_l12_import_image_as_plane_contract),
+    ("L12_link_blend_file_contract", case_l12_link_blend_file_contract),
+    ("L12_append_blend_file_contract", case_l12_append_blend_file_contract),
 ]
 
 

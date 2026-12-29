@@ -333,10 +333,15 @@ class RenderOrthographicViewParams(ToolModel):
         (1024.0, 1024.0),
         description="Rendered pixel resolution [width, height] as positive integers; null uses (1024, 1024).",
     )
-    ortho_scale: float = Field(
-        6.0,
+    ortho_scale: float | None = Field(
+        None,
         gt=0.0,
-        description="Orthographic camera view width/height scale in meters (>0); null uses 6.0.",
+        description=(
+            "Explicit orthographic view scale in meters (>0). Omitted/null (new default) "
+            "auto-fits all visible evaluated world bounds with a 6% margin per side according "
+            "to the view and resolution aspect; the response returns ortho_scale used. "
+            "An explicit value is respected and warns when the model is cropped."
+        ),
     )
     render: bool = Field(
         False,
@@ -464,11 +469,14 @@ _SPECS: list[tuple[str, str, type[BaseModel]]] = [
         "render_orthographic_view",
         "Create/reuse a marked orthographic review camera for FRONT/SIDE/TOP/BACK views, "
         "centered and clipped around evaluated world model bounds (far or >10m models remain "
-        "visible). Never converts or overwrites a user camera with the same name. render=true "
-        "uses batch 9 render helpers, verifies the output file/resolution and restores active "
-        "camera, resolution, output path/settings, selection, active object and frame; "
-        "render=false documents persistent changes in persistent_changes (active camera, "
-        "resolution_x/y and optional output_path).",
+        "visible). ortho_scale omitted/null auto-fits visible bounds with a 6% margin per side "
+        "for the view and resolution aspect and returns the used value plus clip_start/clip_end; "
+        "an explicit ortho_scale is respected and warns if projected corners crop the model. "
+        "Never converts or overwrites a user camera with the same name. render=true uses batch 9 "
+        "render helpers, verifies the output file/resolution and restores active camera, "
+        "resolution, output path/settings, selection, active object and frame; render=false "
+        "documents persistent changes in persistent_changes (active camera, resolution_x/y and "
+        "optional output_path).",
         RenderOrthographicViewParams,
     ),
     (
